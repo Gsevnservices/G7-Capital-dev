@@ -765,6 +765,12 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
             <button id="scoutMic" class="cc-btn">Ask Scout</button>
           </div>
 
+          <!-- Unlock card — shown for free/no-plan users -->
+          <div id="askUnlockCard" style="display:none;text-align:center;padding:24px 16px;margin:16px auto;max-width:360px;background:rgba(201,168,76,0.06);border:1px solid rgba(201,168,76,0.15);border-radius:8px">
+            <div style="font-size:13px;color:var(--grey1);line-height:1.6;margin-bottom:12px">Unlock Ask Scout — 10 questions a day</div>
+            <a href="pricing.html" style="display:inline-block;background:var(--gold,#C9A84C);color:#080808;font-size:10px;letter-spacing:.15em;text-transform:uppercase;padding:10px 20px;text-decoration:none;font-family:'Tenor Sans',sans-serif">Start your plan &#x2014; &#x20b9;3,000/month</a>
+          </div>
+
           <div class="cc-heard" id="scoutHeard"></div>
 
           <div class="cc-core-ask" id="scoutTypeWrap">
@@ -956,6 +962,11 @@ window.addEventListener('DOMContentLoaded', async function() {
         var _pj = await _pr.json();
         var chip = document.getElementById('navPlanChip');
         if (chip && _pj.plan !== 'paid') chip.style.display = '';
+        /* Show Ask Scout unlock card for free/no-plan users */
+        if (_pj.plan !== 'paid') {
+          var _uc = document.getElementById('askUnlockCard');
+          if (_uc) _uc.style.display = '';
+        }
       }
     } catch (e) {}
   })();

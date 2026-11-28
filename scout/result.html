@@ -202,6 +202,90 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
 @keyframes fadeUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
 @media(max-width:768px){.tab-panels{padding:32px 24px}}
 
+/* ── FREE PREVIEW: OPPORTUNITY PANEL ── */
+.opp-panel{
+  max-width:900px;margin:0 auto;padding:32px 64px
+}
+.opp-heading{
+  font-family:'Cormorant Garamond',serif;font-size:28px;
+  font-weight:300;color:var(--white);margin-bottom:16px
+}
+.opp-stat{
+  font-family:'Cormorant Garamond',serif;font-size:40px;
+  font-weight:300;color:var(--gold);margin-bottom:4px
+}
+.opp-sub{font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:8px}
+.opp-gap{font-size:12px;color:var(--grey2);margin-top:12px;font-style:italic}
+.opp-divider{width:48px;height:1px;background:var(--gold);opacity:.4;margin:24px 0}
+
+/* ── FREE LEAD CARD ── */
+.free-lead-card{
+  background:var(--black2);border:1px solid var(--border1);
+  padding:24px;margin-bottom:16px
+}
+.free-lead-name{
+  font-family:'Cormorant Garamond',serif;font-size:20px;
+  font-weight:300;color:var(--white);margin-bottom:8px
+}
+.free-lead-meta{font-size:12px;color:var(--grey1);line-height:1.7;margin-bottom:12px}
+.free-lead-fit{
+  font-size:12px;color:var(--gold);margin-bottom:16px;
+  border-left:2px solid var(--gold);padding-left:12px
+}
+.free-lead-msg{
+  background:var(--black3,#161616);padding:16px;font-size:13px;
+  color:var(--grey1);line-height:1.7;white-space:pre-wrap;margin-bottom:16px
+}
+.free-lead-wa{
+  display:inline-block;background:#25D366;color:#fff;
+  font-family:'Tenor Sans',sans-serif;font-size:11px;
+  letter-spacing:.12em;text-transform:uppercase;
+  padding:12px 24px;text-decoration:none;border-radius:4px
+}
+.free-lead-wa:hover{background:#1da851}
+
+/* ── BLURRED ROW ── */
+.blurred-row{
+  display:flex;justify-content:space-between;align-items:center;
+  padding:14px 24px;border-bottom:1px solid var(--border2);
+  filter:blur(4px);pointer-events:none;user-select:none
+}
+.blurred-row span{font-size:13px;color:var(--grey1)}
+
+/* ── BLURRED TAB OVERLAY ── */
+.tab-blur-wrap{position:relative;min-height:200px}
+.tab-blur-wrap>.tab-blur-content{filter:blur(6px);pointer-events:none;user-select:none;opacity:.5}
+.tab-unlock-overlay{
+  position:absolute;top:0;left:0;right:0;bottom:0;
+  display:flex;align-items:center;justify-content:center;z-index:10
+}
+.tab-unlock-card{
+  text-align:center;padding:40px 24px;max-width:380px;
+  background:rgba(15,15,15,0.95);border:1px solid rgba(201,168,76,0.15)
+}
+.tab-unlock-title{
+  font-family:'Cormorant Garamond',serif;font-size:22px;
+  font-weight:300;color:var(--white);margin-bottom:8px
+}
+.tab-unlock-sub{font-size:12px;color:var(--grey1);line-height:1.6;margin-bottom:8px}
+.tab-unlock-guarantee{font-size:11px;color:var(--grey2);margin-bottom:20px}
+.tab-unlock-btn{
+  display:inline-block;background:var(--gold);color:#080808;
+  font-family:'Tenor Sans',sans-serif;font-size:11px;
+  letter-spacing:.15em;text-transform:uppercase;
+  padding:14px 28px;text-decoration:none
+}
+.tab-unlock-btn:hover{background:var(--gold-l,#E2C97E)}
+.tab-unlock-note{font-size:10px;color:var(--grey2);margin-top:14px}
+
+@media(max-width:768px){
+  .opp-panel{padding:24px 20px}
+  .opp-heading{font-size:22px}
+  .opp-stat{font-size:32px}
+  .free-lead-card{padding:20px 16px}
+  .tab-unlock-card{padding:28px 16px}
+}
+
 /* ── CONTENT PROSE ── */
 /* Scout output rendered as formatted text blocks */
 .scout-prose{
@@ -1127,6 +1211,28 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
   </div>
 </div>
 
+<!-- FREE PREVIEW: OPPORTUNITY PANEL (hidden by default, shown for free users) -->
+<div id="oppPanel" style="display:none">
+  <div class="opp-panel">
+    <div class="opp-heading">Your opportunity</div>
+    <div class="opp-stat" id="oppN">—</div>
+    <div class="opp-sub" id="oppSub">potential customers found near you</div>
+    <div class="opp-divider"></div>
+    <div class="opp-sub" id="oppProjection"></div>
+    <div class="opp-gap" id="oppGap"></div>
+    <div class="opp-divider"></div>
+
+    <!-- 1 unlocked lead -->
+    <div id="oppLeadCard"></div>
+
+    <!-- Blurred rows -->
+    <div id="oppBlurredRows"></div>
+
+    <!-- Customer groups: top 3 visible, rest blurred placeholders -->
+    <div id="oppGroups" style="margin-top:24px"></div>
+  </div>
+</div>
+
 <!-- TAB NAV -->
 <div class="tab-nav">
   <button class="tab-btn active" onclick="switchTab(0)" id="tabBtn0">This Week</button>
@@ -1426,19 +1532,32 @@ window.addEventListener('DOMContentLoaded', async function() {
     }).catch(function() {});
   })();
 
-  /* After analysis — check billing to decide lead gen or pricing CTA */
+  /* After analysis — check billing to decide free preview, pricing CTA, or lead gen */
   (function() {
     var _tok = localStorage.getItem('g7_session_token') || '';
     fetch(SCOUT_WORKER + '/billing/status', {
       headers: { 'Authorization': 'Bearer ' + _tok }
     }).then(function(r) { return r.json(); }).then(function(bs) {
       if (bs.status !== 'active') {
-        /* Not paid — show pricing CTA in panel 5 */
-        var p5 = document.getElementById('panel5Content');
-        if (p5) {
-          p5.innerHTML = '<p style="color:var(--grey1);font-size:14px;margin-bottom:16px">Start your plan to get 5 new leads every day.</p>' +
-            '<a href="pricing.html" style="display:inline-block;background:var(--gold);color:#080808;font-family:\'Tenor Sans\',sans-serif;font-size:11px;letter-spacing:0.15em;text-transform:uppercase;padding:14px 32px;text-decoration:none">START GETTING CUSTOMERS</a>';
-        }
+        /* Free user — trigger free lead run, then show preview */
+        fetch(SCOUT_WORKER + '/scout/free-lead-run', {
+          method: 'POST',
+          headers: { 'Authorization': 'Bearer ' + _tok }
+        }).then(function() {
+          return fetch(SCOUT_WORKER + '/scout/free-preview', {
+            headers: { 'Authorization': 'Bearer ' + _tok }
+          });
+        }).then(function(r2) { return r2.json(); }).then(function(preview) {
+          if (preview.paid) return; /* upgraded between calls */
+          if (preview.noPreview || preview.error) {
+            /* No preview data — just show pricing CTA */
+            showFreeUnlockOnAllTabs(0);
+            return;
+          }
+          showFreePreview(preview);
+        }).catch(function() {
+          showFreeUnlockOnAllTabs(0);
+        });
         return;
       }
       /* Active — trigger lead gen */
@@ -1559,6 +1678,109 @@ function setComputedMetrics() {
     var sub = document.getElementById('metricRevenueSub');
     if (sub) sub.textContent = '5 leads/day × 30d × 20% × ₹' + Math.round(avg).toLocaleString('en-IN');
   }
+}
+
+/* ═══════════════════════════════════════════
+   FREE PREVIEW — OPPORTUNITY PANEL + BLURRED TABS
+═══════════════════════════════════════════ */
+
+/* Wraps each tab panel content in a blur container with an unlock overlay */
+function showFreeUnlockOnAllTabs(n) {
+  var tabNames = ['This Week', 'My Plan', 'WhatsApp', 'My Customers', "What's Next"];
+  for (var i = 0; i < 5; i++) {
+    var panel = document.getElementById('panel' + i);
+    if (!panel) continue;
+    /* Wrap existing content in blur div */
+    var inner = panel.innerHTML;
+    panel.innerHTML = '<div class="tab-blur-wrap">' +
+      '<div class="tab-blur-content">' + inner + '</div>' +
+      '<div class="tab-unlock-overlay"><div class="tab-unlock-card">' +
+        '<div class="tab-unlock-title">Unlock ' + tabNames[i] + '</div>' +
+        '<div class="tab-unlock-sub">Try Scout for 7 days. Full refund if it doesn\u2019t work for you.</div>' +
+        '<div class="tab-unlock-guarantee">7-day refund guarantee</div>' +
+        '<a href="pricing.html" class="tab-unlock-btn">Unlock all' + (n > 0 ? ' ' + n + ' businesses' : '') + ' \u2014 \u20b93,000/month</a>' +
+        '<div class="tab-unlock-note">Your first 5 leads arrive tomorrow morning.</div>' +
+      '</div></div>' +
+    '</div>';
+  }
+}
+
+/* Full free preview rendering: opportunity panel + 1 lead + blurred rows + blurred tabs */
+function showFreePreview(preview) {
+  var n = preview.n || 0;
+
+  /* --- Opportunity panel --- */
+  var oppPanel = document.getElementById('oppPanel');
+  oppPanel.style.display = '';
+
+  document.getElementById('oppN').textContent = n;
+  document.getElementById('oppSub').textContent = 'potential customers found near you';
+
+  /* Revenue projection: "Converting just 2 = ₹X/month" */
+  var avg = parseAvgTransaction(businessData);
+  if (avg > 0) {
+    var proj = Math.round(2 * avg);
+    document.getElementById('oppProjection').textContent =
+      'Converting just 2 of them = ' + formatINR(proj) + '/month in new revenue';
+  }
+
+  /* Competitor gap */
+  if (preview.competitorGap) {
+    document.getElementById('oppGap').textContent =
+      'Your competitors are weaker at: ' + preview.competitorGap;
+  }
+
+  /* --- 1 unlocked lead card --- */
+  var leadHtml = '';
+  var lead = preview.unlockedLead;
+  if (lead) {
+    var waMsg = (lead.messages && lead.messages.whatsapp) || '';
+    var waHref = lead.phone ?
+      'https://wa.me/' + lead.phone.replace(/[^0-9]/g, '') + '?text=' + encodeURIComponent(waMsg) : '';
+
+    leadHtml += '<div class="free-lead-card">';
+    leadHtml += '<div class="free-lead-name">' + escHtml(lead.name) + '</div>';
+    leadHtml += '<div class="free-lead-meta">';
+    if (lead.group) leadHtml += '<strong>' + escHtml(lead.group) + '</strong>';
+    if (lead.distance) leadHtml += ' \u00b7 ' + lead.distance + ' km away';
+    if (lead.rating) leadHtml += ' \u00b7 ' + lead.rating + '\u2605 (' + (lead.reviews || 0) + ' reviews)';
+    leadHtml += '</div>';
+    if (lead.fitReason) leadHtml += '<div class="free-lead-fit">' + escHtml(lead.fitReason) + '</div>';
+    if (waMsg) leadHtml += '<div class="free-lead-msg">' + escHtml(waMsg) + '</div>';
+    if (waHref) leadHtml += '<a href="' + waHref + '" target="_blank" class="free-lead-wa">Message on WhatsApp</a>';
+    leadHtml += '</div>';
+  }
+  document.getElementById('oppLeadCard').innerHTML = leadHtml;
+
+  /* --- Blurred rows (group + distance, blurred) --- */
+  var blurHtml = '';
+  if (preview.blurredRows && preview.blurredRows.length > 0) {
+    for (var i = 0; i < preview.blurredRows.length; i++) {
+      var row = preview.blurredRows[i];
+      blurHtml += '<div class="blurred-row">' +
+        '<span>' + escHtml(row.group) + '</span>' +
+        '<span>' + (row.distance > 0 ? row.distance + ' km' : '') + '</span>' +
+        '</div>';
+    }
+  }
+  document.getElementById('oppBlurredRows').innerHTML = blurHtml;
+
+  /* --- Customer groups: top 3 visible, rest as blurred placeholders --- */
+  var groupsHtml = '';
+  if (preview.groups && preview.groups.length > 0) {
+    groupsHtml += '<div style="font-size:11px;letter-spacing:.15em;text-transform:uppercase;color:var(--grey2);margin-bottom:12px;font-family:\'Tenor Sans\',sans-serif">YOUR CUSTOMER GROUPS</div>';
+    for (var gi = 0; gi < preview.groups.length; gi++) {
+      groupsHtml += '<div style="font-size:14px;color:var(--white);padding:8px 0;border-bottom:1px solid var(--border2)">' + escHtml(preview.groups[gi]) + '</div>';
+    }
+    /* Add 3 blurred placeholder groups */
+    for (var bi = 0; bi < 3; bi++) {
+      groupsHtml += '<div style="font-size:14px;color:var(--grey1);padding:8px 0;border-bottom:1px solid var(--border2);filter:blur(4px);user-select:none">Similar business type ' + (bi + 4) + '</div>';
+    }
+  }
+  document.getElementById('oppGroups').innerHTML = groupsHtml;
+
+  /* --- Blur all 5 tabs with unlock cards --- */
+  showFreeUnlockOnAllTabs(n);
 }
 
 /* ═══════════════════════════════════════════

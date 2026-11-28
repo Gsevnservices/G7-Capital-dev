@@ -1381,6 +1381,18 @@ async function handleSubmit() {
         body: JSON.stringify(_emailBody) }).catch(function(){});
     } catch (e) {}
 
+    /* For free users: kick off the free lead preview in the background
+       so it's ready by the time result.html loads. Fire-and-forget. */
+    fetch(SCOUT_WORKER + '/billing/status', { headers: _authH })
+      .then(function(r) { return r.json(); })
+      .then(function(bs) {
+        if (bs.status !== 'active') {
+          fetch(SCOUT_WORKER + '/scout/free-lead-run', {
+            method: 'POST', headers: _authH
+          }).catch(function() {});
+        }
+      }).catch(function() {});
+
     window.location.href = 'result.html';
 
   } catch (err) {
