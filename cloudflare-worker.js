@@ -2103,6 +2103,41 @@ function buildWelcomeEmail(opts) {
   }
 }
 function emailQuote(text) { return '<div style="border-left:3px solid #e6e2d8;padding:8px 14px;margin:6px 0;font-size:13px;color:#555;line-height:1.6">' + escEmail(text) + '</div>'; }
+
+/* Build the free-nudge email (2 days after free analysis, still free).
+   opts: { siteUrl, firstName, firmCode, n, groupName } — firstName/firmCode raw. */
+function buildFreeNudgeEmail(opts) {
+  var _esc = escEmail;
+  var rawFirst = (opts.firstName || '').trim();
+  var hiName = rawFirst ? _esc(rawFirst) : 'there';
+  var n = opts.n || 0;
+  var gName = _esc(opts.groupName || 'businesses');
+  var siteUrl = opts.siteUrl;
+
+  var headline = n + ' businesses near you are still waiting';
+  var bodyLine = n >= 5
+    ? 'Scout found <strong>' + n + ' businesses</strong> near you that could become your customers.'
+    : 'Scout found <strong>' + n + ' strong matches</strong> near you.';
+
+  var shell = emailShell({
+    siteUrl: siteUrl, headerLabel: 'Scout',
+    greeting: '<div style="font-size:18px;color:#111;margin-top:8px">Hi ' + hiName + ', ' + headline.toLowerCase() + '</div>',
+    textGreeting: 'Hi ' + (rawFirst || 'there') + ', ' + headline.toLowerCase() + '\n\n',
+    htmlParts: [
+      emailRow(bodyLine),
+      emailRow('Your first match is a <strong>' + gName + '</strong> — name, number, and a ready message are waiting for you.'),
+      emailGreyRow('Unlock all of them: ₹3,000/month. Full refund within 7 days.')
+    ],
+    textParts: [
+      (n >= 5 ? 'Scout found ' + n + ' businesses near you that could become your customers.' : 'Scout found ' + n + ' strong matches near you.') +
+      '\n\nYour first match is a ' + (opts.groupName || 'business') + ' — name, number, and a ready message are waiting for you.' +
+      '\n\nUnlock all of them: ₹3,000/month. Full refund within 7 days.'
+    ],
+    mainButton: { url: siteUrl + '/scout/pricing.html', label: 'Unlock All ' + n + ' Businesses' },
+    footerLine: 'Your leads are waiting.'
+  });
+  return { subject: headline, html: shell.html, text: shell.text };
+}
 function emailSafeUrl(u) { return /^https:\/\//i.test(u || '') ? u : ''; }
 function tapWord(n) { return n === 1 ? '1 tap' : n + ' taps'; }
 
@@ -5306,6 +5341,175 @@ async function rebuildLeadProfile(env, firmCode, context, city, cost) {
   return profile;
 }
 
+/* ═══════════════════════════════════════════════════════════════════
+   FREE LEAD PREVIEW — one-time preview run for free-tier firms.
+   Does 1 text search, 1 place details, 1 message gen.
+   Stores result in KV as scout:freelead:{firmCode}.
+   Returns { n, unlockedLead, blurredRows, groups, costUsd, createdAt }.
+   ═══════════════════════════════════════════════════════════════════ */
+async function runFreeLeadPreview(env, firmCode, cost) {
+  /* Idempotent — return cached result if already run */
+  var existing = await env.G7_KV.get('scout:freelead:' + firmCode, 'json');
+  if (existing) return existing;
+
+  /* Load market context (location + business description) */
+  var saved = await getMarketContext(env, firmCode);
+  if (!saved || !saved.context) return { error: 'no_context' };
+  var bizContext = saved.context;
+  var city = saved.city || '';
+
+  /* Load or rebuild lead profile */
+  var profileJson = await getLeadProfile(env, firmCode);
+  if (profileJson) { correctProfileTypes(profileJson); applyGroupTypeRules(profileJson); }
+  if (!profileJson) {
+    profileJson = await rebuildLeadProfile(env, firmCode, bizContext, city, cost);
+    if (!profileJson) return { error: 'no_profile' };
+  }
+
+  var enabledGroups = (profileJson.groups || []).filter(function(g) { return g.enabled !== false; });
+  if (enabledGroups.length === 0) return { error: 'no_groups' };
+
+  /* Resolve firm location: ownLocation > first areaCoord > geocode city */
+  var firmLat = 0, firmLng = 0;
+  if (profileJson.ownLocation && profileJson.ownLocation.lat) {
+    firmLat = profileJson.ownLocation.lat; firmLng = profileJson.ownLocation.lng;
+  } else if (profileJson.areaCoords) {
+    var _acKeys = Object.keys(profileJson.areaCoords);
+    if (_acKeys.length > 0) {
+      var _ac = profileJson.areaCoords[_acKeys[0]];
+      firmLat = _ac.lat || 0; firmLng = _ac.lng || 0;
+    }
+  }
+  if (!firmLat && city && env.GOOGLE_PLACES_KEY) {
+    try {
+      var _geoR = await placesTextSearch(env, city, 0, 0, 50000, 1);
+      recordPlacesCost(cost, 1, 0);
+      if (_geoR.length > 0) { firmLat = _geoR[0].lat; firmLng = _geoR[0].lng; }
+    } catch (e) {}
+  }
+
+  /* Pick first group and build query */
+  var group = enabledGroups[0];
+  var queries = group.queries || [group.name + ' near ' + city];
+  var query = queries[0];
+  var radiusM = (profileJson.radiusKm || 5) * 1000;
+
+  /* 1 text search */
+  var results = [];
+  try {
+    results = await placesTextSearch(env, query, firmLat, firmLng, radiusM, 20);
+    recordPlacesCost(cost, 1, 0);
+  } catch (e) {
+    return { error: 'search_failed', detail: String(e.message || e).slice(0, 200) };
+  }
+
+  /* Filter: remove closed businesses */
+  results = results.filter(function(r) { return r.status !== 'CLOSED_PERMANENTLY'; });
+
+  /* Calculate distance from firm for each result */
+  if (firmLat && firmLng) {
+    results.forEach(function(r) {
+      r.distance = haversineKm(firmLat, firmLng, r.lat, r.lng);
+    });
+  } else {
+    results.forEach(function(r) { r.distance = 0; });
+  }
+
+  /* Sort by rating descending, then distance ascending */
+  results.sort(function(a, b) { return (b.rating - a.rating) || (a.distance - b.distance); });
+
+  var N = results.length;
+
+  /* Get details + generate message for top 1 lead */
+  var unlockedLead = null;
+  if (results.length > 0) {
+    var top = results[0];
+    try {
+      var details = await placeDetails(env, top.placeId);
+      recordPlacesCost(cost, 0, 1);
+
+      /* Determine reachable channel */
+      var phone = details.phone || '';
+      var channels = {};
+      if (phone) channels.whatsapp = true;
+      else if (details.website) channels.email = true;
+      else channels.visit = true;
+
+      /* Build lead object for message generation */
+      var leadObj = {
+        name: top.name,
+        _groupName: group.name,
+        _groupOffer: group.offer || '',
+        fitReason: group.trigger || ('Located nearby' + (top.distance ? ' (' + top.distance.toFixed(1) + ' km)' : ''))
+      };
+
+      /* Resolve language */
+      var lang = 'Hinglish';
+      try {
+        var _fpUser = await env.G7_KV.get('auth:users:' + firmCode, 'json');
+        if (_fpUser && _fpUser.messageLanguage) lang = _fpUser.messageLanguage;
+        if (/regional/i.test(lang)) lang = 'Hinglish';
+      } catch (e) {}
+
+      /* Generate messages (1 lead) */
+      var msgs = await generateLeadMessages(env, [leadObj], profileJson, bizContext, lang, cost, city);
+
+      unlockedLead = {
+        name: top.name,
+        phone: phone,
+        group: group.name,
+        fitReason: leadObj.fitReason,
+        messages: leadObj.messages || {},
+        address: details.address || '',
+        mapsUrl: details.mapsUrl || '',
+        website: details.website || '',
+        rating: top.rating,
+        reviews: top.reviews,
+        distance: parseFloat((top.distance || 0).toFixed(1)),
+        channels: channels
+      };
+    } catch (e) {
+      /* Details/message gen failed — still store N and blurred rows */
+    }
+  }
+
+  /* Blurred rows: next 10 (group + distance only) */
+  var blurredRows = results.slice(1, 11).map(function(r) {
+    return {
+      group: group.name,
+      distance: parseFloat((r.distance || 0).toFixed(1))
+    };
+  });
+
+  /* Top 3 group names from profile */
+  var topGroups = enabledGroups.slice(0, 3).map(function(g) { return g.name; });
+
+  /* Extract competitor gap from analysis if available */
+  var competitorGap = '';
+  try {
+    var gapMatch = bizContext.match(/COMPETITORS?:\s*(.+)/i);
+    if (gapMatch) {
+      var gapLine = gapMatch[1].trim();
+      var weaker = gapLine.match(/weaker\s+at:\s*(.+)/i);
+      if (weaker) competitorGap = weaker[1].trim().split(/[,|]/)[0].trim();
+    }
+  } catch (e) {}
+
+  /* Store preview — never expires (one-time per firm) */
+  var preview = {
+    n: N,
+    unlockedLead: unlockedLead,
+    blurredRows: blurredRows,
+    groups: topGroups,
+    competitorGap: competitorGap,
+    costUsd: parseFloat(cost.usd.toFixed(4)),
+    createdAt: new Date().toISOString()
+  };
+
+  await kvPut(env, 'scout:freelead:' + firmCode, JSON.stringify(preview));
+  return preview;
+}
+
 /* ── Main lead generation — pool-first, max 1-2 Text Search/day ── */
 async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var dryRun = opts && opts.dryRun;
@@ -8093,6 +8297,22 @@ export default {
       });
     }
 
+    // POST /admin/test-free-nudge — dev-only: send test free-nudge email
+    if (request.method === 'POST' && path === '/admin/test-free-nudge') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'Not found' }, 404);
+      var _tnBody; try { _tnBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_tnBody.adminPassword || _tnBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'forbidden' }, 403);
+      var _tnTo = String(_tnBody.to || '').trim().toLowerCase();
+      if (!_tnTo) return jsonResponse({ error: 'to (email) required' }, 400);
+      var _tnSiteUrl = (env.SITE_URL || '').replace(/\/$/, '');
+      var _tnMail = buildFreeNudgeEmail({
+        siteUrl: _tnSiteUrl, firstName: _tnBody.testName || 'Test',
+        firmCode: 'TESTNUDGE', n: _tnBody.n || 14, groupName: _tnBody.groupName || 'Coworking space'
+      });
+      var _tnRes = await sendEmail(env, _tnTo, _tnMail.subject, _tnMail.text, _tnMail.html, {}, { fromName: 'Scout by G7' });
+      return jsonResponse({ ok: _tnRes.ok, resendId: _tnRes.id || null });
+    }
+
     // POST /admin/backfill-email-index — { adminPassword }
     // Scans all auth:users:* records and writes auth:email:{email} → firmCode
     // for any user with a recoveryEmail. Never overwrites existing entries.
@@ -9415,7 +9635,11 @@ export default {
       var _ltSess = await validateSession(request, env);
       if (!_ltSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _ltActive = await isBillingActive(env, _ltSess.firmCode);
-      if (!_ltActive) return limitResponse('leads', 'none', 0, 0, 'day', 'Start your plan to see leads.', 'billing');
+      if (!_ltActive) {
+        /* Return free preview stub so the frontend can show the unlock card */
+        var _ltFP = await env.G7_KV.get('scout:freelead:' + _ltSess.firmCode, 'json');
+        return jsonResponse({ free: true, leads: [], preview: _ltFP || null });
+      }
       var _ltDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
 
       /* ── Build the full lead list from D1 (authoritative) ── */
@@ -9946,6 +10170,9 @@ export default {
     if (request.method === 'GET' && path === '/scout/leads/stats') {
       var _lsSess = await validateSession(request, env);
       if (!_lsSess) return jsonResponse({ error: 'unauthorized' }, 401);
+      /* Free-tier: return zeroed stats */
+      var _lsActive = await isBillingActive(env, _lsSess.firmCode);
+      if (!_lsActive) return jsonResponse({ stats: {}, weekFunnel: [], replyTypes: [], free: true });
       if (!env.DB) return jsonResponse({ stats: null });
 
       try {
@@ -10687,6 +10914,42 @@ export default {
     }
 
     // ─────────────────────────────────────────────────────────────
+    // POST /scout/free-lead-run — trigger one-time free lead preview
+    // Idempotent: returns cached data if already run.
+    // ─────────────────────────────────────────────────────────────
+    if (request.method === 'POST' && path === '/scout/free-lead-run') {
+      var _flSess = await validateSession(request, env);
+      if (!_flSess) return jsonResponse({ error: 'unauthorized' }, 401);
+      /* Only for free-tier firms */
+      var _flActive = await isBillingActive(env, _flSess.firmCode);
+      if (_flActive) return jsonResponse({ paid: true });
+      var _flDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+      var _flCost = newCostAccum();
+      try {
+        var _flResult = await runFreeLeadPreview(env, _flSess.firmCode, _flCost);
+        await flushCost(env, _flDay, _flSess.firmCode, _flCost);
+        return jsonResponse(_flResult);
+      } catch (e) {
+        await flushCost(env, _flDay, _flSess.firmCode, _flCost);
+        return jsonResponse({ error: 'free_lead_run_failed', detail: String(e.message || e).slice(0, 300) }, 500);
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // GET /scout/free-preview — read stored free lead preview data
+    // Returns { paid: true } for active billing, or preview data.
+    // ─────────────────────────────────────────────────────────────
+    if (request.method === 'GET' && path === '/scout/free-preview') {
+      var _fpSess = await validateSession(request, env);
+      if (!_fpSess) return jsonResponse({ error: 'unauthorized' }, 401);
+      var _fpActive = await isBillingActive(env, _fpSess.firmCode);
+      if (_fpActive) return jsonResponse({ paid: true });
+      var _fpData = await env.G7_KV.get('scout:freelead:' + _fpSess.firmCode, 'json');
+      if (!_fpData) return jsonResponse({ noPreview: true });
+      return jsonResponse(_fpData);
+    }
+
+    // ─────────────────────────────────────────────────────────────
     // GET /scout/recovery-email — returns current recovery email.
     // ─────────────────────────────────────────────────────────────
     if (request.method === 'GET' && path === '/scout/recovery-email') {
@@ -10987,6 +11250,9 @@ export default {
       const session = await validateSession(request, env);
       if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
       if (!env.DB) return jsonResponse({ error: 'D1 not available' }, 501);
+      /* Free-tier: return empty list — no real customer data leaves the server */
+      var _csActive = await isBillingActive(env, session.firmCode);
+      if (!_csActive) return jsonResponse({ customers: [], serverTime: new Date().toISOString(), free: true });
       await ensureCustomersMigrated(env, session.firmCode);
       const since = url.searchParams.get('since') || '';
       const stage = url.searchParams.get('stage') || '';
@@ -12551,6 +12817,48 @@ export default {
         }
       }
       report.billingCron = _billingCron;
+
+      /* ── Free-nudge emails: 2+ days after free analysis, still free ── */
+      var _nudgeReport = [];
+      try {
+        var _nudgeCursor;
+        do {
+          var _nudgePage = await env.G7_KV.list({ prefix: 'scout:freelead:', cursor: _nudgeCursor });
+          for (var _nk of _nudgePage.keys) {
+            var _nFirm = _nk.name.slice('scout:freelead:'.length);
+            if (!_nFirm) continue;
+            /* Already sent? */
+            var _nudgeDedup = 'email:freenudge:' + _nFirm;
+            if (await env.G7_KV.get(_nudgeDedup)) { _nudgeReport.push({ firm: _nFirm, status: 'already_sent' }); continue; }
+            /* Still free? */
+            var _nBActive = await isBillingActive(env, _nFirm);
+            if (_nBActive) { _nudgeReport.push({ firm: _nFirm, status: 'paid' }); continue; }
+            /* Created 2+ days ago? */
+            var _nPreview = await env.G7_KV.get('scout:freelead:' + _nFirm, 'json');
+            if (!_nPreview || !_nPreview.createdAt) { _nudgeReport.push({ firm: _nFirm, status: 'no_data' }); continue; }
+            var _nAgeMs = Date.now() - new Date(_nPreview.createdAt).getTime();
+            if (_nAgeMs < 2 * 86400000) { _nudgeReport.push({ firm: _nFirm, status: 'too_soon', ageH: Math.round(_nAgeMs / 3600000) }); continue; }
+            /* Has email? */
+            var _nUser = await env.G7_KV.get('auth:users:' + _nFirm, 'json');
+            if (!_nUser || !_nUser.recoveryEmail) { _nudgeReport.push({ firm: _nFirm, status: 'no_email' }); continue; }
+            /* Build and send */
+            var _nFirstName = (_nUser.contactName || '').split(' ')[0];
+            var _nGroupName = (_nPreview.unlockedLead && _nPreview.unlockedLead.group) || (_nPreview.groups && _nPreview.groups[0]) || 'business';
+            var _nMail = buildFreeNudgeEmail({
+              siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
+              firstName: _nFirstName, firmCode: _nFirm,
+              n: _nPreview.n || 0, groupName: _nGroupName
+            });
+            var _nRes = await sendEmail(env, _nUser.recoveryEmail, _nMail.subject, _nMail.text, _nMail.html, {}, { fromName: 'Scout by G7' });
+            await kvPut(env, _nudgeDedup, '1', { expirationTtl: 365 * 86400 });
+            _nudgeReport.push({ firm: _nFirm, status: 'sent', resendId: _nRes.id || null });
+          }
+          _nudgeCursor = _nudgePage.list_complete ? undefined : _nudgePage.cursor;
+        } while (_nudgeCursor);
+      } catch (e) {
+        _nudgeReport.push({ error: String(e.message || e).slice(0, 200) });
+      }
+      report.freeNudge = _nudgeReport;
 
       report.leads = _devLeadReport;
       report.morningEmail = _devMeReport;

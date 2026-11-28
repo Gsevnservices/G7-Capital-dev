@@ -240,6 +240,16 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
   <div class="page-heading">Customers</div>
   <div class="page-sub">Track every person you've contacted. Scout tells you who needs a follow-up today.</div>
 
+  <!-- Unlock card — shown for free-tier users instead of pipeline content -->
+  <div id="pipelineUnlockCard" style="display:none">
+    <div class="unlock-card" style="text-align:center;padding:48px 24px;max-width:400px;margin:40px auto">
+      <div style="font-family:'Cormorant Garamond',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px">Unlock your customers</div>
+      <div style="font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:24px">Try Scout for 7 days. Full refund if it doesn't work for you.</div>
+      <a href="pricing.html" style="display:inline-block;background:var(--gold,#C9A84C);color:#080808;font-family:'Tenor Sans',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px 32px;text-decoration:none">Unlock your pipeline &#x2014; &#x20b9;3,000/month</a>
+      <div style="font-size:11px;color:var(--grey2,#5A5855);margin-top:16px">Your first 5 leads arrive tomorrow morning.</div>
+    </div>
+  </div>
+
   <!-- ══════════════════════════════════════
        HOW PEOPLE FIND YOU ON GOOGLE
   ══════════════════════════════════════ -->
@@ -1193,7 +1203,22 @@ window.addEventListener('DOMContentLoaded', async function() {
     var _bgR = await fetch(SCOUT_WORKER + '/billing/status', { headers: { 'Authorization': 'Bearer ' + token } });
     if (_bgR.ok) {
       var _bgD = await _bgR.json();
-      if (_bgD.status !== 'active') { window.location.href = 'pricing.html?reason=billing'; return; }
+      if (_bgD.status !== 'active') {
+        /* Show unlock card; hide all pipeline content sections */
+        document.getElementById('pipelineUnlockCard').style.display = '';
+        var _pw = document.querySelector('.page-wrap');
+        if (_pw) {
+          Array.prototype.forEach.call(_pw.children, function(child) {
+            if (child.id !== 'pipelineUnlockCard' &&
+                !child.classList.contains('page-eyebrow') &&
+                !child.classList.contains('page-heading') &&
+                !child.classList.contains('page-sub')) {
+              child.style.display = 'none';
+            }
+          });
+        }
+        return;
+      }
     }
   } catch (e) {}
 

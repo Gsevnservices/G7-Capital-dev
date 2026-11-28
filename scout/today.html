@@ -304,17 +304,31 @@ window.addEventListener('DOMContentLoaded', async function() {
   checkSetupBanner();
 });
 
+function showLeadsUnlockCard() {
+  document.getElementById('pageSub').textContent = '';
+  var el = document.getElementById('leadsSection');
+  el.style.display = '';
+  el.innerHTML = '<div class="unlock-card" style="text-align:center;padding:48px 24px;max-width:400px;margin:40px auto">' +
+    '<div style="font-family:\'Cormorant Garamond\',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px">Unlock your full plan</div>' +
+    '<div style="font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:24px">Try Scout for 7 days. Full refund if it doesn\'t work for you.</div>' +
+    '<a href="pricing.html" style="display:inline-block;background:var(--gold,#C9A84C);color:#080808;font-family:\'Tenor Sans\',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px 32px;text-decoration:none">Unlock your leads \u2014 \u20b93,000/month</a>' +
+    '<div style="font-size:11px;color:var(--grey2,#5A5855);margin-top:16px">Your first 5 leads arrive tomorrow morning.</div>' +
+  '</div>';
+}
+
 async function loadToday() {
   try {
     var r = await fetch(SCOUT_WORKER + '/scout/leads/today', { headers: _auth });
     if (r.status === 401) { scoutSessionExpired(); return; }
-    /* Billing gate: 402 with reason=billing → redirect to pricing */
+    /* Billing gate: 402 with reason=billing → show unlock card */
     if (r.status === 402) {
       var _gateData = await r.json();
-      if (_gateData.reason === 'billing') { window.location.href = 'pricing.html?reason=leads'; return; }
+      if (_gateData.reason === 'billing') { showLeadsUnlockCard(); return; }
     }
     if (!r.ok) throw new Error('Failed to load');
     _todayData = await r.json();
+    /* Free-tier preview response: API returned 200 but free:true */
+    if (_todayData.free === true) { showLeadsUnlockCard(); return; }
   } catch (e) {
     document.getElementById('pageSub').textContent = 'Could not load leads. Check your connection.';
     return;
