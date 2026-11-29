@@ -1419,7 +1419,14 @@ window.addEventListener('DOMContentLoaded', async function() {
   /* Read pending result from localStorage */
   var raw = localStorage.getItem(scoutKey('scout_pending_result'));
   if (!raw) {
-    showError('No Scout analysis found. Please submit a business profile first.');
+    /* Free firm with no server-side analysis: offer to run it */
+    var _noRawEl = document.getElementById('tab1Content');
+    if (_noRawEl) {
+      _noRawEl.innerHTML = '<div style="padding:40px 24px;text-align:center">' +
+        '<div style="font-size:14px;color:var(--grey1);margin-bottom:16px">No analysis found on this device.</div>' +
+        '<button onclick="rerunAnalysis()" style="background:var(--amber);color:#000;border:none;padding:10px 24px;border-radius:6px;font-family:\'Tenor Sans\',sans-serif;font-size:13px;cursor:pointer">Re-run my analysis</button></div>';
+    }
+    document.body.style.visibility = 'visible';
     return;
   }
 
@@ -1761,9 +1768,12 @@ function showFreePreview(preview) {
   var leadHtml = '';
   var lead = preview.unlockedLead;
   if (lead) {
-    var waMsg = (lead.messages && (lead.messages.whatsapp || lead.messages.first)) || '';
-    var waHref = lead.phone ?
-      'https://wa.me/' + lead.phone.replace(/[^0-9]/g, '') + '?text=' + encodeURIComponent(waMsg) : '';
+    var _flMsg = (lead.messages && (lead.messages.whatsapp || lead.messages.first)) || '';
+    /* Normalise phone: strip non-digits, drop leading 0 or +91, prefix 91 */
+    var _flRaw = (lead.phoneNorm || lead.phone || '').replace(/[^0-9]/g, '');
+    if (_flRaw.indexOf('0') === 0) _flRaw = _flRaw.slice(1);
+    if (_flRaw.length === 10) _flRaw = '91' + _flRaw;
+    var _flIsMobile = lead.isMobile !== undefined ? lead.isMobile : (_flRaw.length === 12 && /^91[6-9]/.test(_flRaw));
 
     leadHtml += '<div class="free-lead-card">';
     leadHtml += '<div class="free-lead-name">' + escHtml(lead.name) + '</div>';
@@ -1773,8 +1783,14 @@ function showFreePreview(preview) {
     if (lead.rating) leadHtml += ' \u00b7 ' + lead.rating + '\u2605 (' + (lead.reviews || 0) + ' reviews)';
     leadHtml += '</div>';
     if (lead.fitReason) leadHtml += '<div class="free-lead-fit">' + escHtml(lead.fitReason) + '</div>';
-    if (waMsg) leadHtml += '<div class="free-lead-msg">' + escHtml(waMsg) + '</div>';
-    if (waHref) leadHtml += '<a href="' + waHref + '" target="_blank" class="free-lead-wa">Message on WhatsApp</a>';
+    if (_flMsg) leadHtml += '<div class="free-lead-msg">' + escHtml(_flMsg) + '</div>';
+    if (_flIsMobile && _flRaw) {
+      leadHtml += '<a href="https://wa.me/' + _flRaw + '?text=' + encodeURIComponent(_flMsg) + '" target="_blank" class="free-lead-wa">Message on WhatsApp</a>';
+    } else if (_flRaw) {
+      /* Non-mobile number — show Call button + copy-message hint */
+      leadHtml += '<a href="tel:+' + _flRaw + '" class="free-lead-wa" style="background:#3478F6">Call</a>';
+      if (_flMsg) leadHtml += '<div style="font-size:11px;color:var(--grey1);margin-top:6px">Copy the message above, then call and introduce yourself.</div>';
+    }
     leadHtml += '</div>';
   }
   document.getElementById('oppLeadCard').innerHTML = leadHtml;

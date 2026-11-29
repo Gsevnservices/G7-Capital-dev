@@ -2387,15 +2387,19 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
       if (lReason) leadHtml += '<br><span style="font-size:12px;color:#666;line-height:1.5">' + lReason + '</span>';
       var waMsg = (lead.messages && lead.messages.first) || '';
       var lPhone = waPhone(lead.phone);
-      if (lPhone && waMsg) {
+      var lIsMobile = lPhone.length === 12 && /^91[6-9]/.test(lPhone);
+      if (lPhone && lIsMobile && waMsg) {
         var waUrl = emailSafeUrl('https://wa.me/' + lPhone + '?text=' + encodeURIComponent(waMsg));
         leadHtml += '<br><a href="' + escEmail(waUrl) + '" style="display:inline-block;background:#25D366;color:#fff;padding:6px 14px;border-radius:4px;text-decoration:none;font-size:12px;margin-top:6px">WhatsApp</a>';
+      } else if (lPhone) {
+        leadHtml += '<br><a href="tel:+' + escEmail(lPhone) + '" style="display:inline-block;background:#3478F6;color:#fff;padding:6px 14px;border-radius:4px;text-decoration:none;font-size:12px;margin-top:6px">Call</a>';
       }
       htmlParts.push(emailRow(leadHtml));
       var leadText = '  ' + (lead.name || 'New lead');
       if (lead.group) leadText += '\n    ' + lead.group;
       if (lead.fitReason) leadText += '\n    ' + lead.fitReason;
-      if (lPhone && waMsg) leadText += '\n    WhatsApp: https://wa.me/' + lPhone + '?text=' + encodeURIComponent(waMsg);
+      if (lPhone && lIsMobile && waMsg) leadText += '\n    WhatsApp: https://wa.me/' + lPhone + '?text=' + encodeURIComponent(waMsg);
+      else if (lPhone) leadText += '\n    Call: +' + lPhone;
       textParts.push(leadText);
     }
     if (leads.length > 8) {
@@ -5545,56 +5549,91 @@ async function runFreeLeadPreview(env, firmCode, cost) {
 
   var N = results.length;
 
-  /* Get details + generate message for top 1 lead */
+  /* Get details + generate message for top 1 lead.
+     Prefer a candidate whose phone normalises to an Indian mobile (10 digits
+     starting with 6-9) so the WhatsApp link is reachable. Try up to 3
+     candidates; fall back to whatever we got. */
   var unlockedLead = null;
   if (results.length > 0) {
-    var top = results[0];
-    try {
-      var details = await placeDetails(env, top.placeId);
-      recordPlacesCost(cost, 0, 1);
-
-      /* Determine reachable channel */
-      var phone = details.phone || '';
-      var channels = {};
-      if (phone) channels.whatsapp = true;
-      else if (details.website) channels.email = true;
-      else channels.visit = true;
-
-      /* Build lead object for message generation */
-      var leadObj = {
-        name: top.name,
-        _groupName: group.name,
-        _groupOffer: group.offer || '',
-        fitReason: group.trigger || ('Located nearby' + (top.distance ? ' (' + top.distance.toFixed(1) + ' km)' : ''))
-      };
-
-      /* Resolve language */
-      var lang = 'Hinglish';
+    var _fpPickedIdx = -1;
+    var _fpPickedDetails = null;
+    var _fpPickedNorm = '';
+    var _fpFirstDetails = null;
+    var _fpFirstIdx = 0;
+    var _fpTrials = Math.min(results.length, 3);
+    for (var _fpTi = 0; _fpTi < _fpTrials; _fpTi++) {
       try {
-        var _fpUser = await env.G7_KV.get('auth:users:' + firmCode, 'json');
-        if (_fpUser && _fpUser.messageLanguage) lang = _fpUser.messageLanguage;
-        if (/regional/i.test(lang)) lang = 'Hinglish';
-      } catch (e) {}
+        var _fpDet = await placeDetails(env, results[_fpTi].placeId);
+        recordPlacesCost(cost, 0, 1);
+        if (_fpTi === 0) { _fpFirstDetails = _fpDet; _fpFirstIdx = 0; }
+        var _fpNorm = waPhone(_fpDet.phone || '');
+        /* Indian mobile: 12 digits starting with 91 + (6-9) */
+        if (_fpNorm.length === 12 && /^91[6-9]/.test(_fpNorm)) {
+          _fpPickedIdx = _fpTi;
+          _fpPickedDetails = _fpDet;
+          _fpPickedNorm = _fpNorm;
+          break;
+        }
+      } catch (_fpE) {}
+    }
+    /* Fallback: use first candidate regardless of phone type */
+    if (_fpPickedIdx === -1 && _fpFirstDetails) {
+      _fpPickedIdx = _fpFirstIdx;
+      _fpPickedDetails = _fpFirstDetails;
+      _fpPickedNorm = waPhone(_fpPickedDetails.phone || '');
+    }
+    if (_fpPickedDetails) {
+      var top = results[_fpPickedIdx];
+      var details = _fpPickedDetails;
+      try {
+        /* Determine reachable channel — mobile gets WhatsApp, else Call */
+        var phone = details.phone || '';
+        var phoneNorm = _fpPickedNorm;
+        var isMobile = phoneNorm.length === 12 && /^91[6-9]/.test(phoneNorm);
+        var channels = {};
+        if (isMobile) channels.whatsapp = true;
+        if (phone) channels.call = true;
+        if (!phone && details.website) channels.email = true;
+        if (!phone && !details.website) channels.visit = true;
 
-      /* Generate messages (1 lead) */
-      var msgs = await generateLeadMessages(env, [leadObj], profileJson, bizContext, lang, cost, city);
+        /* Build lead object for message generation */
+        var leadObj = {
+          name: top.name,
+          _groupName: group.name,
+          _groupOffer: group.offer || '',
+          fitReason: group.trigger || ('Located nearby' + (top.distance ? ' (' + top.distance.toFixed(1) + ' km)' : ''))
+        };
 
-      unlockedLead = {
-        name: top.name,
-        phone: phone,
-        group: group.name,
-        fitReason: leadObj.fitReason,
-        messages: leadObj.messages || {},
-        address: details.address || '',
-        mapsUrl: details.mapsUrl || '',
-        website: details.website || '',
-        rating: top.rating,
-        reviews: top.reviews,
-        distance: parseFloat((top.distance || 0).toFixed(1)),
-        channels: channels
-      };
-    } catch (e) {
-      /* Details/message gen failed — still store N and blurred rows */
+        /* Resolve language */
+        var lang = 'Hinglish';
+        try {
+          var _fpUser = await env.G7_KV.get('auth:users:' + firmCode, 'json');
+          if (_fpUser && _fpUser.messageLanguage) lang = _fpUser.messageLanguage;
+          if (/regional/i.test(lang)) lang = 'Hinglish';
+        } catch (e) {}
+
+        /* Generate messages (1 lead) */
+        var msgs = await generateLeadMessages(env, [leadObj], profileJson, bizContext, lang, cost, city);
+
+        unlockedLead = {
+          name: top.name,
+          phone: phone,
+          phoneNorm: phoneNorm,
+          isMobile: isMobile,
+          group: group.name,
+          fitReason: leadObj.fitReason,
+          messages: leadObj.messages || {},
+          address: details.address || '',
+          mapsUrl: details.mapsUrl || '',
+          website: details.website || '',
+          rating: top.rating,
+          reviews: top.reviews,
+          distance: parseFloat((top.distance || 0).toFixed(1)),
+          channels: channels
+        };
+      } catch (e) {
+        /* Details/message gen failed — still store N and blurred rows */
+      }
     }
   }
 
