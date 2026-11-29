@@ -1279,10 +1279,23 @@ async function handleSubmit() {
       throw new Error('Scout error ' + response.status + ': ' + errBody);
     }
 
-    /* Read SSE stream using readSSEStream() from scout.js */
-    var streamResult = await readSSEStream(response, onAnalysisProgress);
-    var scoutOutput  = streamResult.text;
-    var streamComplete = streamResult.complete;
+    /* Detect redacted JSON response (free users) vs SSE stream (paid users) */
+    var contentType = response.headers.get('content-type') || '';
+    var scoutOutput, streamComplete;
+
+    if (contentType.indexOf('application/json') !== -1) {
+      /* Free user: server buffered the analysis and returned redacted JSON */
+      var redactedBody = await response.json();
+      scoutOutput = redactedBody.output || '';
+      streamComplete = !!redactedBody.complete;
+      /* Simulate progress for the loading screen */
+      if (typeof onAnalysisProgress === 'function') onAnalysisProgress(50000);
+    } else {
+      /* Paid user: read SSE stream using readSSEStream() from scout.js */
+      var streamResult = await readSSEStream(response, onAnalysisProgress);
+      scoutOutput  = streamResult.text;
+      streamComplete = streamResult.complete;
+    }
 
     if (!scoutOutput) throw new Error('Scout returned an empty response. Please try again.');
 
@@ -1321,9 +1334,16 @@ async function handleSubmit() {
         var retryErr = await retryResponse.text();
         throw new Error('Scout error ' + retryResponse.status + ': ' + retryErr);
       }
-      var retryStream = await readSSEStream(retryResponse, onAnalysisProgress);
-      scoutOutput    = retryStream.text;
-      streamComplete = retryStream.complete;
+      var retryCT = retryResponse.headers.get('content-type') || '';
+      if (retryCT.indexOf('application/json') !== -1) {
+        var retryJson = await retryResponse.json();
+        scoutOutput = retryJson.output || '';
+        streamComplete = !!retryJson.complete;
+      } else {
+        var retryStream = await readSSEStream(retryResponse, onAnalysisProgress);
+        scoutOutput    = retryStream.text;
+        streamComplete = retryStream.complete;
+      }
       if (!scoutOutput) throw new Error('Scout returned an empty response. Please try again.');
       if (!streamComplete) {
         console.warn('[onboard] Retry also incomplete — stopReason=' +
