@@ -1560,6 +1560,33 @@ window.addEventListener('DOMContentLoaded', async function() {
         });
         return;
       }
+      /* Active — check if the stored analysis is redacted and fetch full version */
+      (function() {
+        try {
+          var _curPending = localStorage.getItem(scoutKey('scout_pending_result'));
+          if (_curPending) {
+            var _curObj = JSON.parse(_curPending);
+            var _curSo = _curObj.scoutOutput;
+            var _soParsed = typeof _curSo === 'string'
+              ? JSON.parse(_curSo.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim())
+              : _curSo;
+            if (_soParsed && _soParsed._redacted) {
+              /* Fetch full analysis from server */
+              fetch(SCOUT_WORKER + '/scout/full-analysis', {
+                headers: { 'Authorization': 'Bearer ' + _tok }
+              }).then(function(r3) { return r3.json(); }).then(function(fa) {
+                if (fa.output) {
+                  _curObj.scoutOutput = fa.output;
+                  localStorage.setItem(scoutKey('scout_pending_result'), JSON.stringify(_curObj));
+                  saveScoutStateToServer();
+                  /* Reload to re-render with full data */
+                  window.location.reload();
+                }
+              }).catch(function() {});
+            }
+          }
+        } catch (_) {}
+      })();
       /* Active — trigger lead gen */
       fetch(SCOUT_WORKER + '/scout/leads/today', {
         headers: { 'Authorization': 'Bearer ' + _tok }
@@ -1734,7 +1761,7 @@ function showFreePreview(preview) {
   var leadHtml = '';
   var lead = preview.unlockedLead;
   if (lead) {
-    var waMsg = (lead.messages && lead.messages.whatsapp) || '';
+    var waMsg = (lead.messages && (lead.messages.whatsapp || lead.messages.first)) || '';
     var waHref = lead.phone ?
       'https://wa.me/' + lead.phone.replace(/[^0-9]/g, '') + '?text=' + encodeURIComponent(waMsg) : '';
 
@@ -2009,11 +2036,17 @@ function parseAndRender(rawOutput, biz) {
       var el = document.getElementById(elId);
       if (el) el.innerHTML = '<div style="padding:24px;font-size:12px;color:var(--grey2)">Couldn\'t load this section. <button onclick="rerunAnalysis()" style="background:none;border:none;color:var(--amber);font-size:12px;font-family:inherit;cursor:pointer;text-decoration:underline;padding:0">Re-run my analysis</button></div>';
     }
-    try { renderTab1JSON(data.tab1, data); } catch(_e1) {
+    /* Skip tab renders for redacted (free) data — tabs are blurred anyway */
+    var _isRedacted = !!(data._redacted);
+    if (_isRedacted) {
+      console.log('Redacted analysis — skipping tab renderers');
+    }
+    if (!_isRedacted) try { renderTab1JSON(data.tab1, data); } catch(_e1) {
       console.error('renderTab1JSON threw:', _e1.message, _e1.stack);
       _tabFail('tab1Content');
     }
 
+    if (!_isRedacted) {
     /* Append competitor watch into My Plan (tab1Content) */
     try {
       (function() {
@@ -2076,6 +2109,7 @@ function parseAndRender(rawOutput, biz) {
     }
 
     try { updateReasoningPanel(data); } catch(_eRp) { console.error('updateReasoningPanel threw:', _eRp); }
+    } /* end if (!_isRedacted) */
 
     /* Sync to server so scout_icp_names and scout_last_targets survive the
        loadScoutStateFromServer() wipe that checkin.html runs on load.

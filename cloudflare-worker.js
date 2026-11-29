@@ -935,6 +935,96 @@ async function isBillingActive(env, firmCode) {
   return false;
 }
 
+/* ── REDACT SCOUT OUTPUT FOR FREE USERS ──
+   Keeps: economics, business name, location, date, top 3 ICP names,
+   competitor watch headline, headline scores.
+   Replaces everything else with placeholder text of similar length.
+   Input: parsed JSON object (the analysis output).
+   Returns: a new object safe for the browser. */
+function redactScoutOutput(full) {
+  if (!full || typeof full !== 'object') return full;
+
+  /* Placeholder sentence repeated to fill space */
+  var ph = 'Upgrade to your full plan to see this section. Scout has built a complete strategy for your business, covering customer types, outreach messages, weekly actions, pipeline targets and expansion opportunities. ';
+
+  function placeholderText(len) {
+    var out = '';
+    while (out.length < len) out += ph;
+    return out.slice(0, len);
+  }
+
+  function redactValue(v, keepLen) {
+    if (typeof v === 'string') return placeholderText(keepLen || v.length);
+    if (typeof v === 'number') return 0;
+    if (Array.isArray(v)) {
+      return v.map(function() {
+        return { redacted: true, placeholder: placeholderText(80) };
+      });
+    }
+    if (v && typeof v === 'object') {
+      var out = {};
+      for (var k in v) out[k] = redactValue(v[k], 80);
+      return out;
+    }
+    return v;
+  }
+
+  var r = {};
+
+  /* Keep economics intact — needed for projection */
+  r.economics = full.economics || {};
+  r.business = full.business || '';
+  r.location = full.location || '';
+  r.date = full.date || '';
+
+  /* Headline: keep scores, redact notes */
+  var hl = full.headline || {};
+  r.headline = {
+    revenueVelocity: hl.revenueVelocity || '',
+    revenueVelocityNote: placeholderText(80),
+    acquisitionEfficiency: hl.acquisitionEfficiency || '',
+    acquisitionEfficiencyNote: placeholderText(80),
+    momentumScore: hl.momentumScore || 0,
+    momentumNote: placeholderText(60)
+  };
+
+  /* Tab 1: keep top 3 ICP names only */
+  var icps = (full.tab1 && full.tab1.icps) || [];
+  var redactedIcps = icps.slice(0, 3).map(function(icp) {
+    return { name: icp.name || '', redacted: true, placeholder: placeholderText(200) };
+  });
+  r.tab1 = {
+    honestAssessment: placeholderText((full.tab1 && full.tab1.honestAssessment || '').length || 400),
+    unfairAdvantage: placeholderText(120),
+    icps: redactedIcps,
+    priorityOrder: placeholderText(60),
+    hardStops: []
+  };
+
+  /* Tab 2: fully redacted */
+  r.tab2 = redactValue(full.tab2 || {});
+
+  /* Tab 3: keep competitor watch company name, redact everything else */
+  var cw = (full.tab3 && full.tab3.competitorWatch) || {};
+  var cwRedacted = { competitor: cw.competitor || '', redacted: true, placeholder: placeholderText(200) };
+  r.tab3 = {
+    weeklyFocus: placeholderText(60),
+    days: redactValue(full.tab3 && full.tab3.days || []),
+    threeNumbers: redactValue(full.tab3 && full.tab3.threeNumbers || {}),
+    whatNotToDo: placeholderText(100),
+    competitorWatch: cwRedacted
+  };
+
+  /* Tab 4 & 5: fully redacted */
+  r.tab4 = redactValue(full.tab4 || {});
+  r.tab5 = redactValue(full.tab5 || {});
+
+  r.systemNote = null;
+  r._redacted = true;
+
+  return r;
+}
+
 /* ── ANALYSIS FAILURE RECORDER ──
    Saves a failure record to KV list (max 20, 30-day TTL), sends one
    alert email per firm per day. Never throws — fire-and-forget only. */
@@ -4492,10 +4582,10 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
   correctProfileTypes(profile);
   /* Derive allowed/blocked type rules per group (AI with keyword fallback) */
   var _bizType = '';
-  var _typeMatch = context.match(/TYPE:\s*(.+)/);
+  var _typeMatch = analysisText.match(/TYPE:\s*(.+)/);
   if (_typeMatch) { _bizType = _typeMatch[1].trim(); }
   else {
-    var _bizLine = context.match(/BUSINESS:\s*[^|]+\|\s*([^|]+)/);
+    var _bizLine = analysisText.match(/BUSINESS:\s*[^|]+\|\s*([^|]+)/);
     if (_bizLine) _bizType = _bizLine[1].trim();
   }
   await applyGroupTypeRulesAI(env, profile, _bizType, cost);
@@ -5358,13 +5448,48 @@ async function runFreeLeadPreview(env, firmCode, cost) {
   var bizContext = saved.context;
   var city = saved.city || '';
 
-  /* Load or rebuild lead profile */
+  /* Load or rebuild lead profile — retry once, then fallback to analysis groups */
   var profileJson = await getLeadProfile(env, firmCode);
   if (profileJson) { correctProfileTypes(profileJson); applyGroupTypeRules(profileJson); }
   if (!profileJson) {
-    profileJson = await rebuildLeadProfile(env, firmCode, bizContext, city, cost);
-    if (!profileJson) return { error: 'no_profile' };
+    try {
+      profileJson = await rebuildLeadProfile(env, firmCode, bizContext, city, cost);
+    } catch (e1) {
+      /* Retry once */
+      try {
+        profileJson = await rebuildLeadProfile(env, firmCode, bizContext, city, cost);
+      } catch (e2) { /* fall through to fallback */ }
+    }
   }
+  /* Fallback: extract groups from the stored full analysis */
+  if (!profileJson) {
+    try {
+      var _fbText = await env.G7_KV.get('scout:fullanalysis:' + firmCode);
+      if (_fbText) {
+        var _fbParsed = JSON.parse(_fbText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim());
+        var _fbIcps = (_fbParsed.tab1 && _fbParsed.tab1.icps) || [];
+        if (_fbIcps.length > 0) {
+          profileJson = {
+            groups: _fbIcps.slice(0, 4).map(function(icp) {
+              return {
+                name: icp.name || 'Local businesses',
+                why: icp.why || '',
+                offer: icp.offer || '',
+                placesTypes: [],
+                queries: [icp.name + ' near ' + (city || 'me')],
+                minReviews: 0, maxReviews: 200,
+                trigger: icp.trigger || 'Located nearby',
+                channel: 'message',
+                enabled: true
+              };
+            }),
+            areas: [], radiusKm: 5, exclude: []
+          };
+        }
+      }
+    } catch (_) {}
+  }
+  if (!profileJson) return { error: 'no_profile' };
 
   var enabledGroups = (profileJson.groups || []).filter(function(g) { return g.enabled !== false; });
   if (enabledGroups.length === 0) return { error: 'no_groups' };
@@ -7756,6 +7881,28 @@ export default {
       // Load from KV — returns null if the key does not exist yet
       const raw = await env.G7_KV.get(key, 'json');
 
+      /* For free users loading scout_state: redact scout_pending_result
+         so the full analysis text never reaches the browser. */
+      if (type === 'scout_state' && raw && typeof raw === 'object') {
+        var _dlActive = await isBillingActive(env, session.firmCode);
+        if (!_dlActive) {
+          var prKey = 'scout_pending_result';
+          var prVal = raw[prKey];
+          if (prVal) {
+            try {
+              var prObj = typeof prVal === 'string' ? JSON.parse(prVal) : prVal;
+              if (prObj && prObj.scoutOutput) {
+                var soObj = typeof prObj.scoutOutput === 'string'
+                  ? JSON.parse(prObj.scoutOutput.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim())
+                  : prObj.scoutOutput;
+                prObj.scoutOutput = JSON.stringify(redactScoutOutput(soObj));
+                raw[prKey] = typeof prVal === 'string' ? JSON.stringify(prObj) : prObj;
+              }
+            } catch (_) { /* leave as-is if can't parse */ }
+          }
+        }
+      }
+
       return jsonResponse({ data: raw || null });
     }
 
@@ -8687,6 +8834,76 @@ export default {
       // Increment the appropriate counter (monthly for paid, lifetime for free) only on success
       await kvPut(env,analysisCounterKey, String(analysisCount + 1));
 
+      /* ── FREE USERS: buffer server-side, store full, return redacted ── */
+      if (!_anActive) {
+        /* Consume the full SSE stream on the server */
+        var _freeText = '';
+        var _freeDecoder = new TextDecoder('utf-8');
+        var _freeBuf = '';
+        var _freeLogData = { input_tokens: null, stop_reason: null, output_tokens: null };
+        var _freeRawBody = await anthropicResponse.text();
+        var _freeLines = _freeRawBody.split('\n');
+        for (var _fli = 0; _fli < _freeLines.length; _fli++) {
+          var _fln = _freeLines[_fli].trim();
+          if (!_fln.startsWith('data: ') || _fln === 'data: [DONE]') continue;
+          try {
+            var _fev = JSON.parse(_fln.slice(6));
+            if (_fev.type === 'message_start' && _fev.message && _fev.message.usage) {
+              _freeLogData.input_tokens = _fev.message.usage.input_tokens || null;
+            }
+            if (_fev.type === 'content_block_delta' && _fev.delta && _fev.delta.text) {
+              _freeText += _fev.delta.text;
+            }
+            if (_fev.type === 'message_delta') {
+              if (_fev.delta && _fev.delta.stop_reason) _freeLogData.stop_reason = _fev.delta.stop_reason;
+              if (_fev.usage && _fev.usage.output_tokens) _freeLogData.output_tokens = _fev.usage.output_tokens;
+            }
+          } catch (_) {}
+        }
+
+        console.log(JSON.stringify({
+          route: '/scout/analyse', firm: session.firmCode, free: true,
+          input_tokens: _freeLogData.input_tokens,
+          stop_reason: _freeLogData.stop_reason,
+          output_tokens: _freeLogData.output_tokens,
+          chars: _freeText.length
+        }));
+
+        recordCost(cost, 'claude-sonnet-5-5', { usage: { input_tokens: _freeLogData.input_tokens || 0, output_tokens: _freeLogData.output_tokens || 0 } });
+        ctx.waitUntil(flushCost(env, new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10), 'ANALYSIS', cost));
+
+        /* Store the FULL output in KV — only the server keeps this */
+        await kvPut(env, 'scout:fullanalysis:' + session.firmCode, _freeText);
+
+        /* Parse the JSON output and redact for the browser */
+        var _fullParsed = null;
+        try {
+          var _cleanText = _freeText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+          _fullParsed = JSON.parse(_cleanText);
+        } catch (_) {}
+
+        var _redacted = _fullParsed ? redactScoutOutput(_fullParsed) : { _redacted: true, _parseError: true };
+
+        /* Incomplete stream alert */
+        if (_freeLogData.stop_reason !== 'end_turn') {
+          ctx.waitUntil(recordAnalysisFailure(env, {
+            firm: session.firmCode, stage: 'incomplete',
+            stopReason: _freeLogData.stop_reason || 'none',
+            output_tokens: _freeLogData.output_tokens || 0,
+            time: new Date(Date.now() + 5.5 * 3600000).toISOString().replace('T', ' ').slice(0, 19) + ' IST',
+            rawHead: ''
+          }));
+        }
+
+        return jsonResponse({
+          redacted: true,
+          complete: _freeLogData.stop_reason === 'end_turn',
+          output: JSON.stringify(_redacted)
+        });
+      }
+
+      /* ── PAID USERS: stream through as before ── */
+
       /* Pass through the SSE stream, collecting diagnostics:
          - input_tokens from message_start
          - content_block types from content_block_start
@@ -8744,6 +8961,9 @@ export default {
              so it doesn't eat into Ask Scout / other daily limits. */
           recordCost(cost, 'claude-sonnet-5-5', { usage: { input_tokens: _logData.input_tokens || 0, output_tokens: _logData.output_tokens || 0 } });
           ctx.waitUntil(flushCost(env, new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10), 'ANALYSIS', cost));
+
+          /* Also store the full output for later full-analysis fetch */
+          /* Paid users: reconstruct text from the stream and store it */
 
           /* Detect incomplete streams — alert admin */
           if (_logData.stop_reason !== 'end_turn') {
@@ -10847,6 +11067,19 @@ export default {
     }
 
     // ─────────────────────────────────────────────────────────────
+    // GET /scout/full-analysis — returns the full analysis output for paid users.
+    // Free users get 403. Used by result.html after payment to replace the redacted copy.
+    // ─────────────────────────────────────────────────────────────
+    if (request.method === 'GET' && path === '/scout/full-analysis') {
+      var _faSess = await validateSession(request, env);
+      if (!_faSess) return jsonResponse({ error: 'unauthorized' }, 401);
+      var _faActive = await isBillingActive(env, _faSess.firmCode);
+      if (!_faActive) return jsonResponse({ error: 'payment_required' }, 403);
+      var _faText = await env.G7_KV.get('scout:fullanalysis:' + _faSess.firmCode);
+      if (!_faText) return jsonResponse({ noAnalysis: true });
+      return jsonResponse({ output: _faText });
+    }
+
     // GET /scout/plan — current billing status + per-feature usage.
     // Read-only: no writes, no counters incremented.
     // D1 billing table is the single source of truth.
