@@ -216,7 +216,7 @@ document.addEventListener('mousemove', function(e) {
   /* If already logged in, redirect to pricing (they can pay from there) */
   var token = localStorage.getItem('g7_session_token');
   if (token) {
-    window.location.href = _plan === 'free' ? 'onboard.html' : 'pricing.html';
+    window.location.href = _plan === 'free' ? 'quick.html' : 'pricing.html';
     return;
   }
 })();
@@ -294,9 +294,13 @@ async function handleSignup(e) {
       if (df.ok && df.token) {
         localStorage.setItem('g7_session_token', df.token);
         localStorage.setItem('g7_firm_code', df.firmCode);
-        localStorage.setItem('g7_firm_name', df.firmName);
+        localStorage.setItem('g7_firm_name', df.firmName || biz);
         document.getElementById('successFirmCode').textContent = df.firmCode || '';
         document.getElementById('successEmail').textContent = df.email || '';
+        /* Free signups go to quick.html */
+        var sBtn = document.getElementById('successBtn');
+        sBtn.href = 'quick.html';
+        sBtn.textContent = 'Find my customers';
         document.getElementById('successOverlay').classList.add('show');
       } else {
         showStatus('Something went wrong. Please try again.', 'error');

@@ -2231,6 +2231,41 @@ function buildFreeNudgeEmail(opts) {
 function emailSafeUrl(u) { return /^https:\/\//i.test(u || '') ? u : ''; }
 function tapWord(n) { return n === 1 ? '1 tap' : n + ' taps'; }
 
+/* Build the payment-received email. Used by both /billing/webhook and
+   /admin/billing/activate. Returns { subject, html, text, isQuick }.
+   opts: { siteUrl, plan, isQuickPath } */
+function buildPaymentEmail(opts) {
+  var siteUrl = (opts.siteUrl || 'https://gsevnservices.in').replace(/\/$/, '');
+  var price = opts.plan === 'yearly' ? '₹28,800/year' : '₹3,000/month';
+  var isQuick = !!opts.isQuickPath;
+  var hp, tp, btn;
+  if (isQuick) {
+    hp = [
+      emailRow('Your <strong>' + price + '</strong> plan is now active.'),
+      emailRow('Finish your setup (about 3 minutes) so Scout can build your full plan — better leads, smarter emails, and a complete strategy.'),
+      emailGreyRow('Fully refundable within 7 days of your first payment.')
+    ];
+    tp = ['Your ' + price + ' plan is now active.\n\nFinish your setup (about 3 minutes) so Scout can build your full plan — better leads, smarter emails, and a complete strategy.\n\nFully refundable within 7 days of your first payment.'];
+    btn = { url: siteUrl + '/scout/onboard.html', label: 'Finish your setup' };
+  } else {
+    hp = [
+      emailRow('Your <strong>' + price + '</strong> plan is now active.'),
+      emailRow('Leads, Ask Scout, emails, and all features are unlocked.'),
+      emailGreyRow('Fully refundable within 7 days of your first payment.')
+    ];
+    tp = ['Your ' + price + ' plan is now active.\nLeads, Ask Scout, emails, and all features are unlocked.\n\nFully refundable within 7 days of your first payment.'];
+    btn = { url: siteUrl + '/scout/today.html', label: 'Open Today' };
+  }
+  var shell = emailShell({
+    siteUrl: siteUrl, headerLabel: 'Scout',
+    greeting: '<div style="font-size:18px;color:#111;margin-top:8px">Thank you for your payment.</div>',
+    textGreeting: 'Thank you for your payment.\n\n',
+    htmlParts: hp, textParts: tp,
+    mainButton: btn, footerLine: 'Your plan is active.'
+  });
+  return { subject: 'Payment received — your Scout plan is active', html: shell.html, text: shell.text, isQuick: isQuick };
+}
+
 function emailShell(opts) {
   var appUrl = (opts.siteUrl || 'https://gsevnservices.in') + '/login.html?product=scout';
   var btnUrl = (opts.mainButton && opts.mainButton.url) || appUrl;
@@ -7566,6 +7601,11 @@ export default {
         return jsonResponse({ error: 'Invalid credentials' }, 401);
       }
 
+      /* Block soft-deleted firms */
+      if (user.deleted_at) {
+        return jsonResponse({ error: 'account_deleted', message: 'This account has been deleted.' }, 403);
+      }
+
       /* If logged in via email, verify the firm's recoveryEmail matches.
          Prevents stale auth:email: index from silently routing to wrong firm. */
       if (_loginViaEmail && user.recoveryEmail) {
@@ -11186,6 +11226,296 @@ export default {
     }
 
     // ─────────────────────────────────────────────────────────────
+    // GET /scout/places-lookup?q=...&area=...
+    // Lightweight Places search for the quick onboarding form.
+    // Returns top 5 results: name, address, placeId, types, rating.
+    // Free firms: 10 lifetime lookups. Paid: unlimited.
+    // ─────────────────────────────────────────────────────────────
+    if (request.method === 'GET' && path === '/scout/places-lookup') {
+      var _plSess = await validateSession(request, env);
+      if (!_plSess) return jsonResponse({ error: 'unauthorized' }, 401);
+
+      var _plQ = _url.searchParams.get('q') || '';
+      var _plArea = _url.searchParams.get('area') || '';
+      if (!_plQ || _plQ.length < 2) return jsonResponse({ error: 'q is required (min 2 chars)' }, 400);
+
+      var _plSearch = _plQ + (_plArea ? ' ' + _plArea : '');
+      if (_plSearch.length > 200) _plSearch = _plSearch.slice(0, 200);
+
+      /* Rate limit: 10 lifetime for free */
+      var _plActive = await isBillingActive(env, _plSess.firmCode);
+      if (!_plActive) {
+        var _plLimitKey = 'scout:limit:' + _plSess.firmCode + ':placeslookup';
+        var _plCount = parseInt(await env.G7_KV.get(_plLimitKey) || '0', 10);
+        if (_plCount >= 10) return jsonResponse({ error: 'lookup_limit', results: [] }, 429);
+        await kvPut(env, _plLimitKey, String(_plCount + 1));
+      }
+
+      /* Cache by query hash (7 day TTL) */
+      var _plCacheKey = 'places:lookup:' + await sha256(_plSearch.toLowerCase().trim());
+      var _plCached = await env.G7_KV.get(_plCacheKey, 'json');
+      if (_plCached) return jsonResponse({ results: _plCached, cacheHit: true });
+
+      var _plCost = newCostAccum();
+      try {
+        var _plResults = await placesTextSearch(env, _plSearch, 0, 0, 50000, 5);
+        recordPlacesCost(_plCost, 1, 0);
+        var _plDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+        ctx.waitUntil(flushCost(env, _plDay, 'PLACESLOOKUP', _plCost));
+
+        var _plOut = _plResults.map(function(r) {
+          return {
+            name: r.name,
+            address: r.address || '',
+            placeId: r.placeId,
+            types: (r.types || []).slice(0, 5),
+            rating: r.rating || 0,
+            reviews: r.reviews || 0
+          };
+        });
+        await kvPut(env, _plCacheKey, JSON.stringify(_plOut), { expirationTtl: 7 * 86400 });
+        return jsonResponse({ results: _plOut, cacheHit: false });
+      } catch (e) {
+        return jsonResponse({ error: 'search_failed', detail: String(e.message || e).slice(0, 200) }, 502);
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // POST /scout/quick-analyse — quick analysis for free firms
+    // One short Sonnet call (~1500 tokens out). Once per firm, ever.
+    // Saves lead profile + market context, runs free lead preview.
+    // Body: { businessName, whatYouSell, avgTransaction, area,
+    //         language, placeId?, businessType?, placeTypes?, rating? }
+    // ─────────────────────────────────────────────────────────────
+    if (request.method === 'POST' && path === '/scout/quick-analyse') {
+      var _qaSess = await validateSession(request, env);
+      if (!_qaSess) return jsonResponse({ error: 'unauthorized' }, 401);
+
+      /* Once per firm — check if already done */
+      var _qaExisting = await getLeadProfile(env, _qaSess.firmCode);
+      if (_qaExisting) return jsonResponse({ error: 'already_done', message: 'Quick analysis already completed.' }, 409);
+
+      /* Free firms only */
+      var _qaActive = await isBillingActive(env, _qaSess.firmCode);
+      if (_qaActive) return jsonResponse({ error: 'paid_firm', message: 'Use the full onboarding instead.' }, 400);
+
+      var _qaBody;
+      try { _qaBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+
+      var _qaBiz = String(_qaBody.businessName || '').trim();
+      var _qaSells = String(_qaBody.whatYouSell || '').trim();
+      var _qaAvg = String(_qaBody.avgTransaction || '').trim();
+      var _qaArea = String(_qaBody.area || '').trim();
+      var _qaLang = String(_qaBody.language || 'Hinglish').trim();
+      var _qaBizType = String(_qaBody.businessType || '').trim();
+      var _qaPlaceId = String(_qaBody.placeId || '').trim();
+      var _qaPlaceTypes = Array.isArray(_qaBody.placeTypes) ? _qaBody.placeTypes : [];
+      var _qaRating = parseFloat(_qaBody.rating) || 0;
+
+      if (!_qaBiz) return jsonResponse({ error: 'businessName is required' }, 400);
+      if (!_qaSells) return jsonResponse({ error: 'whatYouSell is required' }, 400);
+      if (!_qaAvg) return jsonResponse({ error: 'avgTransaction is required' }, 400);
+
+      var _qaDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+      var _qaCost = newCostAccum();
+
+      /* Build a concise prompt for Sonnet */
+      var _qaTypeStr = _qaBizType || (_qaPlaceTypes.length > 0 ? _qaPlaceTypes.join(', ') : 'local business');
+      var _qaPrompt = 'You are a lead-generation strategist for small businesses in India.\n\n' +
+        'BUSINESS: ' + _qaBiz + '\n' +
+        'TYPE: ' + _qaTypeStr + '\n' +
+        'SELLS: ' + _qaSells + '\n' +
+        'TYPICAL SALE: ₹' + _qaAvg + '\n' +
+        'AREA: ' + _qaArea + '\n' +
+        'RATING: ' + (_qaRating > 0 ? _qaRating + ' stars' : 'unknown') + '\n\n' +
+        'Generate a lead profile as JSON. The profile tells a local lead-finding engine WHO to search for near this business.\n\n' +
+        'Rules:\n' +
+        '- Exactly 3 groups of potential customers or partners who would buy from this business\n' +
+        '- Each group: name (short, human-readable), placesTypes (1-3 valid Google Places types from this list ONLY: restaurant, cafe, gym, fitness_center, yoga_studio, hotel, school, hospital, clinic, pharmacy, salon, beauty_salon, hair_salon, coworking_space, office, store, clothing_store, supermarket, grocery_store, bakery, bar, spa, wellness_center, dentist, doctor, veterinary_care, pet_store, real_estate_agency, insurance_agency, accounting, lawyer, florist, event_venue, wedding_venue, church, temple, mosque, preschool, university, library, park, community_center, shopping_mall), reason (1 line why they would buy)\n' +
+        '- allowedTypes: same as placesTypes (the types this group IS)\n' +
+        '- blockedTypes: types that should be EXCLUDED from search results for this group (competitors, irrelevant)\n' +
+        '- ownTypes: the Google Places types that describe THIS business (so the firm is never shown as its own lead)\n' +
+        '- competitorGap: one thing competitors near this area are weaker at, or empty string if unknown\n' +
+        '- projectionInputs: { avgTransaction (number), isRecurring (bool), annualCustomerValue (number, estimate from typical purchase frequency), targetNewCustomers (number, realistic 12-month target) }\n\n' +
+        'Output ONLY valid JSON, no markdown fences, no other text:\n' +
+        '{"groups":[{"name":"...","placesTypes":["..."],"allowedTypes":["..."],"blockedTypes":["..."],"reason":"..."}],' +
+        '"ownTypes":["..."],"competitorGap":"...","projectionInputs":{"avgTransaction":0,"isRecurring":false,"annualCustomerValue":0,"targetNewCustomers":0}}';
+
+      try {
+        var _qaResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            'x-api-key': env.ANTHROPIC_API_KEY,
+            'anthropic-version': '2023-06-01'
+          },
+          body: JSON.stringify({
+            model: 'claude-sonnet-5-5',
+            max_tokens: 1500,
+            messages: [{ role: 'user', content: _qaPrompt }]
+          })
+        }, 'quick-analyse');
+
+        if (!_qaResp.ok) {
+          var _qaErrText = await _qaResp.text();
+          throw new Error('Anthropic ' + _qaResp.status + ': ' + _qaErrText.slice(0, 200));
+        }
+
+        var _qaData = await _qaResp.json();
+        recordCost(_qaCost, 'claude-sonnet-5-5', _qaData);
+        var _qaText = (_qaData.content && _qaData.content[0] && _qaData.content[0].text) || '';
+        var _qaClean = _qaText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+        var _qaParsed = JSON.parse(_qaClean);
+
+        /* Validate and build the lead profile */
+        var _qaGroups = (_qaParsed.groups || []).slice(0, 3);
+        var _qaOwnTypes = (_qaParsed.ownTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
+
+        /* If Sonnet didn't return ownTypes, derive from place listing types */
+        if (_qaOwnTypes.length === 0 && _qaPlaceTypes.length > 0) {
+          _qaOwnTypes = _qaPlaceTypes.filter(function(t) { return VALID_PLACE_TYPES.has(t); });
+        }
+
+        var _qaProfile = {
+          groups: _qaGroups.map(function(g, idx) {
+            /* Validate placesTypes against VALID_PLACE_TYPES */
+            var validTypes = (g.placesTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
+            if (validTypes.length === 0) validTypes = (g.allowedTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
+
+            return {
+              name: g.name || ('Customer group ' + (idx + 1)),
+              why: g.reason || '',
+              offer: '',
+              placesTypes: validTypes,
+              allowedTypes: (g.allowedTypes || validTypes).filter(function(t) { return VALID_PLACE_TYPES.has(t); }),
+              blockedTypes: (g.blockedTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); }),
+              queries: [g.name + ' near ' + _qaArea],
+              minReviews: 0,
+              maxReviews: 200,
+              trigger: g.reason || 'Located nearby',
+              channel: 'message',
+              enabled: true,
+              _typeRulesSource: 'haiku'
+            };
+          }),
+          ownTypes: _qaOwnTypes,
+          areas: _qaArea ? [_qaArea] : [],
+          radiusKm: 5,
+          exclude: _qaOwnTypes.slice(),
+          source: 'quick'
+        };
+
+        /* Merge ownTypes into each group's blockedTypes */
+        applyGroupTypeRules(_qaProfile);
+
+        /* Save lead profile */
+        await saveLeadProfile(env, _qaSess.firmCode, _qaProfile);
+
+        /* Build and save market context */
+        var _qaCtxParts = [];
+        _qaCtxParts.push('BUSINESS: ' + _qaBiz + ' | ' + _qaTypeStr + ' | ' + _qaArea);
+        _qaCtxParts.push('SELLS: ' + _qaSells);
+        _qaCtxParts.push('TYPICAL SALE: ₹' + _qaAvg);
+        if (_qaLang) _qaCtxParts.push('PREFERRED LANGUAGE: ' + _qaLang);
+        var _qaCtx = _qaCtxParts.join('\n');
+        await kvPut(env, 'market:ctx:' + _qaSess.firmCode, JSON.stringify({ context: _qaCtx, city: _qaArea }));
+
+        /* Save language preference on user record */
+        try {
+          var _qaUser = await env.G7_KV.get('auth:users:' + _qaSess.firmCode, 'json') || {};
+          _qaUser.messageLanguage = _qaLang;
+          await kvPut(env, 'auth:users:' + _qaSess.firmCode, JSON.stringify(_qaUser));
+        } catch (_) {}
+
+        /* Save business data to scout state so result page can read it */
+        var _qaBizData = {
+          businessName: _qaBiz,
+          whatYouSell: _qaSells,
+          avgTransaction: _qaAvg,
+          location: _qaArea,
+          businessType: _qaBizType || _qaTypeStr,
+          language: _qaLang,
+          quickPath: true
+        };
+        if (_qaPlaceId) _qaBizData.placeId = _qaPlaceId;
+        if (_qaRating) _qaBizData.rating = _qaRating;
+
+        /* Store a minimal scout_pending_result — no full analysis, just quick data */
+        var _qaProjection = _qaParsed.projectionInputs || {};
+        var _qaQuickOutput = {
+          _quickPath: true,
+          _redacted: true,
+          business: _qaBiz,
+          location: _qaArea,
+          date: new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10),
+          economics: {
+            avgTransactionValue: parseInt(_qaAvg) || 0,
+            isRecurring: !!_qaProjection.isRecurring,
+            annualCustomerValue: _qaProjection.annualCustomerValue || (parseInt(_qaAvg) * 12) || 0,
+            currentCustomerCount: 0,
+            targetCustomerCount: _qaProjection.targetNewCustomers || 50,
+            monthlyRevenue: 0,
+            confidence: 'low'
+          },
+          headline: {
+            revenueVelocity: '',
+            revenueVelocityNote: '',
+            acquisitionEfficiency: '',
+            acquisitionEfficiencyNote: '',
+            momentumScore: 0,
+            momentumNote: ''
+          },
+          tab1: { icps: _qaGroups.map(function(g) { return { name: g.name }; }), honestAssessment: '', unfairAdvantage: '', priorityOrder: '', hardStops: [] },
+          tab2: {}, tab3: {}, tab4: {}, tab5: {},
+          competitorGap: _qaParsed.competitorGap || '',
+          systemNote: 'Quick analysis — upgrade for a full plan.'
+        };
+
+        var _qaPendingResult = {
+          scoutOutput: JSON.stringify(_qaQuickOutput),
+          businessData: _qaBizData,
+          type: 'quick',
+          timestamp: Date.now()
+        };
+
+        /* Merge into scout_state */
+        var _qaExistingState = await env.G7_KV.get('firms:' + _qaSess.firmCode + ':scout_state', 'json') || {};
+        _qaExistingState.scout_pending_result = JSON.stringify(_qaPendingResult);
+        _qaExistingState.businessData = _qaBizData;
+        await kvPut(env, 'firms:' + _qaSess.firmCode + ':scout_state', JSON.stringify(_qaExistingState));
+
+        /* Now run the free lead preview */
+        var _qaPreview = await runFreeLeadPreview(env, _qaSess.firmCode, _qaCost);
+
+        await flushCost(env, _qaDay, _qaSess.firmCode, _qaCost);
+
+        console.log(JSON.stringify({
+          route: '/scout/quick-analyse', firm: _qaSess.firmCode,
+          groups: _qaProfile.groups.length, ownTypes: _qaOwnTypes,
+          costUsd: _qaCost.usd.toFixed(4),
+          input_tokens: (_qaData.usage && _qaData.usage.input_tokens) || 0,
+          output_tokens: (_qaData.usage && _qaData.usage.output_tokens) || 0
+        }));
+
+        return jsonResponse({
+          ok: true,
+          profile: {
+            groups: _qaProfile.groups.map(function(g) { return { name: g.name, reason: g.reason || g.why || g.trigger, placesTypes: g.placesTypes }; }),
+            ownTypes: _qaOwnTypes,
+            competitorGap: _qaParsed.competitorGap || ''
+          },
+          projectionInputs: _qaProjection,
+          preview: _qaPreview,
+          costUsd: parseFloat(_qaCost.usd.toFixed(4))
+        });
+      } catch (e) {
+        await flushCost(env, _qaDay, _qaSess.firmCode, _qaCost);
+        console.log(JSON.stringify({ quickAnalyseError: _qaSess.firmCode, error: String(e.message || e).slice(0, 300) }));
+        return jsonResponse({ error: 'quick_analyse_failed', detail: String(e.message || e).slice(0, 300) }, 500);
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────
     // POST /scout/free-lead-run — trigger one-time free lead preview
     // Idempotent: returns cached data if already run.
     // ─────────────────────────────────────────────────────────────
@@ -12482,22 +12812,10 @@ export default {
       /* Send payment received email */
       var _bvUser = await env.G7_KV.get('auth:users:' + _bvSess.firmCode, 'json') || {};
       if (_bvUser.recoveryEmail) {
-        var _bvSubj = 'Payment received — your Scout plan is active';
-        var _bvHtml = emailShell({
-          siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
-          headerLabel: 'Scout',
-          greeting: '<div style="font-size:18px;color:#111;margin-top:8px">Thank you for your payment.</div>',
-          textGreeting: 'Thank you for your payment.\n\n',
-          htmlParts: [
-            emailRow('Your <strong>' + (_bvPlan === 'monthly' ? '₹3,000/month' : '₹28,800/year') + '</strong> plan is now active.'),
-            emailRow('Leads, Ask Scout, emails, and all features are unlocked.'),
-            emailGreyRow('Fully refundable within 7 days of your first payment.')
-          ],
-          textParts: ['Your ' + (_bvPlan === 'monthly' ? '₹3,000/month' : '₹28,800/year') + ' plan is now active.\nLeads, Ask Scout, emails, and all features are unlocked.\n\nFully refundable within 7 days of your first payment.'],
-          mainButton: { url: (env.SITE_URL || 'https://gsevnservices.in').replace(/\/$/, '') + '/scout/today.html', label: 'Open Today' },
-          footerLine: 'Your plan is active.'
-        });
-        ctx.waitUntil(sendEmail(env, _bvUser.recoveryEmail, _bvSubj, _bvHtml.text, _bvHtml.html, {}, { fromName: 'Scout by G7' }));
+        var _bvState = await env.G7_KV.get('firms:' + _bvSess.firmCode + ':scout_state', 'json');
+        var _bvIsQuick = _bvState && _bvState.businessData && _bvState.businessData.quickPath;
+        var _bvMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _bvPlan, isQuickPath: _bvIsQuick });
+        ctx.waitUntil(sendEmail(env, _bvUser.recoveryEmail, _bvMail.subject, _bvMail.text, _bvMail.html, {}, { fromName: 'Scout by G7' }));
       }
 
       return jsonResponse({ ok: true, status: 'active', plan: _bvPlan });
@@ -12609,22 +12927,10 @@ export default {
           await kvPut(env, _bwPaidDedup, '1', { expirationTtl: 30 * 86400 });
           var _bwPUser = await env.G7_KV.get('auth:users:' + _bwFirm, 'json') || {};
           if (_bwPUser.recoveryEmail) {
-            var _bwPSubj = 'Payment received — your Scout plan is active';
-            var _bwPHtml = emailShell({
-              siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
-              headerLabel: 'Scout',
-              greeting: '<div style="font-size:18px;color:#111;margin-top:8px">Thank you for your payment.</div>',
-              textGreeting: 'Thank you for your payment.\n\n',
-              htmlParts: [
-                emailRow('Your <strong>₹3,000/month</strong> plan is now active.'),
-                emailRow('Leads, Ask Scout, emails, and all features are unlocked.'),
-                emailGreyRow('Fully refundable within 7 days of your first payment.')
-              ],
-              textParts: ['Your ₹3,000/month plan is now active.\nLeads, Ask Scout, emails, and all features are unlocked.\n\nFully refundable within 7 days of your first payment.'],
-              mainButton: { url: (env.SITE_URL || 'https://gsevnservices.in').replace(/\/$/, '') + '/scout/today.html', label: 'Open Today' },
-              footerLine: 'Your plan is active.'
-            });
-            ctx.waitUntil(sendEmail(env, _bwPUser.recoveryEmail, _bwPSubj, _bwPHtml.text, _bwPHtml.html, {}, { fromName: 'Scout by G7' }));
+            var _bwPState = await env.G7_KV.get('firms:' + _bwFirm + ':scout_state', 'json');
+            var _bwPIsQuick = _bwPState && _bwPState.businessData && _bwPState.businessData.quickPath;
+            var _bwPMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: 'monthly', isQuickPath: _bwPIsQuick });
+            ctx.waitUntil(sendEmail(env, _bwPUser.recoveryEmail, _bwPMail.subject, _bwPMail.text, _bwPMail.html, {}, { fromName: 'Scout by G7' }));
           }
         }
       } else if (_bwId === 'payment.captured') {
@@ -12645,22 +12951,10 @@ export default {
             await kvPut(env, _bwYPaidDedup, '1', { expirationTtl: 30 * 86400 });
             var _bwYPUser = await env.G7_KV.get('auth:users:' + _bwFirm, 'json') || {};
             if (_bwYPUser.recoveryEmail) {
-              var _bwYPSubj = 'Payment received — your Scout plan is active';
-              var _bwYPHtml = emailShell({
-                siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
-                headerLabel: 'Scout',
-                greeting: '<div style="font-size:18px;color:#111;margin-top:8px">Thank you for your payment.</div>',
-                textGreeting: 'Thank you for your payment.\n\n',
-                htmlParts: [
-                  emailRow('Your <strong>₹28,800/year</strong> plan is now active.'),
-                  emailRow('Leads, Ask Scout, emails, and all features are unlocked.'),
-                  emailGreyRow('Fully refundable within 7 days of your first payment.')
-                ],
-                textParts: ['Your ₹28,800/year plan is now active.\nLeads, Ask Scout, emails, and all features are unlocked.\n\nFully refundable within 7 days of your first payment.'],
-                mainButton: { url: (env.SITE_URL || 'https://gsevnservices.in').replace(/\/$/, '') + '/scout/today.html', label: 'Open Today' },
-                footerLine: 'Your plan is active.'
-              });
-              ctx.waitUntil(sendEmail(env, _bwYPUser.recoveryEmail, _bwYPSubj, _bwYPHtml.text, _bwYPHtml.html, {}, { fromName: 'Scout by G7' }));
+              var _bwYState = await env.G7_KV.get('firms:' + _bwFirm + ':scout_state', 'json');
+              var _bwYIsQuick = _bwYState && _bwYState.businessData && _bwYState.businessData.quickPath;
+              var _bwYMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: 'yearly', isQuickPath: _bwYIsQuick });
+              ctx.waitUntil(sendEmail(env, _bwYPUser.recoveryEmail, _bwYMail.subject, _bwYMail.text, _bwYMail.html, {}, { fromName: 'Scout by G7' }));
             }
           }
         }
@@ -12868,7 +13162,22 @@ export default {
         cancel_at_period_end: 0, refunded_at: null
       });
       await logBillingEvent(env, 'admin_activate_' + _abaFirm + '_' + Date.now(), 'admin.activate', _abaFirm, { by: 'admin' });
-      return jsonResponse({ ok: true, firm: _abaFirm, status: 'active', plan: _abaPlan, periodEnd: _abaEnd });
+
+      /* Send payment-received email (same as webhook would) */
+      var _abaEmailId = '';
+      if (_abaBody.sendEmail !== false) {
+        var _abaUser = await env.G7_KV.get('auth:users:' + _abaFirm, 'json') || {};
+        var _abaTo = _abaBody.email || _abaUser.recoveryEmail;
+        if (_abaTo) {
+          var _abaState = await env.G7_KV.get('firms:' + _abaFirm + ':scout_state', 'json');
+          var _abaIsQuick = _abaState && _abaState.businessData && _abaState.businessData.quickPath;
+          var _abaMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _abaPlan, isQuickPath: _abaIsQuick });
+          var _abaRes = await sendEmail(env, _abaTo, _abaMail.subject, _abaMail.text, _abaMail.html, {}, { fromName: 'Scout by G7' });
+          _abaEmailId = (_abaRes && _abaRes.id) || '';
+        }
+      }
+
+      return jsonResponse({ ok: true, firm: _abaFirm, status: 'active', plan: _abaPlan, periodEnd: _abaEnd, emailId: _abaEmailId });
     }
 
     // ── POST /admin/billing/expire — manually expire a firm ──
@@ -12892,7 +13201,62 @@ export default {
       return jsonResponse({ billing: (_ablRows && _ablRows.results) || [] });
     }
 
+    // ── POST /admin/test-webhook — dev-only: simulate a Razorpay webhook event ──
+    // Processes the event through the real billing + email logic without signature
+    // verification. Body: { adminPassword, event, firmCode, plan? }
+    if (request.method === 'POST' && path === '/admin/test-webhook') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _twbBody;
+      try { _twbBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_twbBody.adminPassword || _twbBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      var _twbEvent = _twbBody.event || 'subscription.activated';
+      var _twbFirm = String(_twbBody.firmCode || '').toUpperCase().trim();
+      if (!_twbFirm) return jsonResponse({ error: 'firmCode is required' }, 400);
+      var _twbPlan = String(_twbBody.plan || 'monthly').toLowerCase();
+      var _twbNow = new Date().toISOString();
+      var _twbEnd = _twbPlan === 'yearly'
+        ? new Date(Date.now() + 365 * 86400000).toISOString()
+        : new Date(Date.now() + 30 * 86400000).toISOString();
+
+      /* Activate billing (same as real webhook) */
+      var _twbExist = await getBilling(env, _twbFirm);
+      var _twbUpd = { status: 'active', plan: _twbPlan, current_period_end: _twbEnd, cancel_at_period_end: 0 };
+      if (!_twbExist || !_twbExist.first_paid_at) _twbUpd.first_paid_at = _twbNow;
+      await upsertBilling(env, _twbFirm, _twbUpd);
+      await logBillingEvent(env, 'test_' + Date.now(), _twbEvent, _twbFirm, { by: 'admin_test_webhook', plan: _twbPlan });
+
+      /* Send payment-received email (same as real webhook) */
+      var _twbEmailId = '';
+      var _twbUser = await env.G7_KV.get('auth:users:' + _twbFirm, 'json') || {};
+      var _twbTo = _twbBody.email || _twbUser.recoveryEmail;
+      if (_twbTo) {
+        var _twbState = await env.G7_KV.get('firms:' + _twbFirm + ':scout_state', 'json');
+        var _twbIsQuick = _twbState && _twbState.businessData && _twbState.businessData.quickPath;
+        var _twbMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _twbPlan, isQuickPath: _twbIsQuick });
+        var _twbRes = await sendEmail(env, _twbTo, _twbMail.subject, _twbMail.text, _twbMail.html, {}, { fromName: 'Scout by G7' });
+        _twbEmailId = (_twbRes && _twbRes.id) || '';
+      }
+
+      return jsonResponse({ ok: true, event: _twbEvent, firm: _twbFirm, plan: _twbPlan, status: 'active', periodEnd: _twbEnd, emailId: _twbEmailId, isQuickPath: !!(await env.G7_KV.get('firms:' + _twbFirm + ':scout_state', 'json') || {}).businessData?.quickPath });
+    }
+
     // ── Catch-all 404 ─────────────────────────────────────────────────────────
+    // ── POST /admin/firms/soft-delete — dev-only: soft-delete a test firm ──
+    // Sets deleted_at on the user record. Login returns 403.
+    if (request.method === 'POST' && path === '/admin/firms/soft-delete') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _sdBody;
+      try { _sdBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_sdBody.adminPassword || _sdBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      var _sdFirm = String(_sdBody.firmCode || '').toUpperCase().trim();
+      if (!_sdFirm) return jsonResponse({ error: 'firmCode is required' }, 400);
+      var _sdUser = await env.G7_KV.get('auth:users:' + _sdFirm, 'json');
+      if (!_sdUser) return jsonResponse({ error: 'firm_not_found' }, 404);
+      _sdUser.deleted_at = new Date().toISOString();
+      await kvPut(env, 'auth:users:' + _sdFirm, JSON.stringify(_sdUser));
+      return jsonResponse({ ok: true, firm: _sdFirm, deleted_at: _sdUser.deleted_at });
+    }
+
     return jsonResponse({ error: 'Not found' }, 404);
 
    } catch (_uncaught) {

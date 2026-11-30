@@ -295,8 +295,19 @@ async function verifyPayment(plan, response) {
     });
     var d = await r.json();
     if (d.ok) {
-      showStatus('Payment confirmed! Redirecting...', 'success');
-      setTimeout(function() { window.location.href = 'today.html'; }, 1500);
+      /* Quick-path users who haven't done full onboarding → send to onboard */
+      var _quickDone = localStorage.getItem('g7_quick_done');
+      var _hasPending = localStorage.getItem(scoutKey ? scoutKey('scout_pending_result') : '');
+      var _isQuick = false;
+      try { var _pp = JSON.parse(_hasPending || '{}'); _isQuick = !!(_pp.businessData && _pp.businessData.quickPath); } catch(_) {}
+
+      if (_isQuick || _quickDone) {
+        showStatus('Payment confirmed! Let\'s finish setting up...', 'success');
+        setTimeout(function() { window.location.href = 'onboard.html'; }, 1500);
+      } else {
+        showStatus('Payment confirmed! Redirecting...', 'success');
+        setTimeout(function() { window.location.href = 'today.html'; }, 1500);
+      }
     } else {
       showStatus(d.error || 'Verification failed. Contact support.', 'error');
     }
