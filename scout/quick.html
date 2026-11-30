@@ -530,7 +530,11 @@ async function submitQuick() {
     if (d.error) {
       overlay.classList.remove('show');
       btn.disabled = false;
-      showStatus(d.detail || d.error || 'Something went wrong', 'error');
+      if (d.error === 'analysis_failed') {
+        showStatus('Something went wrong, please try again.', 'error');
+      } else {
+        showStatus(d.detail || d.error || 'Something went wrong', 'error');
+      }
       return;
     }
 
