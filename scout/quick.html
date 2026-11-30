@@ -364,6 +364,8 @@ async function searchPlaces() {
     var r = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token } });
     var d = await r.json();
 
+    _searchCount++;
+
     if (d.error === 'lookup_limit') {
       resultsDiv.innerHTML = '';
       resultsDiv.style.display = 'none';
@@ -377,13 +379,12 @@ async function searchPlaces() {
       resultsDiv.innerHTML = '';
       resultsDiv.style.display = 'none';
       showStep1Err('Search failed — try again');
-      if (_searchCount >= 2) document.getElementById('cantFindWrap').style.display = 'block';
+      if (_searchCount >= 2 && !_selectedPlace) document.getElementById('cantFindWrap').style.display = 'block';
       btn.disabled = false; btn.textContent = 'Search on Google Maps';
       return;
     }
 
     var results = d.results || [];
-    _searchCount++;
 
     if (results.length === 0) {
       resultsDiv.innerHTML = '<div class="places-loading">No results found</div>';
@@ -419,10 +420,11 @@ async function searchPlaces() {
     btn.disabled = false;
     btn.textContent = 'Search again';
   } catch (e) {
+    _searchCount++;
     resultsDiv.innerHTML = '';
     resultsDiv.style.display = 'none';
     showStep1Err('Search failed. Check your connection.');
-    if (_searchCount >= 2) document.getElementById('cantFindWrap').style.display = 'block';
+    if (_searchCount >= 2 && !_selectedPlace) document.getElementById('cantFindWrap').style.display = 'block';
     btn.disabled = false;
     btn.textContent = 'Search on Google Maps';
   }
