@@ -1023,7 +1023,27 @@ window.addEventListener('DOMContentLoaded', function() {
   initQualityPanel();
   initDraftAutoSave();
   checkForDraft();
+  prefillFromQuickPath();
 });
+
+/* ─── PRE-FILL FROM QUICK PATH ─── */
+/* If the user came through quick.html, their businessData is in scout_state.
+   Pre-fill the onboarding form so they don't re-type the same answers. */
+function prefillFromQuickPath() {
+  try {
+    var raw = localStorage.getItem(scoutKey('scout_pending_result'));
+    if (!raw) return;
+    var pending = JSON.parse(raw);
+    var bd = pending.businessData;
+    if (!bd || !bd.quickPath) return;
+
+    var el;
+    if (bd.businessName) { el = document.getElementById('businessName'); if (el) el.value = bd.businessName; }
+    if (bd.whatYouSell) { el = document.getElementById('whatYouSell'); if (el) el.value = bd.whatYouSell; }
+    if (bd.location) { el = document.getElementById('location'); if (el) el.value = bd.location; }
+    if (bd.avgTransaction) { el = document.getElementById('avgTransaction'); if (el) el.value = '₹' + bd.avgTransaction; }
+  } catch (_) {}
+}
 
 /* ─── LOGOUT ─── */
 function handleLogout() {

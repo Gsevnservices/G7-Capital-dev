@@ -1,0 +1,603 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Quick Setup — G7 Scout</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
+<script src="../assets/env.js?v=1"></script>
+<script src="../assets/auth.js?v=19"></script>
+<script src="../assets/scout.js?v=55"></script>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
+<style>
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth;font-size:16px}
+:root{
+  --black:#080808;--black2:#0F0F0F;--black3:#161616;--black4:#1E1E1E;
+  --gold:#C9A84C;--gold-l:#E2C97E;--gold-m:#A8873A;
+  --amber:#E0922F;--amber-l:#EDB36A;
+  --white:#FAFAF8;--white2:#F0EFE9;--grey1:#8A8880;--grey2:#5A5855;
+  --border:rgba(201,168,76,0.15);--border2:rgba(250,250,248,0.08)
+}
+body{font-family:'Tenor Sans',sans-serif;background:var(--black);color:var(--white);overflow-x:hidden;cursor:none;min-height:100vh;visibility:hidden}
+body::before{content:'';position:fixed;inset:0;background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)' opacity='0.04'/%3E%3C/svg%3E");pointer-events:none;z-index:1000;opacity:.4}
+.cursor{position:fixed;width:8px;height:8px;background:var(--gold);border-radius:50%;pointer-events:none;z-index:9999;transition:transform .15s ease;transform:translate(-50%,-50%);left:-100px;top:-100px}
+.cursor-ring{position:fixed;width:36px;height:36px;border:1px solid rgba(201,168,76,.5);border-radius:50%;pointer-events:none;z-index:9998;transition:all .12s ease;transform:translate(-50%,-50%);left:-100px;top:-100px}
+@media(max-width:480px){.cursor,.cursor-ring{display:none}body{cursor:auto}}
+
+/* Nav */
+nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:center;justify-content:space-between;padding:0 64px;height:80px;background:rgba(8,8,8,.92);backdrop-filter:blur(24px);border-bottom:1px solid var(--border2)}
+.nav-logo{font-family:'Cormorant Garamond',serif;font-size:20px;font-weight:300;letter-spacing:.25em;text-transform:uppercase;color:var(--white);text-decoration:none}
+.nav-logo em{font-style:normal;color:var(--gold)}
+.nav-right{display:flex;align-items:center;gap:32px}
+.nav-link{font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .3s}
+.nav-link:hover{color:var(--white)}
+@media(max-width:768px){nav{padding:0 24px}}
+
+/* Page */
+.page{margin-top:80px;display:flex;justify-content:center;padding:40px 24px 60px}
+.card{width:100%;max-width:420px;background:var(--black2);border:1px solid var(--border2);padding:36px 28px}
+
+/* Header */
+.eyebrow{font-size:9px;letter-spacing:.25em;text-transform:uppercase;color:var(--gold);margin-bottom:16px}
+.page-heading{font-family:'Cormorant Garamond',serif;font-size:28px;font-weight:300;line-height:1.2;color:var(--white);margin-bottom:8px}
+.page-sub{font-size:13px;color:var(--grey1);line-height:1.6;margin-bottom:28px}
+
+/* Steps indicator */
+.steps{display:flex;gap:6px;margin-bottom:28px}
+.steps .dot{width:8px;height:8px;border-radius:50%;background:var(--grey2);transition:background .3s}
+.steps .dot.active{background:var(--gold)}
+.steps .dot.done{background:var(--gold-m)}
+
+/* Form sections */
+.form-step{display:none}
+.form-step.active{display:block;animation:fadeUp .35s ease both}
+@keyframes fadeUp{from{opacity:0;transform:translateY(12px)}to{opacity:1;transform:translateY(0)}}
+
+/* Fields */
+.field{margin-bottom:20px}
+.field label{display:block;font-size:9px;letter-spacing:.2em;text-transform:uppercase;color:var(--grey2);margin-bottom:6px}
+.field input,.field select{width:100%;background:var(--black);border:1px solid var(--border2);color:var(--white);font-family:'Tenor Sans',sans-serif;font-size:14px;padding:12px 14px;outline:none;transition:border-color .3s;-webkit-appearance:none}
+.field input:focus,.field select:focus{border-color:var(--border)}
+.field input::placeholder{color:var(--grey2);font-size:13px}
+.field select{background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='8' viewBox='0 0 12 8'%3E%3Cpath d='M1 1l5 5 5-5' stroke='%238A8880' stroke-width='1.5' fill='none'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:right 14px center;padding-right:36px;cursor:pointer}
+.field select option{background:var(--black2);color:var(--white)}
+.field .hint{font-size:11px;color:var(--grey2);margin-top:4px;line-height:1.5}
+.field .err{font-size:11px;color:#C45A5A;margin-top:4px;display:none}
+
+/* Places search results */
+.places-results{margin-top:8px}
+.place-item{display:flex;align-items:flex-start;gap:12px;padding:12px 14px;background:var(--black);border:1px solid var(--border2);margin-bottom:6px;cursor:pointer;transition:all .2s}
+.place-item:hover{border-color:var(--border);background:var(--black4)}
+.place-item.selected{border-color:rgba(201,168,76,0.5);background:rgba(201,168,76,0.06)}
+.place-icon{flex-shrink:0;width:28px;height:28px;border-radius:50%;background:var(--black3);display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--grey1);margin-top:2px}
+.place-info{flex:1;min-width:0}
+.place-name{font-size:13px;color:var(--white);line-height:1.3;margin-bottom:2px}
+.place-addr{font-size:11px;color:var(--grey2);line-height:1.4}
+.place-meta{font-size:10px;color:var(--grey2);margin-top:2px}
+.place-meta .star{color:var(--gold)}
+.places-loading{font-size:12px;color:var(--grey2);padding:12px 0;text-align:center}
+.cant-find{display:inline-block;font-size:11px;color:var(--gold);cursor:pointer;margin-top:8px;border-bottom:1px solid rgba(201,168,76,0.3);transition:color .2s}
+.cant-find:hover{color:var(--gold-l)}
+
+/* Buttons */
+.btn-row{display:flex;gap:12px;margin-top:24px}
+.next-btn{flex:1;background:var(--amber);color:var(--black);font-family:'Tenor Sans',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px;border:none;cursor:pointer;transition:all .3s}
+.next-btn:hover{background:var(--amber-l);transform:translateY(-2px)}
+.next-btn:disabled{opacity:.5;cursor:not-allowed;transform:none}
+.back-btn{background:transparent;color:var(--grey1);font-family:'Tenor Sans',sans-serif;font-size:11px;letter-spacing:.12em;text-transform:uppercase;padding:16px 20px;border:1px solid var(--border2);cursor:pointer;transition:all .3s}
+.back-btn:hover{border-color:var(--grey1);color:var(--white)}
+
+/* Status */
+.status-msg{text-align:center;font-size:12px;color:var(--grey2);padding:12px 0;display:none;line-height:1.5}
+.status-msg.error{color:#C45A5A}
+
+/* Progress overlay — "Scout is finding customers" */
+.progress-overlay{display:none;position:fixed;inset:0;background:rgba(8,8,8,0.96);z-index:2000;align-items:center;justify-content:center;flex-direction:column}
+.progress-overlay.show{display:flex}
+.progress-icon{font-size:40px;margin-bottom:24px;animation:pulse 1.5s ease infinite}
+@keyframes pulse{0%,100%{opacity:1}50%{opacity:.5}}
+.progress-heading{font-family:'Cormorant Garamond',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px;text-align:center;padding:0 24px}
+.progress-sub{font-size:12px;color:var(--grey1);text-align:center;line-height:1.6;padding:0 24px;max-width:340px}
+.progress-bar-wrap{width:200px;height:2px;background:var(--black3);margin-top:24px;overflow:hidden;border-radius:1px}
+.progress-bar{height:100%;width:0;background:var(--gold);transition:width .5s ease}
+
+/* Language pills */
+.lang-pills{display:flex;gap:8px;flex-wrap:wrap}
+.lang-pill{padding:10px 18px;font-size:12px;letter-spacing:.08em;color:var(--grey1);border:1px solid var(--border2);background:var(--black);cursor:pointer;transition:all .2s;font-family:'Tenor Sans',sans-serif}
+.lang-pill:hover{border-color:var(--grey1);color:var(--white)}
+.lang-pill.selected{border-color:rgba(201,168,76,0.5);color:var(--gold);background:rgba(201,168,76,0.06)}
+</style>
+</head>
+<body>
+
+<div class="cursor" id="cursor"></div>
+<div class="cursor-ring" id="cursorRing"></div>
+
+<nav>
+  <a href="landing.html" class="nav-logo">G<em>7</em> Scout</a>
+  <div class="nav-right">
+    <a href="../login.html?product=scout" class="nav-link">Sign In</a>
+  </div>
+</nav>
+
+<div class="page">
+  <div class="card">
+    <div class="eyebrow">Quick setup</div>
+    <h1 class="page-heading">Find customers near you</h1>
+    <p class="page-sub">Answer 3 questions. Your first leads arrive tomorrow morning.</p>
+
+    <!-- Steps dots -->
+    <div class="steps" id="stepDots">
+      <div class="dot active"></div>
+      <div class="dot"></div>
+      <div class="dot"></div>
+    </div>
+
+    <!-- ═══ Step 1: Find your business on Google ═══ -->
+    <div class="form-step active" id="step1">
+      <div class="field">
+        <label for="bizName">Your business name</label>
+        <input type="text" id="bizName" placeholder="e.g. Sharma Dental Clinic">
+      </div>
+
+      <div class="field">
+        <label for="bizArea">Area / city</label>
+        <input type="text" id="bizArea" placeholder="e.g. Koramangala, Bangalore">
+      </div>
+
+      <div id="searchBtn" style="margin-bottom:12px">
+        <button type="button" class="next-btn" onclick="searchPlaces()" id="searchPlacesBtn">Search on Google Maps</button>
+      </div>
+
+      <!-- Places results -->
+      <div class="places-results" id="placesResults" style="display:none"></div>
+
+      <!-- Can't find it link — switches to manual mode -->
+      <div id="cantFindWrap" style="display:none">
+        <span class="cant-find" onclick="showManualMode()">Can't find it? Enter it manually</span>
+      </div>
+
+      <!-- Manual fallback: business type dropdown -->
+      <div id="manualMode" style="display:none">
+        <div class="field" style="margin-top:16px">
+          <label for="bizType">What type of business?</label>
+          <select id="bizType">
+            <option value="">Select...</option>
+            <option value="restaurant">Restaurant / Cafe / Bakery</option>
+            <option value="salon">Salon / Spa / Beauty</option>
+            <option value="clinic">Doctor / Dentist / Clinic</option>
+            <option value="gym">Gym / Fitness / Yoga</option>
+            <option value="store">Retail Store / Shop</option>
+            <option value="pharmacy">Pharmacy / Medical Store</option>
+            <option value="hotel">Hotel / Guest House</option>
+            <option value="school">School / Coaching / Training</option>
+            <option value="repair">Repair / Service Centre</option>
+            <option value="agency">Agency / Consulting</option>
+            <option value="other">Other local business</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="field err" id="errStep1" style="display:none;color:#C45A5A;font-size:11px;margin-top:8px"></div>
+
+      <div class="btn-row" id="step1Next" style="display:none">
+        <button type="button" class="next-btn" onclick="goStep(2)">Next</button>
+      </div>
+    </div>
+
+    <!-- ═══ Step 2: What you sell + avg spend ═══ -->
+    <div class="form-step" id="step2">
+      <div class="field">
+        <label for="whatSell">What do you sell or offer?</label>
+        <input type="text" id="whatSell" placeholder="e.g. South Indian meals, filter coffee, snacks">
+        <div class="hint">One line — what a customer would buy from you</div>
+      </div>
+
+      <div class="field">
+        <label for="avgSpend">Typical customer spend</label>
+        <div style="display:flex;align-items:center;gap:0">
+          <span style="background:var(--black);border:1px solid var(--border2);border-right:none;padding:12px 10px;font-size:14px;color:var(--grey1)">₹</span>
+          <input type="number" id="avgSpend" placeholder="e.g. 500" inputmode="numeric" style="border-left:none">
+        </div>
+        <div class="hint">Average amount per visit or order</div>
+      </div>
+
+      <div class="field err" id="errStep2" style="display:none;color:#C45A5A;font-size:11px;margin-top:8px"></div>
+
+      <div class="btn-row">
+        <button type="button" class="back-btn" onclick="goStep(1)">Back</button>
+        <button type="button" class="next-btn" onclick="goStep(3)">Next</button>
+      </div>
+    </div>
+
+    <!-- ═══ Step 3: Language ═══ -->
+    <div class="form-step" id="step3">
+      <div class="field">
+        <label>Message language</label>
+        <div class="hint" style="margin-bottom:12px">When Scout writes messages for your leads, which language?</div>
+        <div class="lang-pills">
+          <div class="lang-pill" data-lang="English" onclick="pickLang(this)">English</div>
+          <div class="lang-pill selected" data-lang="Hinglish" onclick="pickLang(this)">Hinglish</div>
+          <div class="lang-pill" data-lang="Hindi" onclick="pickLang(this)">Hindi</div>
+        </div>
+      </div>
+
+      <div class="field err" id="errStep3" style="display:none;color:#C45A5A;font-size:11px;margin-top:8px"></div>
+
+      <div class="btn-row">
+        <button type="button" class="back-btn" onclick="goStep(2)">Back</button>
+        <button type="button" class="next-btn" onclick="submitQuick()" id="submitBtn">Find my customers</button>
+      </div>
+    </div>
+
+    <div class="status-msg" id="statusMsg"></div>
+  </div>
+</div>
+
+<!-- Progress overlay — shown while quick-analyse runs -->
+<div class="progress-overlay" id="progressOverlay">
+  <div class="progress-icon">🔍</div>
+  <div class="progress-heading">Scout is finding customers near you</div>
+  <div class="progress-sub" id="progressSub">Analysing your area, identifying the best leads...</div>
+  <div class="progress-bar-wrap">
+    <div class="progress-bar" id="progressBar"></div>
+  </div>
+</div>
+
+<script>
+/* ── Globals ── */
+/* SCOUT_WORKER is declared in scout.js (loaded above) */
+var _currentStep = 1;
+var _selectedPlace = null;   /* { name, address, placeId, types, rating, reviews } */
+var _manualMode = false;
+var _selectedLang = 'Hinglish';
+var _searchCount = 0;  /* searches with no pick — show manual after 2 */
+
+/* ── Cursor ── */
+var cur = document.getElementById('cursor');
+var ring = document.getElementById('cursorRing');
+document.addEventListener('mousemove', function(e) {
+  cur.style.left = e.clientX + 'px'; cur.style.top = e.clientY + 'px';
+  ring.style.left = e.clientX + 'px'; ring.style.top = e.clientY + 'px';
+});
+
+/* ── Init ── */
+(function() {
+  document.body.style.visibility = 'visible';
+
+  /* Must be logged in */
+  var token = localStorage.getItem('g7_session_token');
+  if (!token) {
+    window.location.href = 'signup.html?plan=free';
+    return;
+  }
+
+  /* Pre-fill business name from signup */
+  var firmName = localStorage.getItem('g7_firm_name') || '';
+  if (firmName) document.getElementById('bizName').value = firmName;
+})();
+
+/* ── Step navigation ── */
+function goStep(n) {
+  /* Validate current step before advancing */
+  if (n > _currentStep) {
+    if (!validateStep(_currentStep)) return;
+  }
+
+  _currentStep = n;
+
+  /* Show/hide steps */
+  var steps = document.querySelectorAll('.form-step');
+  for (var i = 0; i < steps.length; i++) {
+    steps[i].classList.remove('active');
+  }
+  document.getElementById('step' + n).classList.add('active');
+
+  /* Update dots */
+  var dots = document.querySelectorAll('.steps .dot');
+  for (var j = 0; j < dots.length; j++) {
+    dots[j].classList.remove('active', 'done');
+    if (j < n - 1) dots[j].classList.add('done');
+    if (j === n - 1) dots[j].classList.add('active');
+  }
+}
+
+function validateStep(step) {
+  if (step === 1) {
+    var biz = document.getElementById('bizName').value.trim();
+    var area = document.getElementById('bizArea').value.trim();
+    var errEl = document.getElementById('errStep1');
+
+    if (!biz) { errEl.textContent = 'Enter your business name'; errEl.style.display = 'block'; return false; }
+    if (!area) { errEl.textContent = 'Enter your area or city'; errEl.style.display = 'block'; return false; }
+    if (!_selectedPlace && !_manualMode) {
+      errEl.textContent = 'Search for your business, or tap "Can\'t find my business" below';
+      errEl.style.display = 'block';
+      return false;
+    }
+    if (_manualMode && !document.getElementById('bizType').value) {
+      errEl.textContent = 'Select your business type';
+      errEl.style.display = 'block';
+      return false;
+    }
+    errEl.style.display = 'none';
+    return true;
+  }
+
+  if (step === 2) {
+    var sell = document.getElementById('whatSell').value.trim();
+    var avg = document.getElementById('avgSpend').value.trim();
+    var errEl2 = document.getElementById('errStep2');
+
+    if (!sell) { errEl2.textContent = 'Tell us what you sell or offer'; errEl2.style.display = 'block'; return false; }
+    if (!avg || parseInt(avg) < 1) { errEl2.textContent = 'Enter a typical customer spend amount'; errEl2.style.display = 'block'; return false; }
+    errEl2.style.display = 'none';
+    return true;
+  }
+
+  return true;
+}
+
+/* ── Places search ── */
+async function searchPlaces() {
+  var biz = document.getElementById('bizName').value.trim();
+  var area = document.getElementById('bizArea').value.trim();
+
+  if (!biz) { showStep1Err('Enter your business name first'); return; }
+  if (!area) { showStep1Err('Enter your area or city'); return; }
+  document.getElementById('errStep1').style.display = 'none';
+
+  var btn = document.getElementById('searchPlacesBtn');
+  btn.disabled = true;
+  btn.textContent = 'Searching...';
+
+  var resultsDiv = document.getElementById('placesResults');
+  resultsDiv.style.display = 'block';
+  resultsDiv.innerHTML = '<div class="places-loading">Searching Google Maps...</div>';
+  document.getElementById('cantFindWrap').style.display = 'none';
+
+  try {
+    var token = localStorage.getItem('g7_session_token');
+    var url = SCOUT_WORKER + '/scout/places-lookup?q=' + encodeURIComponent(biz) + '&area=' + encodeURIComponent(area);
+    var r = await fetch(url, { headers: { 'Authorization': 'Bearer ' + token } });
+    var d = await r.json();
+
+    if (d.error === 'lookup_limit') {
+      resultsDiv.innerHTML = '';
+      resultsDiv.style.display = 'none';
+      showManualMode();
+      showStep1Err('Search limit reached. Enter your business type below.');
+      btn.disabled = false; btn.textContent = 'Search on Google Maps';
+      return;
+    }
+
+    if (d.error) {
+      resultsDiv.innerHTML = '';
+      resultsDiv.style.display = 'none';
+      showStep1Err('Search failed — try again');
+      if (_searchCount >= 2) document.getElementById('cantFindWrap').style.display = 'block';
+      btn.disabled = false; btn.textContent = 'Search on Google Maps';
+      return;
+    }
+
+    var results = d.results || [];
+    _searchCount++;
+
+    if (results.length === 0) {
+      resultsDiv.innerHTML = '<div class="places-loading">No results found</div>';
+      if (_searchCount >= 2) document.getElementById('cantFindWrap').style.display = 'block';
+      btn.disabled = false; btn.textContent = 'Search again';
+      return;
+    }
+
+    /* Render results */
+    var html = '';
+    for (var i = 0; i < results.length; i++) {
+      var p = results[i];
+      var stars = p.rating ? '<span class="star">★</span> ' + p.rating : '';
+      var revs = p.reviews ? ' (' + p.reviews + ')' : '';
+      html += '<div class="place-item" data-idx="' + i + '" onclick="pickPlace(' + i + ')">';
+      html += '<div class="place-icon">📍</div>';
+      html += '<div class="place-info">';
+      html += '<div class="place-name">' + escH(p.name) + '</div>';
+      html += '<div class="place-addr">' + escH(p.address) + '</div>';
+      if (stars) html += '<div class="place-meta">' + stars + revs + '</div>';
+      html += '</div></div>';
+    }
+    resultsDiv.innerHTML = html;
+
+    /* Store results for picking */
+    window._placeResults = results;
+
+    /* Show "Can't find it?" link only after the 2nd search with no pick */
+    if (_searchCount >= 2 && !_selectedPlace) {
+      document.getElementById('cantFindWrap').style.display = 'block';
+    }
+
+    btn.disabled = false;
+    btn.textContent = 'Search again';
+  } catch (e) {
+    resultsDiv.innerHTML = '';
+    resultsDiv.style.display = 'none';
+    showStep1Err('Search failed. Check your connection.');
+    if (_searchCount >= 2) document.getElementById('cantFindWrap').style.display = 'block';
+    btn.disabled = false;
+    btn.textContent = 'Search on Google Maps';
+  }
+}
+
+function pickPlace(idx) {
+  var p = window._placeResults[idx];
+  _selectedPlace = p;
+  _manualMode = false;
+
+  /* Highlight selected */
+  var items = document.querySelectorAll('.place-item');
+  for (var i = 0; i < items.length; i++) {
+    items[i].classList.remove('selected');
+  }
+  items[idx].classList.add('selected');
+
+  /* Hide manual mode if it was showing */
+  document.getElementById('manualMode').style.display = 'none';
+
+  /* Show Next button */
+  document.getElementById('step1Next').style.display = 'flex';
+  document.getElementById('errStep1').style.display = 'none';
+}
+
+function showManualMode() {
+  _selectedPlace = null;
+  _manualMode = true;
+  document.getElementById('manualMode').style.display = 'block';
+  document.getElementById('step1Next').style.display = 'flex';
+
+  /* Deselect any place */
+  var items = document.querySelectorAll('.place-item');
+  for (var i = 0; i < items.length; i++) items[i].classList.remove('selected');
+}
+
+function showStep1Err(msg) {
+  var el = document.getElementById('errStep1');
+  el.textContent = msg;
+  el.style.display = 'block';
+}
+
+/* ── Language selection ── */
+function pickLang(el) {
+  var pills = document.querySelectorAll('.lang-pill');
+  for (var i = 0; i < pills.length; i++) pills[i].classList.remove('selected');
+  el.classList.add('selected');
+  _selectedLang = el.getAttribute('data-lang');
+}
+
+/* ── Submit ── */
+async function submitQuick() {
+  if (!validateStep(1) || !validateStep(2)) return;
+
+  var biz = document.getElementById('bizName').value.trim();
+  var area = document.getElementById('bizArea').value.trim();
+  var sell = document.getElementById('whatSell').value.trim();
+  var avg = document.getElementById('avgSpend').value.trim();
+  var lang = _selectedLang;
+
+  /* Build request body */
+  var body = {
+    businessName: biz,
+    whatYouSell: sell,
+    avgTransaction: avg,
+    area: area,
+    language: lang
+  };
+
+  if (_selectedPlace) {
+    body.placeId = _selectedPlace.placeId;
+    body.placeTypes = _selectedPlace.types || [];
+    body.rating = _selectedPlace.rating || 0;
+  } else if (_manualMode) {
+    body.businessType = document.getElementById('bizType').value;
+  }
+
+  /* Show progress overlay */
+  var overlay = document.getElementById('progressOverlay');
+  overlay.classList.add('show');
+  animateProgress();
+
+  var btn = document.getElementById('submitBtn');
+  btn.disabled = true;
+
+  try {
+    var token = localStorage.getItem('g7_session_token');
+    var r = await fetch(SCOUT_WORKER + '/scout/quick-analyse', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': 'Bearer ' + token
+      },
+      body: JSON.stringify(body)
+    });
+
+    var d = await r.json();
+
+    if (d.error === 'already_done') {
+      /* Already analysed — go to result page */
+      window.location.href = 'result.html';
+      return;
+    }
+
+    if (d.error) {
+      overlay.classList.remove('show');
+      btn.disabled = false;
+      showStatus(d.detail || d.error || 'Something went wrong', 'error');
+      return;
+    }
+
+    /* Save quick result to localStorage so result.html can render it */
+    if (d.preview) {
+      localStorage.setItem('scout_free_preview_' + (localStorage.getItem('g7_firm_code') || ''), JSON.stringify(d.preview));
+    }
+
+    /* Mark quick setup as done */
+    localStorage.setItem('g7_quick_done', 'true');
+
+    /* Redirect to result.html */
+    setProgressText('Done! Preparing your results...');
+    setProgressBar(100);
+
+    setTimeout(function() {
+      window.location.href = 'result.html';
+    }, 800);
+
+  } catch (e) {
+    overlay.classList.remove('show');
+    btn.disabled = false;
+    showStatus('Network error. Please try again.', 'error');
+  }
+}
+
+/* ── Progress animation ── */
+function animateProgress() {
+  var bar = document.getElementById('progressBar');
+  var messages = [
+    { pct: 15, text: 'Analysing your business type...', at: 1000 },
+    { pct: 35, text: 'Identifying customer groups near you...', at: 4000 },
+    { pct: 55, text: 'Searching Google Maps for leads...', at: 8000 },
+    { pct: 75, text: 'Building your first lead profile...', at: 14000 },
+    { pct: 88, text: 'Almost ready...', at: 20000 }
+  ];
+
+  for (var i = 0; i < messages.length; i++) {
+    (function(m) {
+      setTimeout(function() {
+        bar.style.width = m.pct + '%';
+        document.getElementById('progressSub').textContent = m.text;
+      }, m.at);
+    })(messages[i]);
+  }
+}
+
+function setProgressText(text) {
+  document.getElementById('progressSub').textContent = text;
+}
+function setProgressBar(pct) {
+  document.getElementById('progressBar').style.width = pct + '%';
+}
+
+/* ── Helpers ── */
+function escH(s) {
+  var d = document.createElement('div');
+  d.textContent = s;
+  return d.innerHTML;
+}
+
+function showStatus(msg, type) {
+  var el = document.getElementById('statusMsg');
+  el.textContent = msg;
+  el.className = 'status-msg' + (type ? ' ' + type : '');
+  el.style.display = 'block';
+}
+</script>
+</body>
+</html>
