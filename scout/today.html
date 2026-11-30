@@ -996,20 +996,20 @@ function handleLogout() {
 }
 
 /* ── Setup resume banner — fetch status, show if incomplete ── */
-function checkSetupBanner() {
+async function checkSetupBanner() {
   var _tok = localStorage.getItem('g7_session_token') || '';
 
-  /* Quick-path users who never did full onboarding: show "Finish your setup" */
+  /* Quick-path users who never did full onboarding: check server state */
   try {
-    var _qRaw = localStorage.getItem(scoutKey('scout_pending_result'));
-    if (_qRaw) {
-      var _qObj = JSON.parse(_qRaw);
-      if (_qObj.businessData && _qObj.businessData.quickPath && _qObj.type === 'quick') {
-        var el = document.getElementById('setupBannerText');
-        el.innerHTML = 'Finish your setup for better leads · <a href="onboard.html">Complete setup \u2192</a>';
-        document.getElementById('setupBanner').classList.add('visible');
-        return; /* skip normal setup banner */
-      }
+    var _ssResp = await fetch(SCOUT_WORKER + '/scout/setup-status', {
+      headers: { 'Authorization': 'Bearer ' + _tok }
+    });
+    var _ssData = await _ssResp.json();
+    if (_ssData.quickPath && !_ssData.setupComplete) {
+      var el = document.getElementById('setupBannerText');
+      el.innerHTML = 'Finish your setup for better leads · <a href="onboard.html">Complete setup \u2192</a>';
+      document.getElementById('setupBanner').classList.add('visible');
+      return;
     }
   } catch (_) {}
 

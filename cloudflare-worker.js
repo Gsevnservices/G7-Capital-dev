@@ -1382,6 +1382,13 @@ async function validateSession(request, env) {
 
   const now = Date.now();
 
+  // ── Soft-deleted accounts: block all requests ──
+  var _vsUser = await env.G7_KV.get('auth:users:' + session.firmCode, 'json');
+  if (_vsUser && _vsUser.deleted_at) {
+    await env.G7_KV.delete('auth:sessions:' + token);
+    return null;
+  }
+
   // ── Per-firm revocation: password change / admin reset kills older sessions ──
   // Old sessions with no createdAt count as created before any revoke (epoch 0).
   var revokeTs = await env.G7_KV.get('auth:revoke:' + session.firmCode);
@@ -10997,6 +11004,21 @@ export default {
     }
 
     // ─────────────────────────────────────────────────────────────
+    // GET /scout/setup-status — { quickPath, setupComplete } from server state
+    // Used by today.html to show the "Finish your setup" banner
+    // ─────────────────────────────────────────────────────────────
+    if (request.method === 'GET' && path === '/scout/setup-status') {
+      var _ssSess = await validateSession(request, env);
+      if (!_ssSess) return jsonResponse({ error: 'unauthorized' }, 401);
+      var _ssState = await env.G7_KV.get('firms:' + _ssSess.firmCode + ':scout_state', 'json');
+      var _ssBd = (_ssState && _ssState.businessData) || {};
+      return jsonResponse({
+        quickPath: !!_ssBd.quickPath,
+        setupComplete: !!(_ssState && _ssState.setupComplete)
+      });
+    }
+
+    // ─────────────────────────────────────────────────────────────
     // POST /scout/setup/step — mark a setup step as done or skipped
     // Body: { step: "groups"|"google"|"language"|"email"|"regulars", status: "done"|"skipped" }
     // Each step is its own D1 row — concurrent saves cannot overwrite each other.
@@ -11342,34 +11364,54 @@ export default {
         '"ownTypes":["..."],"competitorGap":"...","projectionInputs":{"avgTransaction":0,"isRecurring":false,"annualCustomerValue":0,"targetNewCustomers":0}}';
 
       try {
-        var _qaResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            'x-api-key': env.ANTHROPIC_API_KEY,
-            'anthropic-version': '2023-06-01'
-          },
-          body: JSON.stringify({
-            model: 'claude-sonnet-5-5',
-            max_tokens: 1500,
-            messages: [{ role: 'user', content: _qaPrompt }]
-          })
-        }, 'quick-analyse');
+        /* Call Sonnet — retry once if fewer than 2 valid groups */
+        var _qaData, _qaParsed, _qaGroups, _qaOwnTypes, _qaAttempt = 0;
+        for (_qaAttempt = 1; _qaAttempt <= 2; _qaAttempt++) {
+          var _qaResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              'x-api-key': env.ANTHROPIC_API_KEY,
+              'anthropic-version': '2023-06-01'
+            },
+            body: JSON.stringify({
+              model: 'claude-sonnet-5-5',
+              max_tokens: 1500,
+              messages: [{ role: 'user', content: _qaPrompt }]
+            })
+          }, 'quick-analyse');
 
-        if (!_qaResp.ok) {
-          var _qaErrText = await _qaResp.text();
-          throw new Error('Anthropic ' + _qaResp.status + ': ' + _qaErrText.slice(0, 200));
+          if (!_qaResp.ok) {
+            var _qaErrText = await _qaResp.text();
+            throw new Error('Anthropic ' + _qaResp.status + ': ' + _qaErrText.slice(0, 200));
+          }
+
+          _qaData = await _qaResp.json();
+          recordCost(_qaCost, 'claude-sonnet-5-5', _qaData);
+          var _qaText = (_qaData.content && _qaData.content[0] && _qaData.content[0].text) || '';
+          console.log(JSON.stringify({ quickAnalyseRaw: _qaSess.firmCode, attempt: _qaAttempt, len: _qaText.length }));
+          var _qaClean = _qaText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+          _qaParsed = JSON.parse(_qaClean);
+
+          _qaGroups = (_qaParsed.groups || []).slice(0, 3);
+          /* Only count groups with at least one valid Places type */
+          _qaGroups = _qaGroups.filter(function(g) {
+            return (g.placesTypes || []).some(function(t) { return VALID_PLACE_TYPES.has(t); }) ||
+                   (g.allowedTypes || []).some(function(t) { return VALID_PLACE_TYPES.has(t); });
+          });
+          console.log(JSON.stringify({ quickAnalyseParse: _qaSess.firmCode, attempt: _qaAttempt, groupCount: _qaGroups.length, groupNames: _qaGroups.map(function(g) { return g.name; }) }));
+
+          if (_qaGroups.length >= 2) break; /* good enough */
         }
 
-        var _qaData = await _qaResp.json();
-        recordCost(_qaCost, 'claude-sonnet-5-5', _qaData);
-        var _qaText = (_qaData.content && _qaData.content[0] && _qaData.content[0].text) || '';
-        var _qaClean = _qaText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-        var _qaParsed = JSON.parse(_qaClean);
+        /* If still < 2 groups after retry, return error without saving profile */
+        if (_qaGroups.length < 2) {
+          await flushCost(env, _qaDay, _qaSess.firmCode, _qaCost);
+          console.log(JSON.stringify({ quickAnalyseFailed: _qaSess.firmCode, reason: 'too_few_groups', attempts: _qaAttempt - 1, groups: _qaGroups.length }));
+          return jsonResponse({ error: 'analysis_failed', detail: 'Could not identify enough customer groups. Please try again.' }, 502);
+        }
 
-        /* Validate and build the lead profile */
-        var _qaGroups = (_qaParsed.groups || []).slice(0, 3);
-        var _qaOwnTypes = (_qaParsed.ownTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
+        _qaOwnTypes = (_qaParsed.ownTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
 
         /* If Sonnet didn't return ownTypes, derive from place listing types */
         if (_qaOwnTypes.length === 0 && _qaPlaceTypes.length > 0) {
@@ -12809,6 +12851,9 @@ export default {
       await upsertBilling(env, _bvSess.firmCode, _bvFields);
       await logBillingEvent(env, 'verify_' + _bvNow, 'checkout.verified', _bvSess.firmCode, { plan: _bvPlan });
 
+      /* Auto-enable morning email using the signup email */
+      try { await saveFirmSetting(env, _bvSess.firmCode, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
+
       /* Send payment received email */
       var _bvUser = await env.G7_KV.get('auth:users:' + _bvSess.firmCode, 'json') || {};
       if (_bvUser.recoveryEmail) {
@@ -12920,6 +12965,8 @@ export default {
         if (!_bwExist || !_bwExist.first_paid_at) _bwUpd.first_paid_at = _bwNow;
         _bwUpd.cancel_at_period_end = 0;
         await upsertBilling(env, _bwFirm, _bwUpd);
+        /* Auto-enable morning email on first activation */
+        try { await saveFirmSetting(env, _bwFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
         /* Send payment-received email (dedupe: once per firm+payment) */
         var _bwPayId = (_bwEntity && _bwEntity.id) || 'sub';
         var _bwPaidDedup = 'email:paid:' + _bwFirm + ':' + _bwPayId;
@@ -12944,6 +12991,8 @@ export default {
           if (!_bwYExist || !_bwYExist.first_paid_at) _bwYUpd.first_paid_at = _bwNow;
           _bwYUpd.cancel_at_period_end = 0;
           await upsertBilling(env, _bwFirm, _bwYUpd);
+          /* Auto-enable morning email on first activation */
+          try { await saveFirmSetting(env, _bwFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
           /* Send payment-received email for yearly (dedupe) */
           var _bwYPayId = (_bwEntity && _bwEntity.id) || 'order';
           var _bwYPaidDedup = 'email:paid:' + _bwFirm + ':' + _bwYPayId;
@@ -13224,6 +13273,8 @@ export default {
       if (!_twbExist || !_twbExist.first_paid_at) _twbUpd.first_paid_at = _twbNow;
       await upsertBilling(env, _twbFirm, _twbUpd);
       await logBillingEvent(env, 'test_' + Date.now(), _twbEvent, _twbFirm, { by: 'admin_test_webhook', plan: _twbPlan });
+      /* Auto-enable morning email */
+      try { await saveFirmSetting(env, _twbFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
 
       /* Send payment-received email (same as real webhook) */
       var _twbEmailId = '';
