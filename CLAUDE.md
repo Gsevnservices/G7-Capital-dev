@@ -210,6 +210,7 @@ g7_view_deal_id         — Temp: dealId set by history.html before navigating t
 - **Env sourcing:** Every wrangler or Cloudflare API command must start with `source .env.local &&` in the same command; never echo the token.
 - **Dev site URL:** The dev GitHub Pages site is `https://gsevnservices.github.io/G7-Capital-dev/` — never use `https://gsevnservices.github.io/G7-Capital/` for dev testing (that is the prod pages site).
 - **Tokens in files:** Never write tokens to files, not even across steps; get a fresh test session in each command instead. Shell variables only. Never take screenshots in Playwright; check text and console only.
+- **Soft-delete safety:** Only soft-delete firm codes created in the current session, listed in the report before deleting. Never delete PSH967 or TEST18–21.
 
 ---
 
