@@ -13364,6 +13364,21 @@ export default {
       return jsonResponse({ ok: true, firm: _sdFirm, deleted_at: _sdUser.deleted_at });
     }
 
+    /* POST /admin/firms/restore — dev-only: clear deleted_at */
+    if (request.method === 'POST' && path === '/admin/firms/restore') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _srBody;
+      try { _srBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_srBody.adminPassword || _srBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      var _srFirm = String(_srBody.firmCode || '').toUpperCase().trim();
+      if (!_srFirm) return jsonResponse({ error: 'firmCode is required' }, 400);
+      var _srUser = await env.G7_KV.get('auth:users:' + _srFirm, 'json');
+      if (!_srUser) return jsonResponse({ error: 'firm_not_found' }, 404);
+      delete _srUser.deleted_at;
+      await kvPut(env, 'auth:users:' + _srFirm, JSON.stringify(_srUser));
+      return jsonResponse({ ok: true, firm: _srFirm, restored: true });
+    }
+
     return jsonResponse({ error: 'Not found' }, 404);
 
    } catch (_uncaught) {
