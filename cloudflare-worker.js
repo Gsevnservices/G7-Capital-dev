@@ -5679,13 +5679,48 @@ async function runFreeLeadPreview(env, firmCode, cost) {
     }
   }
 
-  /* Blurred rows: next 10 (group + distance only) */
-  var blurredRows = results.slice(1, 11).map(function(r) {
-    return {
-      group: group.name,
-      distance: parseFloat((r.distance || 0).toFixed(1))
-    };
-  });
+  /* Blurred rows: interleave results from multiple groups for variety */
+  var blurredRows = [];
+  var _bGroupResults = [];
+  /* Group 0 results (excluding picked lead) */
+  var _bG0 = results.filter(function(r, i) { return i !== (_fpPickedIdx >= 0 ? _fpPickedIdx : 0); }).slice(0, 7);
+  _bGroupResults.push({ name: group.name, items: _bG0 });
+  /* Search additional groups */
+  for (var _bGi = 1; _bGi < Math.min(enabledGroups.length, 3); _bGi++) {
+    var _bGrp = enabledGroups[_bGi];
+    var _bQ = (_bGrp.queries || [_bGrp.name + ' near ' + city])[0];
+    try {
+      var _bRes = await placesTextSearch(env, _bQ, firmLat, firmLng, radiusM, 7);
+      recordPlacesCost(cost, 1, 0);
+      _bRes = _bRes.filter(function(r) { return r.status !== 'CLOSED_PERMANENTLY'; });
+      if (firmLat && firmLng) {
+        _bRes.forEach(function(r) { r.distance = haversineKm(firmLat, firmLng, r.lat, r.lng); });
+      } else {
+        _bRes.forEach(function(r) { r.distance = 0; });
+      }
+      _bRes.sort(function(a, b) { return (b.rating - a.rating) || (a.distance - b.distance); });
+      _bGroupResults.push({ name: _bGrp.name, items: _bRes });
+    } catch (e) {
+      /* Skip this group on search failure */
+    }
+  }
+  /* Round-robin interleave up to 10 blurred rows */
+  var _bIdx = _bGroupResults.map(function() { return 0; });
+  while (blurredRows.length < 10) {
+    var _bAdded = false;
+    for (var _bRi = 0; _bRi < _bGroupResults.length && blurredRows.length < 10; _bRi++) {
+      var _bGr = _bGroupResults[_bRi];
+      if (_bIdx[_bRi] < _bGr.items.length) {
+        blurredRows.push({
+          group: _bGr.name,
+          distance: parseFloat((_bGr.items[_bIdx[_bRi]].distance || 0).toFixed(1))
+        });
+        _bIdx[_bRi]++;
+        _bAdded = true;
+      }
+    }
+    if (!_bAdded) break;
+  }
 
   /* Top 3 group names from profile */
   var topGroups = enabledGroups.slice(0, 3).map(function(g) { return g.name; });
@@ -5993,7 +6028,15 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       picked.push(s);
       groupCounts[gn] = (groupCounts[gn] || 0) + 1;
     });
-    /* Pass 3: relax per-group cap — fill from any group */
+    /* Pass 3: up to 3 per group — prevents one group dominating daily leads */
+    scored.forEach(function(s) {
+      if (picked.length >= PICK_TARGET) return;
+      if (picked.indexOf(s) !== -1) return;
+      if ((groupCounts[s._groupName] || 0) >= 3) return;
+      picked.push(s);
+      groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
+    });
+    /* Pass 4: relax per-group cap — fill from any group if still short */
     scored.forEach(function(s) {
       if (picked.length >= PICK_TARGET) return;
       if (picked.indexOf(s) !== -1) return;
@@ -11011,10 +11054,15 @@ export default {
       var _ssSess = await validateSession(request, env);
       if (!_ssSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _ssState = await env.G7_KV.get('firms:' + _ssSess.firmCode + ':scout_state', 'json');
-      var _ssBd = (_ssState && _ssState.businessData) || {};
+      /* Derive from actual state: if scout_pending_result exists and is NOT
+         a quick-path stub, the full onboarding analysis completed. */
+      var _ssPend = null;
+      try { _ssPend = typeof (_ssState && _ssState.scout_pending_result) === 'string' ? JSON.parse(_ssState.scout_pending_result) : (_ssState && _ssState.scout_pending_result); } catch (_) {}
+      var _ssIsQuick = _ssPend ? !!_ssPend._quickPath : !!(_ssState && _ssState.businessData && _ssState.businessData.quickPath);
+      var _ssComplete = _ssPend ? !_ssPend._quickPath : !!(_ssState && _ssState.setupComplete);
       return jsonResponse({
-        quickPath: !!_ssBd.quickPath,
-        setupComplete: !!(_ssState && _ssState.setupComplete)
+        quickPath: _ssIsQuick,
+        setupComplete: _ssComplete
       });
     }
 
@@ -11353,6 +11401,7 @@ export default {
         'Generate a lead profile as JSON. The profile tells a local lead-finding engine WHO to search for near this business.\n\n' +
         'Rules:\n' +
         '- Exactly 3 groups of potential customers or partners who would buy from this business\n' +
+        '- Groups must be BUYERS of this business\'s product or service. Never include realtors, real estate agents, insurance agents, brokers, or commission-based intermediaries as a customer group unless the business explicitly sells TO them.\n' +
         '- Each group: name (short, human-readable), placesTypes (1-3 valid Google Places types from this list ONLY: restaurant, cafe, gym, fitness_center, yoga_studio, hotel, school, hospital, clinic, pharmacy, salon, beauty_salon, hair_salon, coworking_space, office, store, clothing_store, supermarket, grocery_store, bakery, bar, spa, wellness_center, dentist, doctor, veterinary_care, pet_store, real_estate_agency, insurance_agency, accounting, lawyer, florist, event_venue, wedding_venue, church, temple, mosque, preschool, university, library, park, community_center, shopping_mall), reason (1 line why they would buy)\n' +
         '- allowedTypes: same as placesTypes (the types this group IS)\n' +
         '- blockedTypes: types that should be EXCLUDED from search results for this group (competitors, irrelevant)\n' +
@@ -11391,7 +11440,14 @@ export default {
           var _qaText = (_qaData.content && _qaData.content[0] && _qaData.content[0].text) || '';
           console.log(JSON.stringify({ quickAnalyseRaw: _qaSess.firmCode, attempt: _qaAttempt, len: _qaText.length }));
           var _qaClean = _qaText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-          _qaParsed = JSON.parse(_qaClean);
+          try {
+            _qaParsed = JSON.parse(_qaClean);
+          } catch (_qaParseErr) {
+            console.log(JSON.stringify({ quickAnalyseParseError: _qaSess.firmCode, attempt: _qaAttempt, error: String(_qaParseErr.message || _qaParseErr).slice(0, 200), rawHead: _qaClean.slice(0, 200) }));
+            _qaGroups = [];
+            if (_qaAttempt < 2) continue;
+            break;
+          }
 
           _qaGroups = (_qaParsed.groups || []).slice(0, 3);
           /* Only count groups with at least one valid Places type */
@@ -13355,6 +13411,9 @@ export default {
           if (_dk.name.indexOf(':src:') !== -1) continue;
           var _dFirm = _dk.name.slice('scout:leadprofile:'.length);
           if (!_dFirm) continue;
+          /* Skip soft-deleted firms */
+          var _dDelUser = await env.G7_KV.get('auth:users:' + _dFirm, 'json');
+          if (_dDelUser && _dDelUser.deleted_at) { _devLeadReport.push({ firm: _dFirm, status: 'deleted' }); continue; }
           /* Billing gate — skip leads, emails, cron for firms without active billing */
           var _dBillingActive = await isBillingActive(env, _dFirm);
           if (!_dBillingActive) {
@@ -13528,6 +13587,7 @@ export default {
             /* Has email? */
             var _nUser = await env.G7_KV.get('auth:users:' + _nFirm, 'json');
             if (!_nUser || !_nUser.recoveryEmail) { _nudgeReport.push({ firm: _nFirm, status: 'no_email' }); continue; }
+            if (_nUser.deleted_at) { _nudgeReport.push({ firm: _nFirm, status: 'deleted' }); continue; }
             /* Build and send */
             var _nFirstName = (_nUser.contactName || '').split(' ')[0];
             var _nGroupName = (_nPreview.unlockedLead && _nPreview.unlockedLead.group) || (_nPreview.groups && _nPreview.groups[0]) || 'business';
@@ -13572,6 +13632,7 @@ export default {
         var fc0 = k.name.slice('market:ctx:'.length);
         var u0 = await env.G7_KV.get('auth:users:' + fc0, 'json') || {};
         if (u0.cronPaused || u0.isTest) continue;
+        if (u0.deleted_at) continue;
         var ep0 = emailPrefs(u0);
         var active0 = ep0.actions || ep0.news;
         if (!active0) {
@@ -13634,6 +13695,9 @@ export default {
       const page = await env.G7_KV.list({ prefix: 'market:ctx:', cursor: cursor });
       for (const k of page.keys) {
         const firmCode = k.name.slice('market:ctx:'.length);
+        /* Skip soft-deleted firms */
+        var _mfDelUser = await env.G7_KV.get('auth:users:' + firmCode, 'json');
+        if (_mfDelUser && _mfDelUser.deleted_at) { report.firms.push({ firm: firmCode, status: 'deleted' }); continue; }
         report.current = firmCode;
         await kvPut(env,'cron:last', JSON.stringify(report), { expirationTtl: 7 * 86400 });
         /* Billing gate — skip firms without active billing */
@@ -13668,6 +13732,9 @@ export default {
         if (_lk.name.indexOf(':src:') !== -1) continue;
         var _lfirm = _lk.name.slice('scout:leadprofile:'.length);
         if (!_lfirm) continue;
+        /* Skip soft-deleted firms */
+        var _lfDelUser = await env.G7_KV.get('auth:users:' + _lfirm, 'json');
+        if (_lfDelUser && _lfDelUser.deleted_at) { _leadReport.push({ firm: _lfirm, status: 'deleted' }); continue; }
         /* Billing gate */
         var _lfBilling = await isBillingActive(env, _lfirm);
         if (!_lfBilling) { _leadReport.push({ firm: _lfirm, status: 'no_billing' }); continue; }
@@ -13702,6 +13769,9 @@ export default {
           if (_mk.name.indexOf(':src:') !== -1) continue;
           var _mFirm = _mk.name.slice('scout:leadprofile:'.length);
           if (!_mFirm) continue;
+          /* Skip soft-deleted firms */
+          var _mfDelUser2 = await env.G7_KV.get('auth:users:' + _mFirm, 'json');
+          if (_mfDelUser2 && _mfDelUser2.deleted_at) { _meReport.push({ firm: _mFirm, status: 'deleted' }); continue; }
           /* Billing gate */
           var _mfBill2 = await isBillingActive(env, _mFirm);
           if (!_mfBill2) { _meReport.push({ firm: _mFirm, status: 'no_billing' }); continue; }
@@ -13733,6 +13803,9 @@ export default {
           if (_wk.name.indexOf(':src:') !== -1) continue;
           var _wFirm = _wk.name.slice('scout:leadprofile:'.length);
           if (!_wFirm) continue;
+          /* Skip soft-deleted firms */
+          var _wfDelUser = await env.G7_KV.get('auth:users:' + _wFirm, 'json');
+          if (_wfDelUser && _wfDelUser.deleted_at) { _weReport.push({ firm: _wFirm, status: 'deleted' }); continue; }
           /* Billing gate */
           var _wfBill = await isBillingActive(env, _wFirm);
           if (!_wfBill) { _weReport.push({ firm: _wFirm, status: 'no_billing' }); continue; }
