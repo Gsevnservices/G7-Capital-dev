@@ -4765,6 +4765,73 @@ function humanizePrimaryType(raw) {
   return raw.replace(/_/g, ' ').replace(/\b\w/, function(c) { return c.toUpperCase(); });
 }
 
+/* ── Competitor detection helper ──
+   Returns true if a Places result is a competitor of the firm based on:
+   1. Any of its types matches ownTypes
+   2. Its name contains a keyword derived from ownTypes or businessType
+   Used by free preview, daily lead pool filter, and filterPlacesCandidates. */
+var _COMPETITOR_KEYWORDS_CACHE = {};
+function _buildCompetitorKeywords(ownTypes, businessType) {
+  /* Map Google Places types → common name fragments */
+  var TYPE_KEYWORDS = {
+    bakery: ['bakery', 'bakers', 'cake shop', 'cake house', 'cakery', 'patisserie'],
+    cafe: ['cafe', 'café', 'coffee'],
+    restaurant: ['restaurant', 'eatery', 'diner', 'dhaba'],
+    gym: ['gym', 'fitness'],
+    fitness_center: ['gym', 'fitness', 'crossfit'],
+    yoga_studio: ['yoga', 'pilates'],
+    salon: ['salon', 'parlour', 'parlor'],
+    beauty_salon: ['salon', 'parlour', 'parlor', 'beauty'],
+    hair_salon: ['salon', 'hair', 'barber'],
+    spa: ['spa', 'wellness'],
+    dentist: ['dental', 'dentist'],
+    doctor: ['clinic', 'doctor'],
+    pharmacy: ['pharmacy', 'chemist', 'medical store'],
+    florist: ['florist', 'flower shop'],
+    pet_store: ['pet shop', 'pet store'],
+    veterinary_care: ['vet', 'veterinary'],
+    clothing_store: ['clothing', 'garment', 'fashion', 'boutique'],
+    grocery_store: ['grocery', 'kirana'],
+    supermarket: ['supermarket', 'mart']
+  };
+  var kws = new Set();
+  (ownTypes || []).forEach(function(t) {
+    var tl = t.toLowerCase();
+    kws.add(tl.replace(/_/g, ' '));
+    if (TYPE_KEYWORDS[tl]) TYPE_KEYWORDS[tl].forEach(function(k) { kws.add(k); });
+  });
+  /* Also add keywords from businessType string (e.g. "bakery", "gym") */
+  if (businessType) {
+    var btl = businessType.toLowerCase().replace(/_/g, ' ');
+    kws.add(btl);
+    Object.keys(TYPE_KEYWORDS).forEach(function(tk) {
+      if (btl.indexOf(tk.replace(/_/g, ' ')) !== -1 || tk.replace(/_/g, ' ').indexOf(btl) !== -1) {
+        TYPE_KEYWORDS[tk].forEach(function(k) { kws.add(k); });
+      }
+    });
+  }
+  return kws;
+}
+function isCompetitor(result, ownTypeSet, competitorKeywords) {
+  /* Check 1: any of result's types matches ownTypes */
+  var types = (result.types || []);
+  var pt = (result.primaryType || '').toLowerCase();
+  if (pt && ownTypeSet.has(pt)) return true;
+  for (var i = 0; i < types.length; i++) {
+    if (ownTypeSet.has(types[i].toLowerCase())) return true;
+  }
+  /* Check 2: name contains a competitor keyword */
+  if (competitorKeywords && competitorKeywords.size > 0) {
+    var nameLower = (result.name || '').toLowerCase();
+    var iter = competitorKeywords.values();
+    var kw;
+    while (!(kw = iter.next()).done) {
+      if (nameLower.indexOf(kw.value) !== -1) return true;
+    }
+  }
+  return false;
+}
+
 /* ── Hard filters for Places candidates ── */
 /* Generic Google Places types that are too broad to reject on —
    these pass through to the Haiku fit check which decides using name, website and reviews. */
@@ -4805,6 +4872,15 @@ async function filterPlacesCandidates(env, firmCode, candidates, profile, ownCat
   if (ownCategory) excludeSet.add(ownCategory.toLowerCase());
   /* Block firm's own types (competitors) globally */
   (profile.ownTypes || []).forEach(function(t) { excludeSet.add(t.toLowerCase()); });
+
+  /* Build competitor name keywords from ownTypes + businessType */
+  var _fcBizType = '';
+  try {
+    var _fcState = await env.G7_KV.get('firms:' + firmCode + ':scout_state', 'json');
+    var _fcPend = _fcState && _fcState.scout_pending_result ? (typeof _fcState.scout_pending_result === 'string' ? JSON.parse(_fcState.scout_pending_result) : _fcState.scout_pending_result) : null;
+    _fcBizType = (_fcPend && _fcPend.businessData && _fcPend.businessData.businessType) || (_fcState && _fcState.businessData && _fcState.businessData.businessType) || '';
+  } catch (_) {}
+  var _fcCompKws = _buildCompetitorKeywords(profile.ownTypes || [], _fcBizType);
 
   /* Track name frequency for chain detection */
   var nameCounts = {};
@@ -4861,6 +4937,18 @@ async function filterPlacesCandidates(env, firmCode, candidates, profile, ownCat
       }
     }
     if (excluded) { droppedByType++; drops.push({ name: c.name, reason: 'type_excluded' }); continue; }
+
+    /* Name-based competitor check: catch cases where primaryType is generic
+       (e.g. coffee_shop) but name contains "bakery", "salon", etc. */
+    if (_fcCompKws.size > 0) {
+      var _fcNameHit = false;
+      var _fcIter = _fcCompKws.values();
+      var _fcKw;
+      while (!(_fcKw = _fcIter.next()).done) {
+        if (nameLower.indexOf(_fcKw.value) !== -1) { _fcNameHit = true; break; }
+      }
+      if (_fcNameHit) { droppedByType++; drops.push({ name: c.name, reason: 'competitor_name' }); continue; }
+    }
 
     /* Known chain */
     var isChain = false;
@@ -5565,6 +5653,16 @@ async function runFreeLeadPreview(env, firmCode, cost) {
   var query = queries[0];
   var radiusM = (profileJson.radiusKm || 5) * 1000;
 
+  /* Build competitor detection sets (shared across all group searches) */
+  var _fpOwnSet = new Set((profileJson.ownTypes || []).map(function(t) { return t.toLowerCase(); }));
+  var _fpBizType = '';
+  try {
+    var _fpCtxObj = JSON.parse(await env.G7_KV.get('firms:' + firmCode + ':scout_state') || '{}');
+    var _fpPend = _fpCtxObj.scout_pending_result ? (typeof _fpCtxObj.scout_pending_result === 'string' ? JSON.parse(_fpCtxObj.scout_pending_result) : _fpCtxObj.scout_pending_result) : null;
+    _fpBizType = (_fpPend && _fpPend.businessData && _fpPend.businessData.businessType) || (_fpCtxObj.businessData && _fpCtxObj.businessData.businessType) || '';
+  } catch (_) {}
+  var _fpCompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _fpBizType);
+
   /* 1 text search */
   var results = [];
   try {
@@ -5574,8 +5672,9 @@ async function runFreeLeadPreview(env, firmCode, cost) {
     return { error: 'search_failed', detail: String(e.message || e).slice(0, 200) };
   }
 
-  /* Filter: remove closed businesses */
+  /* Filter: remove closed businesses and competitors */
   results = results.filter(function(r) { return r.status !== 'CLOSED_PERMANENTLY'; });
+  results = results.filter(function(r) { return !isCompetitor(r, _fpOwnSet, _fpCompKws); });
 
   /* Calculate distance from firm for each result */
   if (firmLat && firmLng) {
@@ -5693,6 +5792,7 @@ async function runFreeLeadPreview(env, firmCode, cost) {
       var _bRes = await placesTextSearch(env, _bQ, firmLat, firmLng, radiusM, 7);
       recordPlacesCost(cost, 1, 0);
       _bRes = _bRes.filter(function(r) { return r.status !== 'CLOSED_PERMANENTLY'; });
+      _bRes = _bRes.filter(function(r) { return !isCompetitor(r, _fpOwnSet, _fpCompKws); });
       if (firmLat && firmLng) {
         _bRes.forEach(function(r) { r.distance = haversineKm(firmLat, firmLng, r.lat, r.lng); });
       } else {
@@ -5803,7 +5903,11 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
 
   /* Self-healing: rebuild lead profile from analysis if missing */
   if (!profileJson) {
-    profileJson = await rebuildLeadProfile(env, firmCode, context, city, cost);
+    try {
+      profileJson = await rebuildLeadProfile(env, firmCode, context, city, cost);
+    } catch (_rbErr) {
+      console.log(JSON.stringify({ rebuildProfileError: firmCode, error: String(_rbErr.message || _rbErr).slice(0, 300) }));
+    }
     if (!profileJson) return { status: 'no_profile' };
   }
 
@@ -5868,11 +5972,22 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
 
   /* Re-filter pool entries against blockedTypes + ownTypes (pool may predate updated rules) */
   var _ownTypeSet = new Set((profileJson.ownTypes || []).map(function(t){ return t.toLowerCase(); }));
+  /* Build competitor keywords for name-based matching */
+  var _poolBizType = '';
+  try {
+    var _pbState = await env.G7_KV.get('firms:' + firmCode + ':scout_state', 'json');
+    var _pbPend = _pbState && _pbState.scout_pending_result ? (typeof _pbState.scout_pending_result === 'string' ? JSON.parse(_pbState.scout_pending_result) : _pbState.scout_pending_result) : null;
+    _poolBizType = (_pbPend && _pbPend.businessData && _pbPend.businessData.businessType) || (_pbState && _pbState.businessData && _pbState.businessData.businessType) || '';
+  } catch (_) {}
+  var _poolCompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _poolBizType);
   var _poolDrops = [];
   pool = pool.filter(function(p) {
     var pt = (p.primaryType || '').toLowerCase();
-    /* Block competitors (ownTypes) globally */
-    if (pt && _ownTypeSet.has(pt)) { _poolDrops.push({ name: p.name, reason: 'competitor', primaryType: pt, group: p._groupName }); return false; }
+    /* Block competitors: check all types + name keywords */
+    if (isCompetitor(p, _ownTypeSet, _poolCompKws)) {
+      _poolDrops.push({ name: p.name, reason: 'competitor', primaryType: pt, group: p._groupName });
+      return false;
+    }
     if (!p._groupName) return true;
     var grp = null;
     for (var _gi = 0; _gi < enabledGroups.length; _gi++) {
@@ -10232,9 +10347,14 @@ export default {
 
       var _drDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
       var _drCost = newCostAccum();
-      var result = await runLeadsForFirm(env, _drFirm, _drDay, _drCost, { dryRun: true });
-      await flushCost(env, _drDay, _drFirm, _drCost);
-      return jsonResponse({ ok: true, result: result, cost: { usd: _drCost.usd, log: _drCost.log || [] } });
+      try {
+        var result = await runLeadsForFirm(env, _drFirm, _drDay, _drCost, { dryRun: true });
+        await flushCost(env, _drDay, _drFirm, _drCost);
+        return jsonResponse({ ok: true, result: result, cost: { usd: _drCost.usd, log: _drCost.log || [] } });
+      } catch (_drErr) {
+        await flushCost(env, _drDay, _drFirm, _drCost);
+        return jsonResponse({ ok: false, error: String(_drErr.message || _drErr).slice(0, 500) });
+      }
     }
 
     // ── POST /scout/leads/reply-draft — Haiku drafts a next-step message ──
