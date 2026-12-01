@@ -5903,12 +5903,14 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
 
   /* Self-healing: rebuild lead profile from analysis if missing */
   if (!profileJson) {
+    var _rbErrMsg = '';
     try {
       profileJson = await rebuildLeadProfile(env, firmCode, context, city, cost);
     } catch (_rbErr) {
-      console.log(JSON.stringify({ rebuildProfileError: firmCode, error: String(_rbErr.message || _rbErr).slice(0, 300) }));
+      _rbErrMsg = String(_rbErr.message || _rbErr).slice(0, 300);
+      console.log(JSON.stringify({ rebuildProfileError: firmCode, error: _rbErrMsg }));
     }
-    if (!profileJson) return { status: 'no_profile' };
+    if (!profileJson) return { status: 'profile_failed', reason: _rbErrMsg || 'rebuild returned null', firmCode: firmCode };
   }
 
   /* Message language — prefer explicit setting, fall back to onboarding. */
@@ -13577,7 +13579,9 @@ export default {
           try {
             var _dlResult = await runLeadsForFirm(env, _dFirm, day, _dlCost, { scheduled: true });
             await flushCost(env, day, _dFirm, _dlCost);
-            _devLeadReport.push({ firm: _dFirm, status: _dlResult.status, found: _dlResult.found || 0, ms: Date.now() - _dlt0 });
+            var _dlEntry = { firm: _dFirm, status: _dlResult.status, found: _dlResult.found || 0, ms: Date.now() - _dlt0 };
+            if (_dlResult.reason) _dlEntry.reason = _dlResult.reason;
+            _devLeadReport.push(_dlEntry);
           } catch (e) {
             await flushCost(env, day, _dFirm, _dlCost);
             _devLeadReport.push({ firm: _dFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _dlt0 });
@@ -13878,7 +13882,9 @@ export default {
         try {
           var _lResult = await runLeadsForFirm(env, _lfirm, day, _lCost);
           await flushCost(env, day, _lfirm, _lCost);
-          _leadReport.push({ firm: _lfirm, status: _lResult.status, found: _lResult.found || 0, ms: Date.now() - _lt0 });
+          var _lEntry = { firm: _lfirm, status: _lResult.status, found: _lResult.found || 0, ms: Date.now() - _lt0 };
+          if (_lResult.reason) _lEntry.reason = _lResult.reason;
+          _leadReport.push(_lEntry);
         } catch (e) {
           _leadReport.push({ firm: _lfirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _lt0 });
           try { await recordError(env, { source: 'worker', route: 'cron/leads', firmCode: _lfirm, kind: 'lead_gen', message: String(e.message || e) }); } catch(e2) {}

@@ -211,6 +211,7 @@ g7_view_deal_id         — Temp: dealId set by history.html before navigating t
 - **Dev site URL:** The dev GitHub Pages site is `https://gsevnservices.github.io/G7-Capital-dev/` — never use `https://gsevnservices.github.io/G7-Capital/` for dev testing (that is the prod pages site).
 - **Tokens in files:** Never write tokens to files, not even across steps; get a fresh test session in each command instead. Shell variables only. Never take screenshots in Playwright; check text and console only.
 - **Soft-delete safety:** Only soft-delete firm codes created in the current session, listed in the report before deleting. Never delete PSH967 or TEST18–21.
+- **Prod remote:** Never push to the prod remote. Prod pushes are disabled at the git level. Only use the devlocal flow to push to the dev remote.
 
 ---
 
