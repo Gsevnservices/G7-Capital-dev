@@ -6136,7 +6136,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
 
   /* Pick target: 7 to allow headroom for reachable filter (capped to 5 after) */
   var PICK_TARGET = 7;
-  function _balancePick(scored) {
+  function _balancePick(scored, relaxCap) {
     var picked = [];
     var groupCounts = {};
     /* Pass 1: one per group for balance */
@@ -6166,15 +6166,18 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       picked.push(s);
       groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
     });
-    /* Pass 4: relax per-group cap — fill from any group only when others have no candidates */
+    /* Pass 4: relax per-group cap — only when relaxCap is true
+       (all searches exhausted or every other group came back empty) */
     var _relaxed = false;
-    scored.forEach(function(s) {
-      if (picked.length >= PICK_TARGET) return;
-      if (picked.indexOf(s) !== -1) return;
-      if ((groupCounts[s._groupName] || 0) >= 3) _relaxed = true;
-      picked.push(s);
-      groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
-    });
+    if (relaxCap) {
+      scored.forEach(function(s) {
+        if (picked.length >= PICK_TARGET) return;
+        if (picked.indexOf(s) !== -1) return;
+        if ((groupCounts[s._groupName] || 0) >= 3) _relaxed = true;
+        picked.push(s);
+        groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
+      });
+    }
     return { picked: picked, groupCounts: groupCounts, capRelaxed: _relaxed };
   }
 
@@ -6212,7 +6215,6 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     var bp1 = _balancePick(scored);
     picked = bp1.picked;
     groupCounts = bp1.groupCounts;
-    if (bp1.capRelaxed) shortfallReasons.push('cap_relaxed:only_one_group_had_candidates');
   }
 
   /* Retry searches for uncovered groups if fewer than 5 picked.
@@ -6256,11 +6258,18 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         shortfallReasons.push('score_failed_retry:' + String(e.message || e).slice(0, 100));
       }
     }
-    /* Re-pick from the full scored set */
+    /* Re-pick from the full scored set (still strict cap — searches remain) */
     var bpN = _balancePick(scored);
     picked = bpN.picked;
     groupCounts = bpN.groupCounts;
-    if (bpN.capRelaxed) shortfallReasons.push('cap_relaxed:retry_only_one_group');
+  }
+
+  /* All searches used (or picked enough) — now relax the cap if still short */
+  if (picked.length < PICK_TARGET && scored.length > picked.length) {
+    var _bpFinal = _balancePick(scored, true);
+    picked = _bpFinal.picked;
+    groupCounts = _bpFinal.groupCounts;
+    if (_bpFinal.capRelaxed) shortfallReasons.push('cap_relaxed:all_searches_used');
   }
 
   /* ── Zero-lead safety: if 0 picks with unused searches, try more groups ── */
@@ -6281,7 +6290,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
           scored = scored.concat(_retryScored);
         } catch (e) { shortfallReasons.push('score_failed_safety:' + String(e.message || e).slice(0, 100)); }
       }
-      var _retryBp = _balancePick(scored);
+      var _retryBp = _balancePick(scored, true);
       picked = _retryBp.picked;
       groupCounts = _retryBp.groupCounts;
       if (_retryBp.capRelaxed) shortfallReasons.push('cap_relaxed:safety_retry');
