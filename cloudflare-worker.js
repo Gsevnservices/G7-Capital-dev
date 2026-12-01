@@ -5970,7 +5970,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   }
 
   /* ── STEP 1: Read pool ── */
-  await purgeExpiredPool(env, firmCode);
+  if (!dryRun) await purgeExpiredPool(env, firmCode);
   var pool = await readPool(env, firmCode);
 
   /* Remove pool entries that are already customers */
@@ -6107,7 +6107,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     } catch (e) {
       textSearchCalls++; /* Count failed searches toward limit to prevent infinite retry */
       shortfallReasons.push('search_failed:' + g.name + ':' + String(e.message || e).slice(0, 100));
-      await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'places_search', message: String(e.message || e) });
+      if (!dryRun) await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'places_search', message: String(e.message || e) });
     }
   }
 
@@ -6166,14 +6166,16 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       picked.push(s);
       groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
     });
-    /* Pass 4: relax per-group cap — fill from any group if still short */
+    /* Pass 4: relax per-group cap — fill from any group only when others have no candidates */
+    var _relaxed = false;
     scored.forEach(function(s) {
       if (picked.length >= PICK_TARGET) return;
       if (picked.indexOf(s) !== -1) return;
+      if ((groupCounts[s._groupName] || 0) >= 3) _relaxed = true;
       picked.push(s);
       groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
     });
-    return { picked: picked, groupCounts: groupCounts };
+    return { picked: picked, groupCounts: groupCounts, capRelaxed: _relaxed };
   }
 
   /* ── STEP 2–4: Search → score → pick, retry up to 3 searches if < 5 pass ── */
@@ -6182,9 +6184,22 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var groupCounts = {};
   var MAX_SEARCHES = 3;
 
-  /* 1st search if pool needs candidates — reuse pool if >= 5 valid remain */
-  if (pool.length < 5) {
-    await _searchOneGroup(groupIdx, dayOfYear);
+  /* Check pool group coverage — ensure at least 2 groups have candidates */
+  var _poolGroupSet = new Set();
+  pool.forEach(function(p) { if (p._groupName) _poolGroupSet.add(p._groupName); });
+  var _needGroupSearch = _poolGroupSet.size < 2 && enabledGroups.length >= 2;
+
+  /* 1st search if pool needs candidates or lacks group variety */
+  if (pool.length < 5 || _needGroupSearch) {
+    /* If pool has enough candidates but lacks variety, search a missing group */
+    var _searchGIdx = groupIdx;
+    if (_needGroupSearch && pool.length >= 5) {
+      for (var _mg = 0; _mg < enabledGroups.length; _mg++) {
+        if (!_poolGroupSet.has(enabledGroups[_mg].name)) { _searchGIdx = _mg; break; }
+      }
+      shortfallReasons.push('variety_search:' + enabledGroups[_searchGIdx].name);
+    }
+    await _searchOneGroup(_searchGIdx, dayOfYear);
   }
 
   /* Score and pick after 1st search */
@@ -6197,6 +6212,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     var bp1 = _balancePick(scored);
     picked = bp1.picked;
     groupCounts = bp1.groupCounts;
+    if (bp1.capRelaxed) shortfallReasons.push('cap_relaxed:only_one_group_had_candidates');
   }
 
   /* Retry searches for uncovered groups if fewer than 5 picked.
@@ -6244,6 +6260,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     var bpN = _balancePick(scored);
     picked = bpN.picked;
     groupCounts = bpN.groupCounts;
+    if (bpN.capRelaxed) shortfallReasons.push('cap_relaxed:retry_only_one_group');
   }
 
   /* ── Zero-lead safety: if 0 picks with unused searches, try more groups ── */
@@ -6267,6 +6284,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       var _retryBp = _balancePick(scored);
       picked = _retryBp.picked;
       groupCounts = _retryBp.groupCounts;
+      if (_retryBp.capRelaxed) shortfallReasons.push('cap_relaxed:safety_retry');
     }
   }
 
@@ -10367,10 +10385,9 @@ export default {
       var _drCost = newCostAccum();
       try {
         var result = await runLeadsForFirm(env, _drFirm, _drDay, _drCost, { dryRun: true });
-        await flushCost(env, _drDay, _drFirm, _drCost);
+        /* Dry run: do NOT flush cost — read-only operation */
         return jsonResponse({ ok: true, day: _drDay, result: result, cost: { usd: _drCost.usd, log: _drCost.log || [] } });
       } catch (_drErr) {
-        await flushCost(env, _drDay, _drFirm, _drCost);
         return jsonResponse({ ok: false, error: String(_drErr.message || _drErr).slice(0, 500) });
       }
     }
@@ -13495,11 +13512,33 @@ export default {
       if (!_sdBody.adminPassword || _sdBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
       var _sdFirm = String(_sdBody.firmCode || '').toUpperCase().trim();
       if (!_sdFirm) return jsonResponse({ error: 'firmCode is required' }, 400);
+      var _sdNow = new Date().toISOString();
+      var _sdActions = [];
+
+      /* Mark auth:users record (create minimal one if missing) */
       var _sdUser = await env.G7_KV.get('auth:users:' + _sdFirm, 'json');
-      if (!_sdUser) return jsonResponse({ error: 'firm_not_found' }, 404);
-      _sdUser.deleted_at = new Date().toISOString();
-      await kvPut(env, 'auth:users:' + _sdFirm, JSON.stringify(_sdUser));
-      return jsonResponse({ ok: true, firm: _sdFirm, deleted_at: _sdUser.deleted_at });
+      if (_sdUser) {
+        _sdUser.deleted_at = _sdNow;
+        await kvPut(env, 'auth:users:' + _sdFirm, JSON.stringify(_sdUser));
+        _sdActions.push('user_deleted');
+      } else {
+        await kvPut(env, 'auth:users:' + _sdFirm, JSON.stringify({ deleted_at: _sdNow }));
+        _sdActions.push('user_stub_created');
+      }
+
+      /* Expire billing */
+      try {
+        await upsertBilling(env, _sdFirm, { status: 'cancelled', cancel_at_period_end: 1 });
+        _sdActions.push('billing_cancelled');
+      } catch (_) {}
+
+      /* Turn off morning email */
+      try {
+        await saveFirmSetting(env, _sdFirm, 'morningEmail', { on: false, time: '08:00' });
+        _sdActions.push('morning_email_off');
+      } catch (_) {}
+
+      return jsonResponse({ ok: true, firm: _sdFirm, deleted_at: _sdNow, actions: _sdActions });
     }
 
     /* POST /admin/firms/restore — dev-only: clear deleted_at */
