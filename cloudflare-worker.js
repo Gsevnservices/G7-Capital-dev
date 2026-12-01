@@ -5484,6 +5484,9 @@ async function rebuildMarketContext(env, firmCode) {
     } else { a = raw; }
   } catch (e) {}
 
+  /* If no business name or type, the context is too thin to be useful */
+  if (!bd.businessName && !(bd.businessType || bd.businessTypeInput)) return null;
+
   var parts = [];
   parts.push('BUSINESS: ' + [bd.businessName, bd.businessType || bd.businessTypeInput, bd.location].filter(Boolean).join(' | '));
   if (bd.whatYouSell)      parts.push('SELLS: ' + bd.whatYouSell);
