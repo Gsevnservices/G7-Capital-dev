@@ -3546,8 +3546,9 @@ var B2C_PARTNER_MAP = {
 };
 
 /* ── Places Text Search (New) — BASIC field mask only (cheap SKU $0.032) ── */
-/* Returns: id, displayName, primaryType, types, location, businessStatus, rating, userRatingCount */
-/* Does NOT return: phone, website, address, mapsUrl — use placeDetails() for those */
+/* Returns: id, displayName, primaryType, types, location, businessStatus, rating, userRatingCount,
+   nationalPhoneNumber, internationalPhoneNumber, formattedAddress, websiteUri, googleMapsUri.
+   Phone/address/website added at zero extra cost — already in Enterprise tier due to rating field. */
 async function placesTextSearch(env, query, lat, lng, radiusM, maxResults) {
   if (!env.GOOGLE_PLACES_KEY) throw new Error('No GOOGLE_PLACES_KEY');
   var body = {
@@ -3562,7 +3563,7 @@ async function placesTextSearch(env, query, lat, lng, radiusM, maxResults) {
     headers: {
       'Content-Type': 'application/json',
       'X-Goog-Api-Key': env.GOOGLE_PLACES_KEY,
-      'X-Goog-FieldMask': 'places.id,places.displayName,places.primaryType,places.types,places.location,places.businessStatus,places.rating,places.userRatingCount'
+      'X-Goog-FieldMask': 'places.id,places.displayName,places.primaryType,places.types,places.location,places.businessStatus,places.rating,places.userRatingCount,places.nationalPhoneNumber,places.internationalPhoneNumber,places.formattedAddress,places.websiteUri,places.googleMapsUri'
     },
     body: JSON.stringify(body)
   });
@@ -3581,7 +3582,11 @@ async function placesTextSearch(env, query, lat, lng, radiusM, maxResults) {
       status: p.businessStatus || '',
       types: p.types || [],
       lat: (p.location && p.location.latitude) || 0,
-      lng: (p.location && p.location.longitude) || 0
+      lng: (p.location && p.location.longitude) || 0,
+      phone: p.nationalPhoneNumber || p.internationalPhoneNumber || '',
+      address: p.formattedAddress || '',
+      website: p.websiteUri || '',
+      mapsUrl: p.googleMapsUri || ''
     };
   });
 }
@@ -5400,7 +5405,7 @@ async function regenBatch5(env, firmCode, lang, nonceKey, myNonce) {
 async function readPool(env, firmCode) {
   if (!env.DB) return [];
   try {
-    var cutoff = new Date(Date.now() - 30 * 86400000).toISOString();
+    var cutoff = new Date(Date.now() - 3 * 86400000).toISOString();
     var rows = await env.DB.prepare(
       "SELECT place_id, group_name, query, facts, found_at FROM lead_pool WHERE firm_code = ? AND found_at > ? ORDER BY found_at DESC"
     ).bind(firmCode, cutoff).all();
@@ -5417,6 +5422,10 @@ async function readPool(env, firmCode) {
         types: f.types || [],
         lat: f.lat || 0,
         lng: f.lng || 0,
+        phone: f.phone || '',
+        address: f.address || '',
+        website: f.website || '',
+        mapsUrl: f.mapsUrl || '',
         _groupName: r.group_name,
         _query: r.query,
         _fromPool: true
@@ -5434,7 +5443,8 @@ async function writePool(env, firmCode, candidates) {
     var facts = JSON.stringify({
       name: c.name, primaryType: c.primaryType || '', types: (c.types || []).slice(0, 8),
       lat: c.lat, lng: c.lng, rating: c.rating, ratingCount: c.reviews,
-      businessStatus: c.status || ''
+      businessStatus: c.status || '',
+      phone: c.phone || '', address: c.address || '', website: c.website || '', mapsUrl: c.mapsUrl || ''
     });
     try {
       await env.DB.prepare(
@@ -5456,11 +5466,11 @@ async function removeFromPool(env, firmCode, placeIds) {
   }
 }
 
-/* Purge expired pool entries (> 30 days old) */
+/* Purge expired pool entries (> 3 days old) */
 async function purgeExpiredPool(env, firmCode) {
   if (!env.DB) return;
   try {
-    var cutoff = new Date(Date.now() - 30 * 86400000).toISOString();
+    var cutoff = new Date(Date.now() - 3 * 86400000).toISOString();
     await env.DB.prepare("DELETE FROM lead_pool WHERE firm_code = ? AND found_at <= ?")
       .bind(firmCode, cutoff).run();
   } catch (e) {}
@@ -6172,8 +6182,8 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var groupCounts = {};
   var MAX_SEARCHES = 3;
 
-  /* 1st search if pool needs candidates */
-  if (pool.length < 10) {
+  /* 1st search if pool needs candidates — reuse pool if >= 5 valid remain */
+  if (pool.length < 5) {
     await _searchOneGroup(groupIdx, dayOfYear);
   }
 
@@ -6282,21 +6292,23 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     return { status: 'no_leads', shortfall: shortfallReasons, textSearchCalls: textSearchCalls, droppedByType: droppedByType, droppedByFit: droppedByFit, drops: allDrops };
   }
 
-  /* ── STEP 5: Fetch Place Details for final picked leads (phone, website, address) ── */
+  /* ── STEP 5: Fetch Place Details only for leads missing phone ──
+     Text Search (New) now returns phone/address/website at zero extra cost
+     (same Enterprise tier). Only call Details for candidates without phone. */
   for (var di = 0; di < picked.length; di++) {
-    if (picked[di].placeId) {
+    if (picked[di].placeId && !picked[di].phone) {
       try {
         var details = await placeDetails(env, picked[di].placeId);
         detailsCalls++;
-        picked[di].address = details.address;
-        picked[di].phone = details.phone;
-        picked[di].website = details.website;
-        picked[di].mapsUrl = details.mapsUrl;
+        if (!picked[di].address) picked[di].address = details.address;
+        if (!picked[di].phone) picked[di].phone = details.phone;
+        if (!picked[di].website) picked[di].website = details.website;
+        if (!picked[di].mapsUrl) picked[di].mapsUrl = details.mapsUrl;
       } catch (e) {
-        picked[di].address = '';
-        picked[di].phone = '';
-        picked[di].website = '';
-        picked[di].mapsUrl = '';
+        if (!picked[di].address) picked[di].address = '';
+        if (!picked[di].phone) picked[di].phone = '';
+        if (!picked[di].website) picked[di].website = '';
+        if (!picked[di].mapsUrl) picked[di].mapsUrl = '';
         shortfallReasons.push('details_failed:' + picked[di].placeId);
       }
     }
@@ -10350,12 +10362,13 @@ export default {
       var _drFirm = String(_drBody.firmCode || '').toUpperCase().trim();
       if (!_drFirm) return jsonResponse({ error: 'firmCode required' }, 400);
 
-      var _drDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+      var _drDayOffset = parseInt(_drBody.dayOffset) || 0;
+      var _drDay = new Date(Date.now() + 5.5 * 3600000 + _drDayOffset * 86400000).toISOString().slice(0, 10);
       var _drCost = newCostAccum();
       try {
         var result = await runLeadsForFirm(env, _drFirm, _drDay, _drCost, { dryRun: true });
         await flushCost(env, _drDay, _drFirm, _drCost);
-        return jsonResponse({ ok: true, result: result, cost: { usd: _drCost.usd, log: _drCost.log || [] } });
+        return jsonResponse({ ok: true, day: _drDay, result: result, cost: { usd: _drCost.usd, log: _drCost.log || [] } });
       } catch (_drErr) {
         await flushCost(env, _drDay, _drFirm, _drCost);
         return jsonResponse({ ok: false, error: String(_drErr.message || _drErr).slice(0, 500) });
