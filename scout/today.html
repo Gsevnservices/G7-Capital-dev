@@ -296,6 +296,9 @@ window.addEventListener('DOMContentLoaded', async function() {
   _auth = { 'Authorization': 'Bearer ' + token };
 
   migrateUnscopedScoutKeys();
+  /* Load scout state from server on new device (fills localStorage) */
+  await loadScoutStateFromServer();
+
   /* Set firm name in nav */
   var firmName = localStorage.getItem('g7_session_firm') || '';
   if (firmName) document.getElementById('navFirmName').textContent = firmName;

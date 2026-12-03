@@ -22,7 +22,7 @@ keep_vars = true
 minify = true
 
 [placement]
-mode = "smart"
+mode = "targeted"
 hostname = "api.anthropic.com"
 
 [observability]
@@ -54,7 +54,7 @@ minify = true
 crons = ["*/30 * * * *"]
 
 [env.dev.placement]
-mode = "smart"
+mode = "targeted"
 hostname = "api.anthropic.com"
 
 [env.dev.observability]
