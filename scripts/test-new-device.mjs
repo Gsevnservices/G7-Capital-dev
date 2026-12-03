@@ -96,11 +96,11 @@ try {
     await page.goto(DEV_SITE + '/scout/today.html', { waitUntil: 'networkidle' });
     await page.waitForTimeout(3000);
 
-    /* Check: leads section or appropriate state (not "run analysis first") */
-    const pageText = await page.$eval('body', el => el.textContent).catch(() => '');
-    const hasRunAnalysis = pageText.includes('Run a business analysis first');
-    const hasLeads = pageText.includes('lead') || pageText.includes('Lead');
-    if (!hasRunAnalysis) {
+    /* Check: setupState div must be hidden (not "run analysis first") */
+    const setupVisible = await page.$eval('#setupState', el => {
+      return el.style.display !== 'none' && el.offsetParent !== null;
+    }).catch(() => false);
+    if (!setupVisible) {
       pass('today.html: no "run analysis" prompt for paid firm');
     } else {
       fail('today.html: showing "run analysis" prompt for paid firm');
@@ -193,10 +193,13 @@ try {
 
     for (let i = 1; i <= 6; i++) {
       const email = `testlimit${Date.now()}${i}@test.example`;
+      const phone = '98' + String(10000000 + Math.floor(Math.random() * 89999999));
       const result = await workerPost('/auth/signup-free', {
         email,
         password: 'TestPass123!',
-        businessName: 'Limit Test ' + i,
+        name: 'Limit Tester ' + i,
+        businessName: 'Limit Test Biz ' + i,
+        phone,
         language: 'en'
       });
 
