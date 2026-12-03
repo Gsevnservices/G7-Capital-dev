@@ -6019,6 +6019,17 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   });
   if (_poolDrops.length > 0) allDrops = allDrops.concat(_poolDrops);
 
+  /* Pre-filter pool for reachability: must have phone, unless group channel is 'visit'.
+     Phone now comes from Text Search at no extra cost, so we can filter early. */
+  var _preReachDrops = [];
+  pool = pool.filter(function(p) {
+    if (p._groupChannel === 'visit') return true;
+    if (p.phone) return true;
+    _preReachDrops.push({ name: p.name, reason: 'no_phone_pre_filter', group: p._groupName });
+    return false;
+  });
+  if (_preReachDrops.length > 0) allDrops = allDrops.concat(_preReachDrops);
+
   var textSearchCalls = 0;
   var detailsCalls = 0;
   var shortfallReasons = [];
@@ -6132,10 +6143,15 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       }
       if (!p._area) p._area = areas[0] || '';
     });
+    /* Filter for reachability: must have phone unless visit-channel group */
+    pool = pool.filter(function(p) {
+      if (p._groupChannel === 'visit') return true;
+      return !!p.phone;
+    });
   }
 
-  /* Pick target: 7 to allow headroom for reachable filter (capped to 5 after) */
-  var PICK_TARGET = 7;
+  /* Pick target: 5 — reachable filter now runs before picking (phone from Text Search) */
+  var PICK_TARGET = 5;
   function _balancePick(scored, relaxCap) {
     var picked = [];
     var groupCounts = {};
@@ -6369,7 +6385,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     if (p._groupChannel === 'visit') return true;
     return p.channels.indexOf('whatsapp') !== -1 || p.channels.indexOf('call') !== -1 || p.channels.indexOf('email') !== -1;
   });
-  /* Cap to 5 after reachable filter (picked up to 7 for headroom) */
+  /* Safety cap — PICK_TARGET is already 5, but guard against edge cases */
   if (picked.length > 5) picked = picked.slice(0, 5);
 
   /* ── Dry run: skip messages, pool removal, D1 save, KV cache ── */
