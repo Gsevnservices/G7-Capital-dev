@@ -12795,11 +12795,11 @@ export default {
       var _bsExisting = await env.G7_KV.get('auth:email:' + _bsEmail);
       if (_bsExisting) return jsonResponse({ error: 'email_taken', message: 'You already have an account. Log in instead.' }, 409);
 
-      /* Rate limit: 5 per hour per IP */
+      /* Rate limit: 20 per hour per IP */
       var _bsIp = request.headers.get('cf-connecting-ip') || 'unknown';
       var _bsRlKey = 'rl:signup:' + _bsIp;
       var _bsRlCount = parseInt((await env.G7_KV.get(_bsRlKey)) || '0', 10);
-      if (_bsRlCount >= 5) return jsonResponse({ error: 'Too many sign-ups from this address. Try again later.' }, 429);
+      if (_bsRlCount >= 20) return jsonResponse({ error: 'Too many sign-ups from this address. Try again later.' }, 429);
       await kvPut(env, _bsRlKey, String(_bsRlCount + 1), { expirationTtl: 3600 });
 
       /* Hash password and store pending signup */
@@ -12933,11 +12933,11 @@ export default {
       var _sfExisting = await env.G7_KV.get('auth:email:' + _sfEmail);
       if (_sfExisting) return jsonResponse({ error: 'email_taken', message: 'You already have an account. Log in instead.' }, 409);
 
-      /* Rate limit: 5 per hour per IP */
+      /* Rate limit: 20 per hour per IP */
       var _sfIp = request.headers.get('cf-connecting-ip') || 'unknown';
       var _sfRlKey = 'rl:signup:' + _sfIp;
       var _sfRlCount = parseInt((await env.G7_KV.get(_sfRlKey)) || '0', 10);
-      if (_sfRlCount >= 5) return jsonResponse({ error: 'Too many sign-ups from this address. Try again later.' }, 429);
+      if (_sfRlCount >= 20) return jsonResponse({ error: 'Too many sign-ups from this address. Try again later.' }, 429);
       await kvPut(env, _sfRlKey, String(_sfRlCount + 1), { expirationTtl: 3600 });
 
       /* Hash password, store pending record, then create firm directly */
