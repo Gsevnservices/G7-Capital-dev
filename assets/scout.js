@@ -2270,7 +2270,13 @@ async function scoutHandleLimit(res) {
   if (!res || res.status !== 402) return false;
   var body;
   try { body = await res.clone().json(); } catch (e) { return false; }
-  if (!body || body.error !== 'limit') return false;
+  if (!body || (body.error !== 'limit' && body.error !== 'upgrade_required')) return false;
+
+  /* upgrade_required: show upgrade card directly */
+  if (body.error === 'upgrade_required') {
+    _scoutShowLimitCard('Full Analysis', body.message || 'Full analysis requires an active plan.', '', '', '', true);
+    return true;
+  }
 
   var label = (SCOUT_PLAN.featureLabels[body.feature] || body.feature);
   var usedText = '';
