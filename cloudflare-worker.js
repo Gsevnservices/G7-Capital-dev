@@ -9083,31 +9083,21 @@ export default {
         return jsonResponse({ error: 'Invalid JSON body' }, 400);
       }
 
-      // ---- Limit gate: analysis is free (sign-up + first analysis stay free).
-      //      1 lifetime for everyone. Paid users get 3/month. ----
+      // ---- Plan gate: full analysis requires an active plan ----
       var _anActive = await isBillingActive(env, session.firmCode);
-      var plan = _anActive ? 'active' : 'none';
-      const monthKey = new Date().toISOString().slice(0, 7); // 'YYYY-MM'
-      let analysisCount = 0;
-      let analysisCounterKey;
-      if (_anActive) {
-        analysisCounterKey = 'scout:limit:' + session.firmCode + ':analyses:' + monthKey;
-        const cntRaw = await env.G7_KV.get(analysisCounterKey);
-        analysisCount = cntRaw ? parseInt(cntRaw, 10) : 0;
-        if (analysisCount >= 3) {
-          return limitResponse('analysis', plan, analysisCount, 3, 'month',
-            'You\u2019ve used all your analyses this month.');
-        }
-      } else {
-        analysisCounterKey = 'scout:limit:' + session.firmCode + ':analyses';
-        const cntRaw = await env.G7_KV.get(analysisCounterKey);
-        analysisCount = cntRaw ? parseInt(cntRaw, 10) : 0;
-        if (analysisCount >= 1) {
-          return limitResponse('analysis', plan, analysisCount, 1, 'lifetime',
-            'You\u2019ve used your free business analysis.');
-        }
+      if (!_anActive) {
+        return jsonResponse({ error: 'upgrade_required', message: 'Full analysis requires an active plan.' }, 402);
       }
-      // ---- end limit gate ----
+      var plan = 'active';
+      const monthKey = new Date().toISOString().slice(0, 7); // 'YYYY-MM'
+      var analysisCounterKey = 'scout:limit:' + session.firmCode + ':analyses:' + monthKey;
+      const cntRaw = await env.G7_KV.get(analysisCounterKey);
+      var analysisCount = cntRaw ? parseInt(cntRaw, 10) : 0;
+      if (analysisCount >= 3) {
+        return limitResponse('analysis', plan, analysisCount, 3, 'month',
+          'You\u2019ve used all your analyses this month.');
+      }
+      // ---- end plan gate ----
 
       /* Analysis exempt from firm cost cap — existing monthly limit gate above is sufficient. */
       var cost = newCostAccum();

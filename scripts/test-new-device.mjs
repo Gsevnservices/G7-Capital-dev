@@ -7,19 +7,16 @@
  *   2. Free firm: fresh context → sees only redacted preview, no locked content in network
  *   3. Signup limit: 6 signups from one address succeed (limit is 20)
  *
- * Usage:  node scripts/test-new-device.mjs
- * Requires: ADMIN_PASSWORD in .env.local
+ * Usage:  source .env.local && node scripts/test-new-device.mjs
+ * Requires: ADMIN_PASSWORD in environment
  */
 import { chromium } from 'playwright';
-import { readFileSync } from 'fs';
 
 const DEV_SITE = 'https://gsevnservices.github.io/G7-Capital-dev';
 const DEV_WORKER = 'https://g7-proxy-dev.gsevnservices.workers.dev';
 
-/* Read admin password from .env.local */
-const envFile = readFileSync('.env.local', 'utf8');
-const ADMIN_PW = envFile.match(/^ADMIN_PASSWORD=["']?(.+?)["']?$/m)?.[1];
-if (!ADMIN_PW) { console.error('ADMIN_PASSWORD not found in .env.local'); process.exit(1); }
+const ADMIN_PW = process.env.ADMIN_PASSWORD;
+if (!ADMIN_PW) { console.error('ADMIN_PASSWORD not set. Run: source .env.local && node scripts/test-new-device.mjs'); process.exit(1); }
 
 let OK = 0, FAIL = 0;
 const pass = (m) => { OK++; console.log('  PASS  ' + m); };
