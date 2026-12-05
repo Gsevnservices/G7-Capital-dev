@@ -6019,11 +6019,16 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   });
   if (_poolDrops.length > 0) allDrops = allDrops.concat(_poolDrops);
 
+  /* Build channel lookup from groups (pool entries lack _groupChannel) */
+  var _groupChannelMap = {};
+  enabledGroups.forEach(function(g) { _groupChannelMap[g.name] = g.channel || 'message'; });
+
   /* Pre-filter pool for reachability: must have phone, unless group channel is 'visit'.
      Phone now comes from Text Search at no extra cost, so we can filter early. */
   var _preReachDrops = [];
   pool = pool.filter(function(p) {
-    if (p._groupChannel === 'visit') return true;
+    var ch = p._groupChannel || _groupChannelMap[p._groupName] || 'message';
+    if (ch === 'visit') return true;
     if (p.phone) return true;
     _preReachDrops.push({ name: p.name, reason: 'no_phone_pre_filter', group: p._groupName });
     return false;
@@ -6145,7 +6150,8 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     });
     /* Filter for reachability: must have phone unless visit-channel group */
     pool = pool.filter(function(p) {
-      if (p._groupChannel === 'visit') return true;
+      var ch = p._groupChannel || _groupChannelMap[p._groupName] || 'message';
+      if (ch === 'visit') return true;
       return !!p.phone;
     });
   }
@@ -6197,11 +6203,12 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     return { picked: picked, groupCounts: groupCounts, capRelaxed: _relaxed };
   }
 
-  /* ── STEP 2–4: Search → score → pick, retry up to 3 searches if < 5 pass ── */
+  /* ── STEP 2–4: Search → score → pick, retry up to MAX_SEARCHES if < 5 pass ── */
   var scored = [];
   var picked = [];
   var groupCounts = {};
-  var MAX_SEARCHES = 3;
+  /* Allow more searches when multiple groups × areas give headroom */
+  var MAX_SEARCHES = Math.min(enabledGroups.length * areas.length, 6);
 
   /* Check pool group coverage — ensure at least 2 groups have candidates */
   var _poolGroupSet = new Set();
