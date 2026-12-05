@@ -214,6 +214,39 @@ try {
     await ctx.close();
   }
 
+  /* ── quick-path: places-lookup must return results ── */
+  console.log('');
+  console.log('3. Quick-path: places-lookup (bakery in Koramangala, Bengaluru)');
+  {
+    /* Call places-lookup directly via Node fetch (avoids CORS/page-context issues) */
+    const lookupR = await fetch(DEV_WORKER + '/scout/places-lookup?q=bakery&area=Koramangala%2C%20Bengaluru', {
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+    const lookupBody = await lookupR.json();
+
+    if (lookupR.status === 200 && (lookupBody.results || []).length > 0) {
+      pass('places-lookup: ' + lookupBody.results.length + ' results for bakery in Koramangala');
+    } else if (lookupR.status >= 400) {
+      fail('places-lookup returned ' + lookupR.status + ': ' + (lookupBody.error || 'unknown'));
+    } else {
+      fail('places-lookup: 0 results (status ' + lookupR.status + ')');
+    }
+
+    /* Second search: different query */
+    const lookupR2 = await fetch(DEV_WORKER + '/scout/places-lookup?q=gym&area=Indiranagar%2C%20Bengaluru', {
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+    const lookupBody2 = await lookupR2.json();
+
+    if (lookupR2.status === 200 && (lookupBody2.results || []).length > 0) {
+      pass('places-lookup: ' + lookupBody2.results.length + ' results for gym in Indiranagar');
+    } else if (lookupR2.status >= 400) {
+      fail('places-lookup returned ' + lookupR2.status + ': ' + (lookupBody2.error || 'unknown'));
+    } else {
+      fail('places-lookup: 0 results (status ' + lookupR2.status + ')');
+    }
+  }
+
 } finally {
   await browser.close();
 }
