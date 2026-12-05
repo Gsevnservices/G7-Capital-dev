@@ -11475,8 +11475,8 @@ export default {
       var _plSess = await validateSession(request, env);
       if (!_plSess) return jsonResponse({ error: 'unauthorized' }, 401);
 
-      var _plQ = _url.searchParams.get('q') || '';
-      var _plArea = _url.searchParams.get('area') || '';
+      var _plQ = url.searchParams.get('q') || '';
+      var _plArea = url.searchParams.get('area') || '';
       if (!_plQ || _plQ.length < 2) return jsonResponse({ error: 'q is required (min 2 chars)' }, 400);
 
       var _plSearch = _plQ + (_plArea ? ' ' + _plArea : '');
@@ -11492,7 +11492,10 @@ export default {
       }
 
       /* Cache by query hash (7 day TTL) */
-      var _plCacheKey = 'places:lookup:' + await sha256(_plSearch.toLowerCase().trim());
+      var _plNorm = _plSearch.toLowerCase().trim();
+      var _plHashBuf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(_plNorm));
+      var _plHash = Array.from(new Uint8Array(_plHashBuf)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
+      var _plCacheKey = 'places:lookup:' + _plHash;
       var _plCached = await env.G7_KV.get(_plCacheKey, 'json');
       if (_plCached) return jsonResponse({ results: _plCached, cacheHit: true });
 
@@ -11516,6 +11519,7 @@ export default {
         await kvPut(env, _plCacheKey, JSON.stringify(_plOut), { expirationTtl: 7 * 86400 });
         return jsonResponse({ results: _plOut, cacheHit: false });
       } catch (e) {
+        ctx.waitUntil(recordError(env, { source: 'places-lookup', route: '/scout/places-lookup', kind: 'search_failed', message: String(e.message || e).slice(0, 300), query: _plSearch.slice(0, 100) }));
         return jsonResponse({ error: 'search_failed', detail: String(e.message || e).slice(0, 200) }, 502);
       }
     }
