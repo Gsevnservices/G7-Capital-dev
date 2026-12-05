@@ -145,11 +145,11 @@ fi
 # ── 8. ESLint (no-undef errors = broken references) ──
 echo ""
 echo "8. ESLint (no-undef)"
-LINT_OUT=$(npx eslint cloudflare-worker.js assets/scout.js assets/auth.js assets/env.js assets/pipeline.js assets/scout-site.js assets/workspace.js 2>&1)
+LINT_OUT=$(npx eslint cloudflare-worker.js assets/scout.js assets/auth.js assets/env.js assets/pipeline.js assets/scout-site.js assets/workspace.js login.html scout/*.html 2>&1)
 LINT_ERRORS=$(echo "$LINT_OUT" | grep -c " error " || true)
 if [ "$LINT_ERRORS" -eq 0 ]; then
   LINT_WARNS=$(echo "$LINT_OUT" | grep -c " warning " || true)
-  pass "ESLint: 0 errors, $LINT_WARNS warnings"
+  pass "ESLint: 0 errors, $LINT_WARNS warnings (JS + HTML)"
 else
   fail "ESLint: $LINT_ERRORS error(s)"
   echo "$LINT_OUT" | grep " error "

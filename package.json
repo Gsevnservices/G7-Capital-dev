@@ -11,6 +11,7 @@
   "license": "ISC",
   "devDependencies": {
     "eslint": "^9.39.5",
+    "eslint-plugin-html": "^8.2.1",
     "globals": "^17.15.0",
     "playwright": "^1.65.0",
     "wrangler": "^4.170.0"
