@@ -214,36 +214,87 @@ try {
     await ctx.close();
   }
 
-  /* ── quick-path: places-lookup must return results ── */
+  /* ── quick-path: real browser search on quick.html with its own fresh firm ── */
   console.log('');
-  console.log('3. Quick-path: places-lookup (bakery in Koramangala, Bengaluru)');
+  console.log('3. Quick-path: browser search on quick.html (fresh firm)');
+  var _quickFirm = null;
   {
-    /* Call places-lookup directly via Node fetch (avoids CORS/page-context issues) */
-    const lookupR = await fetch(DEV_WORKER + '/scout/places-lookup?q=bakery&area=Koramangala%2C%20Bengaluru', {
-      headers: { 'Authorization': 'Bearer ' + token }
+    /* Create a fresh free firm for this test */
+    const signupR = await fetch(DEV_WORKER + '/auth/signup-free', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        email: 'quicktest' + Date.now() + '@test.example',
+        password: 'TestPass123!',
+        name: 'Quick Browser Tester',
+        businessName: 'Quick Browser Biz',
+        phone: '98' + String(10000000 + Math.floor(Math.random() * 89999999)),
+        language: 'en'
+      })
     });
-    const lookupBody = await lookupR.json();
+    const signupBody = await signupR.json();
+    _quickFirm = signupBody.firmCode;
+    if (!_quickFirm) { fail('Could not create fresh firm for quick-path test'); }
+    else {
+      const qToken = await getTestToken(_quickFirm);
+      const ctx = await browser.newContext();
+      const page = await ctx.newPage();
 
-    if (lookupR.status === 200 && (lookupBody.results || []).length > 0) {
-      pass('places-lookup: ' + lookupBody.results.length + ' results for bakery in Koramangala');
-    } else if (lookupR.status >= 400) {
-      fail('places-lookup returned ' + lookupR.status + ': ' + (lookupBody.error || 'unknown'));
-    } else {
-      fail('places-lookup: 0 results (status ' + lookupR.status + ')');
-    }
+      /* Track 4xx/5xx responses from worker */
+      const workerErrors = [];
+      page.on('response', async (response) => {
+        if (response.url().includes('g7-proxy-dev') && response.status() >= 400) {
+          try {
+            const body = await response.text();
+            workerErrors.push({ url: response.url().replace(DEV_WORKER, ''), status: response.status(), body: body.slice(0, 200) });
+          } catch (e) {}
+        }
+      });
 
-    /* Second search: different query */
-    const lookupR2 = await fetch(DEV_WORKER + '/scout/places-lookup?q=gym&area=Indiranagar%2C%20Bengaluru', {
-      headers: { 'Authorization': 'Bearer ' + token }
-    });
-    const lookupBody2 = await lookupR2.json();
+      /* Navigate to quick.html and inject session */
+      await page.goto(DEV_SITE + '/scout/quick.html', { waitUntil: 'commit' });
+      await page.evaluate(([t, f]) => {
+        localStorage.setItem('g7_session_token', t);
+        localStorage.setItem('g7_session_firm', f);
+      }, [qToken, _quickFirm]);
+      await page.reload({ waitUntil: 'networkidle' });
+      await page.waitForTimeout(1000);
 
-    if (lookupR2.status === 200 && (lookupBody2.results || []).length > 0) {
-      pass('places-lookup: ' + lookupBody2.results.length + ' results for gym in Indiranagar');
-    } else if (lookupR2.status >= 400) {
-      fail('places-lookup returned ' + lookupR2.status + ': ' + (lookupBody2.error || 'unknown'));
-    } else {
-      fail('places-lookup: 0 results (status ' + lookupR2.status + ')');
+      /* Type business name and area into the form, then click Search */
+      const bizInput = await page.$('#bizName');
+      const areaInput = await page.$('#bizArea');
+      if (!bizInput) { fail('quick.html: #bizName input not found'); }
+      if (!areaInput) { fail('quick.html: #bizArea input not found'); }
+      if (bizInput && areaInput) {
+        await bizInput.fill('bakery');
+        await areaInput.fill('Koramangala, Bengaluru');
+        const searchBtn = await page.$('#searchPlacesBtn');
+        if (!searchBtn) { fail('quick.html: #searchPlacesBtn not found'); }
+        else {
+          await searchBtn.click();
+          /* Wait for .place-item results to appear (up to 15s) */
+          try {
+            await page.waitForSelector('.place-item', { timeout: 15000 });
+          } catch (_) { /* will check count below */ }
+          const resultItems = await page.$$('.place-item');
+          if (resultItems.length > 0) {
+            pass('quick.html browser search: ' + resultItems.length + ' results displayed');
+          } else {
+            fail('quick.html browser search: 0 .place-item elements after clicking Search');
+          }
+        }
+      }
+
+      /* Fail on any 4xx/5xx from the worker */
+      if (workerErrors.length > 0) {
+        for (const e of workerErrors) {
+          fail('Worker error: ' + e.url + ' → ' + e.status);
+        }
+      } else {
+        pass('No 4xx/5xx responses from worker');
+      }
+
+      await ctx.close();
     }
   }
 

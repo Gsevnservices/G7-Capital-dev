@@ -2395,9 +2395,13 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   var hasYesterday = _waSent > 0;
   var hasLinks = !!links;
 
-  /* ── Nothing to send? Send if ANY section has content ── */
-  if (leads.length === 0 && due.length === 0 && !includeMove && !hasYesterday && !hasLinks) {
-    return { status: 'nothing_to_send', leadCount: 0, followUpCount: 0, sections: [] };
+  /* ── Nothing to send? If no leads and no content, send move-only with widening note ── */
+  var _zeroLeadsNote = false;
+  if (leads.length === 0 && due.length === 0 && !hasYesterday && !hasLinks) {
+    if (!includeMove) {
+      /* No move either — send a brief note about widening search */
+      _zeroLeadsNote = true;
+    }
   }
 
   /* ── Build unsubscribe URL ── */
@@ -2556,6 +2560,14 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
       htmlParts.push(emailRow('No taps yet \u2014 share your bio link today.'));
       textParts.push('YOUR LINKS\n  No taps yet — share your bio link today.');
     }
+  }
+
+  /* ── 6. ZERO LEADS NOTE (when no leads and no other content) ── */
+  if (_zeroLeadsNote) {
+    sections.push('zero_leads');
+    htmlParts.push(emailHeading('No new businesses today'));
+    htmlParts.push(emailRow('Scout is widening your search area. New leads will arrive soon.'));
+    textParts.push('No new businesses today; Scout is widening your search area.');
   }
 
   /* ── Subject ── */
@@ -4818,20 +4830,25 @@ function _buildCompetitorKeywords(ownTypes, businessType) {
   return kws;
 }
 function isCompetitor(result, ownTypeSet, competitorKeywords) {
-  /* Check 1: any of result's types matches ownTypes */
-  var types = (result.types || []);
+  /* Check 1: primaryType matches ownTypes — only primaryType, not secondary.
+     A coworking space with 'cafe' in its types array is NOT a competitor of a café. */
   var pt = (result.primaryType || '').toLowerCase();
   if (pt && ownTypeSet.has(pt)) return true;
-  for (var i = 0; i < types.length; i++) {
-    if (ownTypeSet.has(types[i].toLowerCase())) return true;
-  }
-  /* Check 2: name contains a competitor keyword */
+  /* Check 2: name clearly says it's the same kind of business.
+     Only match whole-word-ish patterns to avoid false positives
+     (e.g. "caffeine" should not match "cafe"). */
   if (competitorKeywords && competitorKeywords.size > 0) {
     var nameLower = (result.name || '').toLowerCase();
     var iter = competitorKeywords.values();
     var kw;
     while (!(kw = iter.next()).done) {
-      if (nameLower.indexOf(kw.value) !== -1) return true;
+      var idx = nameLower.indexOf(kw.value);
+      if (idx === -1) continue;
+      /* Require word boundary: start of string or non-alpha before, end or non-alpha after */
+      var before = idx > 0 ? nameLower[idx - 1] : ' ';
+      var after = idx + kw.value.length < nameLower.length ? nameLower[idx + kw.value.length] : ' ';
+      if (/[a-z]/.test(before) || /[a-z]/.test(after)) continue;
+      return true;
     }
   }
   return false;
@@ -4934,23 +4951,25 @@ async function filterPlacesCandidates(env, firmCode, candidates, profile, ownCat
     });
     var isGenericPrimary = !cPrimary || GENERIC_PLACE_TYPES.has(cPrimary);
 
-    var excluded = false;
-    if (!isGenericPrimary && excludeSet.has(cPrimary)) { excluded = true; }
-    if (!excluded) {
-      for (var j = 0; j < specificTypes.length; j++) {
-        if (excludeSet.has(specificTypes[j].toLowerCase())) { excluded = true; break; }
-      }
+    /* Exclude only when primaryType matches ownTypes/exclude list.
+       Secondary types are ignored — a gym with 'cafe' in its types is not a competitor. */
+    if (!isGenericPrimary && excludeSet.has(cPrimary)) {
+      droppedByType++; drops.push({ name: c.name, reason: 'type_excluded', primaryType: cPrimary }); continue;
     }
-    if (excluded) { droppedByType++; drops.push({ name: c.name, reason: 'type_excluded' }); continue; }
 
     /* Name-based competitor check: catch cases where primaryType is generic
-       (e.g. coffee_shop) but name contains "bakery", "salon", etc. */
+       but name clearly says it's the same kind of business (word-boundary match). */
     if (_fcCompKws.size > 0) {
       var _fcNameHit = false;
       var _fcIter = _fcCompKws.values();
       var _fcKw;
       while (!(_fcKw = _fcIter.next()).done) {
-        if (nameLower.indexOf(_fcKw.value) !== -1) { _fcNameHit = true; break; }
+        var _fcIdx = nameLower.indexOf(_fcKw.value);
+        if (_fcIdx === -1) continue;
+        var _fcBefore = _fcIdx > 0 ? nameLower[_fcIdx - 1] : ' ';
+        var _fcAfter = _fcIdx + _fcKw.value.length < nameLower.length ? nameLower[_fcIdx + _fcKw.value.length] : ' ';
+        if (/[a-z]/.test(_fcBefore) || /[a-z]/.test(_fcAfter)) continue;
+        _fcNameHit = true; break;
       }
       if (_fcNameHit) { droppedByType++; drops.push({ name: c.name, reason: 'competitor_name' }); continue; }
     }
@@ -6207,8 +6226,9 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var scored = [];
   var picked = [];
   var groupCounts = {};
-  /* Allow more searches when multiple groups × areas give headroom */
-  var MAX_SEARCHES = Math.min(enabledGroups.length * areas.length, 6);
+  var MAX_SEARCHES = 4;
+  /* Track expanded areas for logging */
+  var _expandedAreas = [];
 
   /* Check pool group coverage — ensure at least 2 groups have candidates */
   var _poolGroupSet = new Set();
@@ -6285,6 +6305,61 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     var bpN = _balancePick(scored);
     picked = bpN.picked;
     groupCounts = bpN.groupCounts;
+  }
+
+  /* ── Area expansion: if fewer than 5 picks and searches remain, widen radius then try neighbouring areas ── */
+  if (picked.length < PICK_TARGET && textSearchCalls < MAX_SEARCHES) {
+    /* First: 2× radius on the best group */
+    var _expRadius = Math.min((profileJson.radiusKm || 3) * 2, 10) * 1000;
+    var _expGIdx = groupIdx % enabledGroups.length;
+    var _expG = enabledGroups[_expGIdx];
+    var _expQ = (_expG.queries || [])[0] || _expG.name;
+    var _expArea = areas[0] || _defArea;
+    var _expCoord = (profileJson.areaCoords || {})[_expArea];
+    var _expLat = _expCoord ? _expCoord.lat : _defLat;
+    var _expLng = _expCoord ? _expCoord.lng : _defLng;
+    if (_expLat && _expLng && textSearchCalls < MAX_SEARCHES) {
+      try {
+        var _expSq = _expQ + ' near ' + _expArea + (city ? ', ' + city : '');
+        var _expRes = await placesTextSearch(env, _expSq, _expLat, _expLng, _expRadius, 20);
+        textSearchCalls++;
+        _expandedAreas.push(_expArea + ' (2x radius)');
+        shortfallReasons.push('area_expanded:' + _expArea + ':2x_radius');
+        _expRes = _expRes.filter(function(r) {
+          if (_expG.minReviews && r.reviews < _expG.minReviews) return false;
+          if (_expG.maxReviews && r.reviews > _expG.maxReviews) return false;
+          return true;
+        });
+        _expRes.forEach(function(r) {
+          r._groupName = _expG.name;
+          r._groupOffer = _expG.offer || '';
+          r._groupChannel = _expG.channel || 'message';
+          r._area = _expArea;
+          r._query = _expQ;
+          r._distance = (_expLat && _expLng && r.lat && r.lng) ? haversineKm(_expLat, _expLng, r.lat, r.lng) : null;
+        });
+        var _expFilt = await filterPlacesCandidates(env, firmCode, _expRes, profileJson, ownCategory);
+        droppedByType += _expFilt.droppedByType;
+        if (_expFilt.drops) allDrops = allDrops.concat(_expFilt.drops);
+        if (!dryRun) await writePool(env, firmCode, _expFilt.candidates);
+        pool = pool.concat(_expFilt.candidates);
+        _dedupeAndEnrich();
+        var _expNew = pool.filter(function(p) {
+          for (var si = 0; si < scored.length; si++) { if (scored[si].placeId === p.placeId) return false; }
+          return true;
+        });
+        if (_expNew.length > 0) {
+          try {
+            var _expScored = await scoreLeadFit(env, _expNew, profileJson, _expNew[0]._groupName, context, cost);
+            droppedByFit += _expNew.length - _expScored.length;
+            scored = scored.concat(_expScored);
+          } catch (e) { shortfallReasons.push('score_failed_expand:' + String(e.message || e).slice(0, 100)); }
+        }
+        var _expBp = _balancePick(scored);
+        picked = _expBp.picked;
+        groupCounts = _expBp.groupCounts;
+      } catch (e) { shortfallReasons.push('expand_failed:' + String(e.message || e).slice(0, 100)); }
+    }
   }
 
   /* All searches used (or picked enough) — now relax the cap if still short */
