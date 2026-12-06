@@ -18,6 +18,7 @@ html{scroll-behavior:smooth;font-size:16px}
 :root{
   --black:#080808;--black2:#0F0F0F;--black3:#161616;--black4:#1E1E1E;
   --gold:#E0922F;--gold2:#F0B968;--gold3:#D17B2E;
+  --amber:#E0922F;--amber-l:#F0B968;--amber-d:#D17B2E;
   --white:#FAFAF8;--white2:#F0EFE9;--grey1:#8A8880;--grey2:#5A5855;
   --border:rgba(224,146,47,0.15);--border2:rgba(250,250,248,0.08);
   --green:#5A9E6F;--red:#C45A5A
@@ -243,6 +244,69 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
   padding:12px 24px;text-decoration:none;border-radius:4px
 }
 .free-lead-wa:hover{background:#1da851}
+
+/* ── FREE HERO LAYOUT ── */
+.free-hero{max-width:640px;margin:0 auto;padding:40px 24px 48px}
+.free-headline{
+  font-family:'Cormorant Garamond',serif;
+  font-size:clamp(22px,4vw,30px);font-weight:300;
+  color:var(--white);line-height:1.4;margin-bottom:40px
+}
+.free-headline em{font-style:normal;color:var(--gold)}
+.how-works{margin-bottom:40px}
+.how-works-title{
+  font-size:8px;letter-spacing:.25em;text-transform:uppercase;
+  color:var(--gold);margin-bottom:20px
+}
+.how-steps{display:flex;flex-direction:column;gap:16px}
+.how-step{display:flex;align-items:baseline;gap:14px}
+.how-step-num{
+  font-size:9px;letter-spacing:.15em;color:var(--gold);
+  font-family:'Tenor Sans',sans-serif;flex-shrink:0;width:20px
+}
+.how-step-text{font-size:14px;color:var(--white2);line-height:1.6}
+.free-section-label{
+  font-size:8px;letter-spacing:.25em;text-transform:uppercase;
+  color:var(--gold);margin:32px 0 16px;padding-top:24px;
+  border-top:1px solid var(--border2)
+}
+.free-waiting-note{
+  font-size:12px;color:var(--grey1);margin-top:12px;padding:12px 0
+}
+.free-unlock-cta{
+  background:var(--black2);border:1px solid var(--border);
+  padding:32px 28px;text-align:center;margin-top:32px
+}
+.free-unlock-title{
+  font-family:'Cormorant Garamond',serif;font-size:22px;
+  font-weight:300;color:var(--white);margin-bottom:4px
+}
+.free-unlock-price{
+  font-family:'Cormorant Garamond',serif;font-size:28px;
+  font-weight:300;color:var(--gold);margin-bottom:12px
+}
+.free-unlock-guarantee{font-size:11px;color:var(--grey1);margin-bottom:20px}
+.free-unlock-btn{
+  display:inline-block;background:var(--gold);color:#080808;
+  font-family:'Tenor Sans',sans-serif;font-size:11px;
+  letter-spacing:.15em;text-transform:uppercase;
+  padding:14px 32px;text-decoration:none;font-weight:600
+}
+.free-unlock-btn:hover{background:var(--gold2)}
+.free-unlock-note{font-size:11px;color:var(--grey2);margin-top:14px}
+.free-projection{
+  font-size:13px;color:var(--grey1);text-align:center;
+  margin-top:32px;padding:16px 0;
+  border-top:1px solid var(--border2)
+}
+.free-projection em{font-style:normal;color:var(--gold);font-weight:600}
+
+/* ── PAGE UNLOCK OVERLAY (for locked pages) ── */
+.page-unlock-overlay{
+  position:fixed;inset:0;z-index:500;
+  display:flex;align-items:center;justify-content:center;
+  background:rgba(8,8,8,0.95)
+}
 
 /* ── BLURRED ROW ── */
 .blurred-row{
@@ -1689,11 +1753,27 @@ function parseAvgTransaction(bd) {
   return 0;
 }
 
-function computeProjectedRevenue(bd) {
-  var avg = parseAvgTransaction(bd);
-  if (avg <= 0) return null;
-  /* 5 leads/day × 30 days × 20% conversion × avg sale value */
-  return Math.round(5 * 30 * 0.20 * avg);
+/* Tiered conversion rate by typical sale value */
+function conversionRate(avg) {
+  if (avg < 5000) return 0.20;
+  if (avg < 100000) return 0.05;
+  return 0.01;
+}
+
+function computeProjection(avg) {
+  if (!avg || avg <= 0) return null;
+  var rate = conversionRate(avg);
+  var raw = 5 * 30 * rate; /* leads/day × days × rate */
+  var lo, hi;
+  if (raw < 2) { lo = 1; hi = 2; }
+  else if (raw < 5) { lo = Math.floor(raw); hi = Math.ceil(raw + 0.5); }
+  else { lo = Math.round(raw * 0.7); hi = Math.round(raw); }
+  if (lo >= hi) hi = lo + 1;
+  return {
+    customersLo: lo, customersHi: hi,
+    revenueLo: lo * avg, revenueHi: hi * avg,
+    rate: rate, ratePct: Math.round(rate * 100)
+  };
 }
 
 function formatINR(n) {
@@ -1704,126 +1784,197 @@ function formatINR(n) {
 }
 
 function setComputedMetrics() {
-  var projected = computeProjectedRevenue(businessData);
-  document.getElementById('metricRevenue').textContent = formatINR(projected);
-  document.getElementById('metricAcq').textContent = '5 → 1';
-  if (projected && businessData) {
-    var avg = parseAvgTransaction(businessData);
-    var sub = document.getElementById('metricRevenueSub');
-    if (sub) sub.textContent = '5 leads/day × 30d × 20% × ₹' + Math.round(avg).toLocaleString('en-IN');
+  var avg = parseAvgTransaction(businessData);
+  var proj = computeProjection(avg);
+  var metRev = document.getElementById('metricRevenue');
+  var metAcq = document.getElementById('metricAcq');
+  if (!proj) {
+    if (metRev) metRev.textContent = '—';
+    if (metAcq) metAcq.textContent = '—';
+    return;
   }
+  if (metRev) metRev.textContent = formatINR(proj.revenueLo) + '–' + formatINR(proj.revenueHi);
+  if (metAcq) metAcq.textContent = proj.customersLo + '–' + proj.customersHi + '/month';
+  var sub1 = document.getElementById('metricRevenueSub');
+  if (sub1) sub1.textContent = '5 leads/day × 30d × ' + proj.ratePct + '% × ₹' + Math.round(avg).toLocaleString('en-IN');
+  var sub2 = document.querySelector('.metric-card:nth-child(2) .metric-sub');
+  if (sub2) sub2.textContent = '5 leads → ' + proj.ratePct + '% convert (' + (avg < 5000 ? 'typical for < ₹5K sale' : avg < 100000 ? 'typical for ₹5K–1L sale' : 'typical for > ₹1L sale') + ')';
+}
+
+/* Projection line used by both free and paid views */
+function projectionLine(avg) {
+  var proj = computeProjection(avg);
+  if (!proj) return '';
+  return 'Win ' + proj.customersLo + '\u2013' + proj.customersHi +
+    ' new customers a month = ' + formatINR(proj.revenueLo) + '\u2013' + formatINR(proj.revenueHi) + ' in new revenue.';
 }
 
 /* ═══════════════════════════════════════════
    FREE PREVIEW — OPPORTUNITY PANEL + BLURRED TABS
 ═══════════════════════════════════════════ */
 
-/* Wraps each tab panel content in a blur container with an unlock overlay */
+/* Fallback for free users when no preview data — hide paid elements, show unlock */
 function showFreeUnlockOnAllTabs(n) {
-  var tabNames = ['This Week', 'My Plan', 'WhatsApp', 'My Customers', "What's Next"];
-  for (var i = 0; i < 5; i++) {
-    var panel = document.getElementById('panel' + i);
-    if (!panel) continue;
-    /* Wrap existing content in blur div */
-    var inner = panel.innerHTML;
-    panel.innerHTML = '<div class="tab-blur-wrap">' +
-      '<div class="tab-blur-content">' + inner + '</div>' +
-      '<div class="tab-unlock-overlay"><div class="tab-unlock-card">' +
-        '<div class="tab-unlock-title">Unlock ' + tabNames[i] + '</div>' +
-        '<div class="tab-unlock-sub">Try Scout for 7 days. Full refund if it doesn\u2019t work for you.</div>' +
-        '<div class="tab-unlock-guarantee">7-day refund guarantee</div>' +
-        '<a href="pricing.html" class="tab-unlock-btn">Unlock all' + (n > 0 ? ' ' + n + ' businesses' : '') + ' \u2014 \u20b93,000/month</a>' +
-        '<div class="tab-unlock-note">Your first 5 leads arrive tomorrow morning.</div>' +
-      '</div></div>' +
-    '</div>';
+  /* Hide paid-only elements */
+  var metricCards = document.querySelector('.metric-cards');
+  if (metricCards) metricCards.style.display = 'none';
+  var setupCard = document.getElementById('setupCard');
+  if (setupCard) setupCard.style.display = 'none';
+  var tabNav = document.querySelector('.tab-nav');
+  if (tabNav) tabNav.style.display = 'none';
+  var tabPanels = document.querySelector('.tab-panels');
+  if (tabPanels) tabPanels.style.display = 'none';
+  var headlineBlock = document.getElementById('headlineBlock');
+  if (headlineBlock) headlineBlock.style.display = 'none';
+  var reasoningBar = document.getElementById('reasoningBar');
+  if (reasoningBar) reasoningBar.style.display = 'none';
+  /* Gate nav */
+  var navRight = document.querySelector('.nav-right');
+  if (navRight) {
+    navRight.innerHTML =
+      '<a href="result.html" class="nav-link active">Your results</a>' +
+      '<button class="nav-logout" onclick="handleLogout()">Sign Out</button>';
   }
+  /* Show a simple unlock card in the oppPanel */
+  var oppPanel = document.getElementById('oppPanel');
+  oppPanel.innerHTML =
+    '<div class="free-hero">' +
+    '<div class="free-headline">Your analysis is ready.</div>' +
+    '<div class="free-unlock-cta">' +
+      '<div class="free-unlock-title">Unlock your leads</div>' +
+      '<div class="free-unlock-price">\u20b93,000/month</div>' +
+      '<div class="free-unlock-guarantee">Fully refundable within 7 days</div>' +
+      '<a href="pricing.html" class="free-unlock-btn">Unlock \u2014 \u20b93,000/month</a>' +
+      '<div class="free-unlock-note">Your first 5 leads arrive tomorrow morning.</div>' +
+    '</div>' +
+    '</div>';
+  oppPanel.style.display = '';
 }
 
-/* Full free preview rendering: opportunity panel + 1 lead + blurred rows + blurred tabs */
+/* Detect whether the business sells services (→ "hire") or products (→ "buy from") */
+function isServiceBiz(whatYouSell, bizType) {
+  var s = ((whatYouSell || '') + ' ' + (bizType || '')).toLowerCase();
+  return /\b(service|training|consult|repair|clean|membership|coach|class|session|treatment|construction|contract|legal|insurance|real.?estate|photo|event|interior|architect|design|fitness|gym|salon|spa|clinic|dental|medical|plumb|electric|paint|tutor|tuition)\b/.test(s);
+}
+
+/* Build 1 unlocked lead card HTML (shared by free preview) */
+function buildFreeLeadHtml(lead) {
+  if (!lead) return '';
+  var _flMsg = (lead.messages && (lead.messages.whatsapp || lead.messages.first)) || '';
+  var _flRaw = (lead.phoneNorm || lead.phone || '').replace(/[^0-9]/g, '');
+  if (_flRaw.indexOf('0') === 0) _flRaw = _flRaw.slice(1);
+  if (_flRaw.length === 10) _flRaw = '91' + _flRaw;
+  var _flIsMobile = lead.isMobile !== undefined ? lead.isMobile : (_flRaw.length === 12 && /^91[6-9]/.test(_flRaw));
+  var h = '<div class="free-lead-card">';
+  h += '<div class="free-lead-name">' + escHtml(lead.name) + '</div>';
+  h += '<div class="free-lead-meta">';
+  if (lead.group) h += '<strong>' + escHtml(lead.group) + '</strong>';
+  if (lead.distance) h += ' \u00b7 ' + lead.distance + ' km away';
+  if (lead.rating) h += ' \u00b7 ' + lead.rating + '\u2605 (' + (lead.reviews || 0) + ' reviews)';
+  h += '</div>';
+  if (lead.fitReason) h += '<div class="free-lead-fit">' + escHtml(lead.fitReason) + '</div>';
+  if (_flMsg) h += '<div class="free-lead-msg">' + escHtml(_flMsg) + '</div>';
+  if (_flIsMobile && _flRaw) {
+    h += '<a href="https://wa.me/' + _flRaw + '?text=' + encodeURIComponent(_flMsg) + '" target="_blank" class="free-lead-wa">Message on WhatsApp</a>';
+  } else if (_flRaw) {
+    h += '<a href="tel:+' + _flRaw + '" class="free-lead-wa" style="background:#3478F6">Call</a>';
+    if (_flMsg) h += '<div style="font-size:11px;color:var(--grey1);margin-top:6px">Copy the message above, then call and introduce yourself.</div>';
+  }
+  h += '</div>';
+  return h;
+}
+
+/* Full free preview rendering — new layout */
 function showFreePreview(preview) {
   var n = preview.n || 0;
+  var bizName = preview.businessName || (businessData && businessData.businessName) || 'your business';
+  var city = preview.city || (businessData && businessData.location) || '';
+  var whatSell = preview.whatYouSell || (businessData && businessData.whatYouSell) || '';
+  var bizType = preview.businessType || (businessData && businessData.businessType) || '';
+  var avg = preview.avgTransaction || parseAvgTransaction(businessData);
+  var verb = isServiceBiz(whatSell, bizType) ? 'hire' : 'buy from';
 
-  /* --- Opportunity panel --- */
-  var oppPanel = document.getElementById('oppPanel');
-  oppPanel.style.display = '';
+  /* Hide paid-only elements */
+  var metricCards = document.querySelector('.metric-cards');
+  if (metricCards) metricCards.style.display = 'none';
+  var setupCard = document.getElementById('setupCard');
+  if (setupCard) setupCard.style.display = 'none';
+  var tabNav = document.querySelector('.tab-nav');
+  if (tabNav) tabNav.style.display = 'none';
+  var tabPanels = document.querySelector('.tab-panels');
+  if (tabPanels) tabPanels.style.display = 'none';
+  var headlineBlock = document.getElementById('headlineBlock');
+  if (headlineBlock) headlineBlock.style.display = 'none';
+  var reasoningBar = document.getElementById('reasoningBar');
+  if (reasoningBar) reasoningBar.style.display = 'none';
 
-  document.getElementById('oppN').textContent = n;
-  document.getElementById('oppSub').textContent = 'potential customers found near you';
+  /* Gate nav: free users see only "Your results" + Sign out */
+  var navRight = document.querySelector('.nav-right');
+  if (navRight) {
+    navRight.innerHTML =
+      '<a href="result.html" class="nav-link active">Your results</a>' +
+      '<button class="nav-logout" onclick="handleLogout()">Sign Out</button>';
+  }
 
-  /* Revenue projection: "Converting just 2 = ₹X/month" */
-  var avg = parseAvgTransaction(businessData);
+  /* Build hero HTML */
+  var html = '<div class="free-hero">';
+
+  /* 1. Headline */
+  html += '<div class="free-headline">';
+  html += 'Scout found <em>' + n + '</em> businesses';
+  if (city) html += ' in ' + escHtml(city);
+  html += ' that could ' + verb + ' <em>' + escHtml(bizName) + '</em>.';
+  html += '</div>';
+
+  /* 2. How Scout works — 3 steps */
+  html += '<div class="how-works">';
+  html += '<div class="how-works-title">HOW SCOUT WORKS</div>';
+  html += '<div class="how-steps">';
+  html += '<div class="how-step"><div class="how-step-num">01</div><div class="how-step-text">Every morning: 5 new businesses near you</div></div>';
+  html += '<div class="how-step"><div class="how-step-num">02</div><div class="how-step-text">A ready WhatsApp message for each</div></div>';
+  html += '<div class="how-step"><div class="how-step-num">03</div><div class="how-step-text">You tap send. That\u2019s it.</div></div>';
+  html += '</div></div>';
+
+  /* 3. Your free lead */
+  html += '<div class="free-section-label">YOUR FREE LEAD</div>';
+  html += buildFreeLeadHtml(preview.unlockedLead);
+
+  /* 4. N−1 more are waiting */
+  var remaining = Math.max(0, n - 1);
+  if (remaining > 0) {
+    html += '<div class="free-section-label">' + remaining + ' MORE ARE WAITING</div>';
+    if (preview.blurredRows && preview.blurredRows.length > 0) {
+      for (var i = 0; i < preview.blurredRows.length; i++) {
+        var row = preview.blurredRows[i];
+        html += '<div class="blurred-row">' +
+          '<span>' + escHtml(row.group) + '</span>' +
+          '<span>' + (row.distance > 0 ? row.distance + ' km' : '') + '</span>' +
+          '</div>';
+      }
+    }
+    html += '<div class="free-waiting-note">5 arrive in your inbox every morning once you unlock.</div>';
+  }
+
+  /* 5. Unlock card */
+  html += '<div class="free-unlock-cta">';
+  html += '<div class="free-unlock-title">Unlock all ' + n + ' businesses</div>';
+  html += '<div class="free-unlock-price">\u20b93,000/month</div>';
+  html += '<div class="free-unlock-guarantee">Fully refundable within 7 days</div>';
+  html += '<a href="pricing.html" class="free-unlock-btn">Unlock \u2014 \u20b93,000/month</a>';
+  html += '<div class="free-unlock-note">Your first 5 leads arrive tomorrow morning.</div>';
+  html += '</div>';
+
+  /* 6. Projection line */
   if (avg > 0) {
-    var proj = Math.round(2 * avg);
-    document.getElementById('oppProjection').textContent =
-      'Converting just 2 of them = ' + formatINR(proj) + '/month in new revenue';
+    html += '<div class="free-projection">' + projectionLine(avg) + '</div>';
   }
 
-  /* Competitor gap */
-  if (preview.competitorGap) {
-    document.getElementById('oppGap').textContent =
-      'Your competitors are weaker at: ' + preview.competitorGap;
-  }
+  html += '</div>'; /* close .free-hero */
 
-  /* --- 1 unlocked lead card --- */
-  var leadHtml = '';
-  var lead = preview.unlockedLead;
-  if (lead) {
-    var _flMsg = (lead.messages && (lead.messages.whatsapp || lead.messages.first)) || '';
-    /* Normalise phone: strip non-digits, drop leading 0 or +91, prefix 91 */
-    var _flRaw = (lead.phoneNorm || lead.phone || '').replace(/[^0-9]/g, '');
-    if (_flRaw.indexOf('0') === 0) _flRaw = _flRaw.slice(1);
-    if (_flRaw.length === 10) _flRaw = '91' + _flRaw;
-    var _flIsMobile = lead.isMobile !== undefined ? lead.isMobile : (_flRaw.length === 12 && /^91[6-9]/.test(_flRaw));
-
-    leadHtml += '<div class="free-lead-card">';
-    leadHtml += '<div class="free-lead-name">' + escHtml(lead.name) + '</div>';
-    leadHtml += '<div class="free-lead-meta">';
-    if (lead.group) leadHtml += '<strong>' + escHtml(lead.group) + '</strong>';
-    if (lead.distance) leadHtml += ' \u00b7 ' + lead.distance + ' km away';
-    if (lead.rating) leadHtml += ' \u00b7 ' + lead.rating + '\u2605 (' + (lead.reviews || 0) + ' reviews)';
-    leadHtml += '</div>';
-    if (lead.fitReason) leadHtml += '<div class="free-lead-fit">' + escHtml(lead.fitReason) + '</div>';
-    if (_flMsg) leadHtml += '<div class="free-lead-msg">' + escHtml(_flMsg) + '</div>';
-    if (_flIsMobile && _flRaw) {
-      leadHtml += '<a href="https://wa.me/' + _flRaw + '?text=' + encodeURIComponent(_flMsg) + '" target="_blank" class="free-lead-wa">Message on WhatsApp</a>';
-    } else if (_flRaw) {
-      /* Non-mobile number — show Call button + copy-message hint */
-      leadHtml += '<a href="tel:+' + _flRaw + '" class="free-lead-wa" style="background:#3478F6">Call</a>';
-      if (_flMsg) leadHtml += '<div style="font-size:11px;color:var(--grey1);margin-top:6px">Copy the message above, then call and introduce yourself.</div>';
-    }
-    leadHtml += '</div>';
-  }
-  document.getElementById('oppLeadCard').innerHTML = leadHtml;
-
-  /* --- Blurred rows (group + distance, blurred) --- */
-  var blurHtml = '';
-  if (preview.blurredRows && preview.blurredRows.length > 0) {
-    for (var i = 0; i < preview.blurredRows.length; i++) {
-      var row = preview.blurredRows[i];
-      blurHtml += '<div class="blurred-row">' +
-        '<span>' + escHtml(row.group) + '</span>' +
-        '<span>' + (row.distance > 0 ? row.distance + ' km' : '') + '</span>' +
-        '</div>';
-    }
-  }
-  document.getElementById('oppBlurredRows').innerHTML = blurHtml;
-
-  /* --- Customer groups: top 3 visible, rest as blurred placeholders --- */
-  var groupsHtml = '';
-  if (preview.groups && preview.groups.length > 0) {
-    groupsHtml += '<div style="font-size:11px;letter-spacing:.15em;text-transform:uppercase;color:var(--grey2);margin-bottom:12px;font-family:\'Tenor Sans\',sans-serif">YOUR CUSTOMER GROUPS</div>';
-    for (var gi = 0; gi < preview.groups.length; gi++) {
-      groupsHtml += '<div style="font-size:14px;color:var(--white);padding:8px 0;border-bottom:1px solid var(--border2)">' + escHtml(preview.groups[gi]) + '</div>';
-    }
-    /* Add 3 blurred placeholder groups */
-    for (var bi = 0; bi < 3; bi++) {
-      groupsHtml += '<div style="font-size:14px;color:var(--grey1);padding:8px 0;border-bottom:1px solid var(--border2);filter:blur(4px);user-select:none">Similar business type ' + (bi + 4) + '</div>';
-    }
-  }
-  document.getElementById('oppGroups').innerHTML = groupsHtml;
-
-  /* --- Blur all 5 tabs with unlock cards --- */
-  showFreeUnlockOnAllTabs(n);
+  /* Render into oppPanel */
+  var oppPanel = document.getElementById('oppPanel');
+  oppPanel.innerHTML = html;
+  oppPanel.style.display = '';
 }
 
 /* ═══════════════════════════════════════════
@@ -4247,13 +4398,15 @@ function preparePrint() {
     var _t2 = scoutData.tab2 || {};
     var _t3 = scoutData.tab3 || {};
     var _ms = _t2.messages || [];
-    rvDisplay = formatINR(computeProjectedRevenue(businessData));
+    var _projRv = computeProjection(parseAvgTransaction(businessData));
+    rvDisplay = _projRv ? formatINR(_projRv.revenueLo) + '\u2013' + formatINR(_projRv.revenueHi) : '\u2014';
     ptChannel = (_ms[0] && _ms[0].channel) || '—';
     ptSeasonal = _t3.weeklyFocus || '—';
   } else {
     var metrics = extractMetrics(scoutRaw);
     var rData   = parseReasoningData(scoutRaw);
-    rvDisplay  = formatINR(computeProjectedRevenue(businessData));
+    var _projRv2 = computeProjection(parseAvgTransaction(businessData));
+    rvDisplay  = _projRv2 ? formatINR(_projRv2.revenueLo) + '\u2013' + formatINR(_projRv2.revenueHi) : '\u2014';
     ptChannel  = rData.primaryChannel;
     ptSeasonal = rData.seasonalContext;
   }

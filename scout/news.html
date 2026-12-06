@@ -94,6 +94,26 @@ window.addEventListener('DOMContentLoaded', async function() {
 
   document.body.style.visibility = 'visible';
 
+  /* Billing gate — free users see unlock card instead of news */
+  try {
+    var _br = await fetch(SCOUT_WORKER + '/billing/status', {
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+    if (_br.ok) {
+      var _bj = await _br.json();
+      if (_bj.plan !== 'paid') {
+        document.getElementById('newsWrap').innerHTML =
+          '<div style="text-align:center;padding:48px 24px;max-width:400px;margin:40px auto">' +
+          '<div style="font-family:\'Cormorant Garamond\',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px">Unlock your full plan</div>' +
+          '<div style="font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:24px">Daily business news tailored to your market, every morning.</div>' +
+          '<a href="pricing.html" style="display:inline-block;background:var(--gold,#C9A84C);color:#080808;font-family:\'Tenor Sans\',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px 32px;text-decoration:none">Unlock Scout \u2014 \u20b93,000/month</a>' +
+          '<div style="font-size:11px;color:var(--grey2,#5A5855);margin-top:16px">Fully refundable within 7 days.</div>' +
+          '</div>';
+        return;
+      }
+    }
+  } catch (e) {}
+
   migrateUnscopedScoutKeys();
   await loadScoutStateFromServer();
 

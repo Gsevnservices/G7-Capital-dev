@@ -5868,9 +5868,34 @@ async function runFreeLeadPreview(env, firmCode, cost) {
     }
   } catch (e) {}
 
+  /* Resolve businessType and whatYouSell for the client headline */
+  var _fpBizName = '';
+  var _fpWhatYouSell = '';
+  var _fpAvgTransaction = 0;
+  try {
+    _fpBizName = profileJson.businessName || '';
+    _fpWhatYouSell = profileJson.whatYouSell || '';
+    _fpAvgTransaction = parseFloat(profileJson.avgTransaction) || 0;
+    if (!_fpBizName || !_fpWhatYouSell) {
+      var _fpPendRaw = await env.G7_KV.get('firms:' + firmCode + ':scout_state');
+      if (_fpPendRaw) {
+        var _fpPendObj = JSON.parse(_fpPendRaw);
+        var _fpBd = _fpPendObj.businessData || (_fpPendObj.scout_pending_result ? (typeof _fpPendObj.scout_pending_result === 'string' ? JSON.parse(_fpPendObj.scout_pending_result) : _fpPendObj.scout_pending_result).businessData : null) || {};
+        if (!_fpBizName) _fpBizName = _fpBd.businessName || '';
+        if (!_fpWhatYouSell) _fpWhatYouSell = _fpBd.whatYouSell || '';
+        if (!_fpAvgTransaction) _fpAvgTransaction = parseFloat(_fpBd.avgTransaction) || 0;
+      }
+    }
+  } catch (_) {}
+
   /* Store preview — never expires (one-time per firm) */
   var preview = {
     n: N,
+    city: city || '',
+    businessName: _fpBizName,
+    businessType: _fpBizType,
+    whatYouSell: _fpWhatYouSell,
+    avgTransaction: _fpAvgTransaction,
     unlockedLead: unlockedLead,
     blurredRows: blurredRows,
     groups: topGroups,
