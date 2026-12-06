@@ -6227,6 +6227,8 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var picked = [];
   var groupCounts = {};
   var MAX_SEARCHES = 4;
+  /* opts.maxSearches caps normal retry loop; expansion gets remaining budget up to MAX_SEARCHES */
+  var _normalSearchCap = (opts && opts.maxSearches > 0) ? opts.maxSearches : MAX_SEARCHES;
   /* Track expanded areas for logging */
   var _expandedAreas = [];
 
@@ -6264,7 +6266,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
      Priority: unsearched groups first, then rotate areas for searched groups. */
   var _searchOffset = 1;
   var _areaRotation = 0;
-  while (picked.length < PICK_TARGET && textSearchCalls < MAX_SEARCHES) {
+  while (picked.length < PICK_TARGET && textSearchCalls < _normalSearchCap) {
     /* First try: find an unsearched group */
     var _nextGIdx = -1;
     for (var _ug = 0; _ug < enabledGroups.length; _ug++) {
@@ -6484,7 +6486,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
              drops: allDrops, dropCounts: dropCounts,
              textSearchCalls: textSearchCalls, detailsCalls: detailsCalls,
              poolSize: pool.length, droppedByType: droppedByType, droppedByFit: droppedByFit,
-             shortfall: shortfallReasons };
+             shortfall: shortfallReasons, expandedAreas: _expandedAreas };
   }
 
   /* Generate messages — retry once on total failure, never discard paid leads */
@@ -10481,7 +10483,9 @@ export default {
       var _drDay = new Date(Date.now() + 5.5 * 3600000 + _drDayOffset * 86400000).toISOString().slice(0, 10);
       var _drCost = newCostAccum();
       try {
-        var result = await runLeadsForFirm(env, _drFirm, _drDay, _drCost, { dryRun: true });
+        var _drOpts = { dryRun: true };
+        if (_drBody.maxSearches > 0) _drOpts.maxSearches = parseInt(_drBody.maxSearches);
+        var result = await runLeadsForFirm(env, _drFirm, _drDay, _drCost, _drOpts);
         /* Dry run: do NOT flush cost — read-only operation */
         return jsonResponse({ ok: true, day: _drDay, result: result, cost: { usd: _drCost.usd, log: _drCost.log || [] } });
       } catch (_drErr) {
