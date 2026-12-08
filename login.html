@@ -388,7 +388,7 @@ body::before{
           return;
         }
         if (product === 'scout') {
-          window.location.href = 'scout/index.html';
+          window.location.href = 'scout/today.html';
           return;
         }
         // Already logged in — send to dashboard if onboarded, onboarding if not
@@ -448,7 +448,7 @@ async function handleLogin(event) {
     var _dest = (_nextP && /^(scout|workspace)\/[a-zA-Z0-9_-]+\.html/.test(_nextP))
       ? _nextP
       : (_p.get('product') === 'scout')
-        ? 'scout/index.html'
+        ? 'scout/today.html'
         : (localStorage.getItem('g7_firm_config') ? 'workspace/index.html' : 'workspace/onboard.html');
     if (loginData && loginData.mustChangePassword) {
       localStorage.setItem('g7_after_change', _dest);
@@ -465,7 +465,7 @@ async function handleLogin(event) {
       return;
     }
     if (product === 'scout') {
-      window.location.href = 'scout/index.html';
+      window.location.href = 'scout/today.html';
       return;
     }
 

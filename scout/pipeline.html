@@ -1195,32 +1195,27 @@ window.addEventListener('DOMContentLoaded', async function() {
     return;
   }
 
-  document.body.style.visibility = 'visible';
   migrateUnscopedScoutKeys();
 
   /* Billing gate — check billing status before loading pipeline */
-  try {
-    var _bgR = await fetch(SCOUT_WORKER + '/billing/status', { headers: { 'Authorization': 'Bearer ' + token } });
-    if (_bgR.ok) {
-      var _bgD = await _bgR.json();
-      if (_bgD.status !== 'active') {
-        /* Show unlock card; hide all pipeline content sections */
-        document.getElementById('pipelineUnlockCard').style.display = '';
-        var _pw = document.querySelector('.page-wrap');
-        if (_pw) {
-          Array.prototype.forEach.call(_pw.children, function(child) {
-            if (child.id !== 'pipelineUnlockCard' &&
-                !child.classList.contains('page-eyebrow') &&
-                !child.classList.contains('page-heading') &&
-                !child.classList.contains('page-sub')) {
-              child.style.display = 'none';
-            }
-          });
+  var _billing = await scoutCheckBilling();
+  if (!_billing.isPaid) {
+    document.getElementById('pipelineUnlockCard').style.display = '';
+    var _pw = document.querySelector('.page-wrap');
+    if (_pw) {
+      Array.prototype.forEach.call(_pw.children, function(child) {
+        if (child.id !== 'pipelineUnlockCard' &&
+            !child.classList.contains('page-eyebrow') &&
+            !child.classList.contains('page-heading') &&
+            !child.classList.contains('page-sub')) {
+          child.style.display = 'none';
         }
-        return;
-      }
+      });
     }
-  } catch (e) {}
+    document.body.style.visibility = 'visible';
+    return;
+  }
+  document.body.style.visibility = 'visible';
 
   /* Load server state + message language before first render so chase
      messages use the correct language and scout_review_link is available. */

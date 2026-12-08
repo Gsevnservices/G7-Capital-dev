@@ -292,9 +292,17 @@ var _todayData = null;
 window.addEventListener('DOMContentLoaded', async function() {
   var token = localStorage.getItem('g7_session_token');
   if (!token) { window.location.href = '../login.html?product=scout'; return; }
-  document.body.style.visibility = 'visible';
   _auth = { 'Authorization': 'Bearer ' + token };
 
+  /* Billing gate — shared check before loading page content */
+  var _billing = await scoutCheckBilling();
+  if (!_billing.isPaid) {
+    showLeadsUnlockCard();
+    document.body.style.visibility = 'visible';
+    return;
+  }
+
+  document.body.style.visibility = 'visible';
   migrateUnscopedScoutKeys();
   /* Load scout state from server on new device (fills localStorage) */
   await loadScoutStateFromServer();

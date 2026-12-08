@@ -36,6 +36,7 @@ var appGlobals = {
   scoutNewsLoad: 'readonly',
   reportAnalysisFailure: 'readonly',
   scoutOpenUpgrade: 'readonly',
+  scoutCheckBilling: 'readonly',
   scoutClearLocalState: 'readonly',
   scoutHandleLimit: 'readonly',
   /* pipeline.js cross-file exports */

@@ -845,32 +845,24 @@ window.addEventListener('DOMContentLoaded', async function() {
     return;
   }
 
-  document.body.style.visibility = 'visible';
-
   /* Billing gate — free users see unlock card instead of dashboard */
-  try {
-    var _br = await fetch(SCOUT_WORKER + '/billing/status', {
-      headers: { 'Authorization': 'Bearer ' + token }
-    });
-    if (_br.ok) {
-      var _bj = await _br.json();
-      if (_bj.plan !== 'paid') {
-        /* Hide all dashboard content, show unlock card */
-        var _states = document.querySelectorAll('.state');
-        _states.forEach(function(s) { s.style.display = 'none'; });
-        var _unlockWrap = document.createElement('div');
-        _unlockWrap.style.cssText = 'text-align:center;padding:48px 24px;max-width:400px;margin:120px auto';
-        _unlockWrap.innerHTML =
-          '<div style="font-family:\'Cormorant Garamond\',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px">Unlock your full plan</div>' +
-          '<div style="font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:24px">Your Scout dashboard shows leads, pipeline, and business health — all in one place.</div>' +
-          '<a href="pricing.html" style="display:inline-block;background:var(--gold,#C9A84C);color:#080808;font-family:\'Tenor Sans\',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px 32px;text-decoration:none">Unlock Scout \u2014 \u20b93,000/month</a>' +
-          '<div style="font-size:11px;color:var(--grey2,#5A5855);margin-top:16px">Fully refundable within 7 days.</div>';
-        document.querySelector('.container') ? document.querySelector('.container').prepend(_unlockWrap) : document.body.appendChild(_unlockWrap);
-        return;
-      }
-    }
-  } catch (e) {}
+  var _billing = await scoutCheckBilling();
+  if (!_billing.isPaid) {
+    var _states = document.querySelectorAll('.state');
+    _states.forEach(function(s) { s.style.display = 'none'; });
+    var _unlockWrap = document.createElement('div');
+    _unlockWrap.style.cssText = 'text-align:center;padding:48px 24px;max-width:400px;margin:120px auto';
+    _unlockWrap.innerHTML =
+      '<div style="font-family:\'Cormorant Garamond\',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px">Unlock your full plan</div>' +
+      '<div style="font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:24px">Your Scout dashboard shows leads, pipeline, and business health — all in one place.</div>' +
+      '<a href="pricing.html" style="display:inline-block;background:var(--gold,#C9A84C);color:#080808;font-family:\'Tenor Sans\',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px 32px;text-decoration:none">Unlock Scout \u2014 \u20b93,000/month</a>' +
+      '<div style="font-size:11px;color:var(--grey2,#5A5855);margin-top:16px">Fully refundable within 7 days.</div>';
+    document.querySelector('.container') ? document.querySelector('.container').prepend(_unlockWrap) : document.body.appendChild(_unlockWrap);
+    document.body.style.visibility = 'visible';
+    return;
+  }
 
+  document.body.style.visibility = 'visible';
   migrateUnscopedScoutKeys();
   await loadScoutStateFromServer();
   await pipelineLoadFromServer();
@@ -1061,6 +1053,23 @@ function showDashboard(history, weekNum, firmName) {
 
   /* ── 12-WEEK ARC (Feature 3.7) ── */
   renderTransformationArc(weekNum);
+
+  /* First-week empty state: if no pipeline activity, hide complex panels and show guide card */
+  var _pipe = pipelineAll();
+  var _hasPipelineData = _pipe && _pipe.length > 0;
+  if (weekNum <= 1 && !_hasPipelineData) {
+    var ccWrap = document.getElementById('ccWrap');
+    if (ccWrap) ccWrap.style.display = 'none';
+    var _fwCard = document.createElement('div');
+    _fwCard.style.cssText = 'background:var(--black2);border:1px solid var(--border);padding:32px;margin-top:24px;max-width:520px';
+    _fwCard.innerHTML =
+      '<div style="font-family:\'Cormorant Garamond\',serif;font-size:22px;font-weight:300;color:var(--white);margin-bottom:12px">Your first week</div>' +
+      '<div style="font-size:13px;color:var(--grey1);line-height:1.8;margin-bottom:20px">' +
+      'Scout sends 5 leads every morning. Message them, mark who replies, and this page fills up.</div>' +
+      '<a href="today.html" style="display:inline-block;background:var(--amber);color:#080808;font-family:\'Tenor Sans\',sans-serif;font-size:10px;letter-spacing:.18em;text-transform:uppercase;padding:12px 24px;text-decoration:none;font-weight:600">See today\u2019s leads \u2192</a>';
+    var dashWrap = document.querySelector('.dashboard-wrap');
+    if (dashWrap) dashWrap.appendChild(_fwCard);
+  }
 }
 
 
