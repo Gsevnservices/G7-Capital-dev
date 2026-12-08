@@ -1487,10 +1487,8 @@ window.addEventListener('DOMContentLoaded', async function() {
         '<div style="font-size:14px;color:var(--grey1);line-height:1.7;margin-bottom:16px">Couldn\u2019t load your account.</div>' +
         '<button onclick="location.reload()" style="background:var(--amber);color:#000;border:none;padding:10px 24px;border-radius:6px;font-family:\'Tenor Sans\',sans-serif;font-size:13px;cursor:pointer">Tap to retry</button></div>';
     }
-    var _hbErr = document.getElementById('headlineBlock');
-    if (_hbErr) _hbErr.style.display = '';
-    var _tnErr = document.querySelector('.tab-nav');
-    if (_tnErr) _tnErr.style.display = '';
+    var _p1Err = document.getElementById('panel1');
+    if (_p1Err) _p1Err.classList.add('active');
     var _tpErr = document.querySelector('.tab-panels');
     if (_tpErr) _tpErr.style.display = '';
     document.body.style.visibility = 'visible';
