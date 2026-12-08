@@ -2354,6 +2354,27 @@ function scoutOpenUpgrade() {
   window.location.href = 'settings.html#plan';
 }
 
+/* ── Shared billing check — used by all scout pages ──
+   Returns { isPaid, status, plan }.
+   isPaid = true when status is 'active' (covers monthly, yearly, cancelled-but-within-period). */
+var _billingCache = null;
+async function scoutCheckBilling() {
+  if (_billingCache) return _billingCache;
+  try {
+    var token = localStorage.getItem('g7_session_token');
+    if (!token) return { isPaid: false, status: 'none', plan: 'free' };
+    var r = await fetch(SCOUT_WORKER + '/billing/status', {
+      headers: { 'Authorization': 'Bearer ' + token }
+    });
+    if (!r.ok) return { isPaid: false, status: 'none', plan: 'free' };
+    var d = await r.json();
+    _billingCache = { isPaid: d.status === 'active', status: d.status || 'none', plan: d.plan || 'free' };
+    return _billingCache;
+  } catch (e) {
+    return { isPaid: false, status: 'none', plan: 'free' };
+  }
+}
+
 // ─────────────────────────────────────────────────────────────
 // MODULE EXPORT (Node.js validation only)
 // Not used in browser — Scout pages load this via <script> tag

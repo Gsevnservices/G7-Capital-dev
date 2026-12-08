@@ -1225,8 +1225,8 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
   <div class="reasoning-grid" id="reasoningGrid"></div>
 </div>
 
-<!-- HEADLINE BLOCK -->
-<div class="headline-block" id="headlineBlock">
+<!-- HEADLINE BLOCK (starts hidden; shown after billing check for paid users) -->
+<div class="headline-block" id="headlineBlock" style="display:none">
   <div class="headline-business" id="headlineBusiness">Loading analysis...</div>
   <div class="headline-meta" id="headlineMeta">Scout Customer Acquisition System</div>
   <div class="metric-cards">
@@ -1297,8 +1297,8 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
   </div>
 </div>
 
-<!-- TAB NAV -->
-<div class="tab-nav">
+<!-- TAB NAV (starts hidden; shown after billing check for paid users) -->
+<div class="tab-nav" style="display:none">
   <button class="tab-btn active" onclick="switchTab(0)" id="tabBtn0">This Week</button>
   <button class="tab-btn" onclick="switchTab(1)" id="tabBtn1">My Plan</button>
   <button class="tab-btn" onclick="switchTab(2)" id="tabBtn2">WhatsApp</button>
@@ -1334,7 +1334,7 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
 </div>
 
 <!-- TAB PANELS -->
-<div class="tab-panels">
+<div class="tab-panels" style="display:none">
 
   <!-- PANEL 0: THIS WEEK — contains tab3Content -->
   <div class="tab-panel active" id="panel0">
@@ -1473,12 +1473,13 @@ window.addEventListener('DOMContentLoaded', async function() {
   var token = localStorage.getItem('g7_session_token');
   if (!token) { window.location.href = '../login.html?product=scout'; return; }
 
-  document.body.style.visibility = 'visible';
-
   migrateUnscopedScoutKeys();
   await loadScoutStateFromServer();
   await pipelineLoadFromServer();
   await repairOrphanedScoutResult(); // must run after server load, before first scoped read
+
+  /* Billing check early — decides what to show before making body visible */
+  var _billing = await scoutCheckBilling();
 
   /* Read pending result from localStorage */
   var raw = localStorage.getItem(scoutKey('scout_pending_result'));
@@ -1490,6 +1491,7 @@ window.addEventListener('DOMContentLoaded', async function() {
         '<div style="font-size:14px;color:var(--grey1);margin-bottom:16px">No analysis found on this device.</div>' +
         '<button onclick="rerunAnalysis()" style="background:var(--amber);color:#000;border:none;padding:10px 24px;border-radius:6px;font-family:\'Tenor Sans\',sans-serif;font-size:13px;cursor:pointer">Re-run my analysis</button></div>';
     }
+    if (!_billing.isPaid) { showFreeUnlockOnAllTabs(0); }
     document.body.style.visibility = 'visible';
     return;
   }
@@ -1603,75 +1605,69 @@ window.addEventListener('DOMContentLoaded', async function() {
     }).catch(function() {});
   })();
 
-  /* After analysis — check billing to decide free preview, pricing CTA, or lead gen */
-  (function() {
+  /* After analysis — use pre-resolved billing to decide free preview or paid content */
+  if (!_billing.isPaid) {
+    /* Free user — trigger free lead run, then show preview */
     var _tok = localStorage.getItem('g7_session_token') || '';
-    fetch(SCOUT_WORKER + '/billing/status', {
-      headers: { 'Authorization': 'Bearer ' + _tok }
-    }).then(function(r) { return r.json(); }).then(function(bs) {
-      if (bs.status !== 'active') {
-        /* Free user — trigger free lead run, then show preview */
-        fetch(SCOUT_WORKER + '/scout/free-lead-run', {
-          method: 'POST',
-          headers: { 'Authorization': 'Bearer ' + _tok }
-        }).then(function() {
-          return fetch(SCOUT_WORKER + '/scout/free-preview', {
-            headers: { 'Authorization': 'Bearer ' + _tok }
-          });
-        }).then(function(r2) { return r2.json(); }).then(function(preview) {
-          if (preview.paid) return; /* upgraded between calls */
-          if (preview.noPreview || preview.error) {
-            /* No preview data — just show pricing CTA */
-            showFreeUnlockOnAllTabs(0);
-            return;
-          }
-          showFreePreview(preview);
-        }).catch(function() {
-          showFreeUnlockOnAllTabs(0);
-        });
-        return;
-      }
-      /* Active — check if the stored analysis is redacted and fetch full version */
-      (function() {
-        try {
-          var _curPending = localStorage.getItem(scoutKey('scout_pending_result'));
-          if (_curPending) {
-            var _curObj = JSON.parse(_curPending);
-            var _curSo = _curObj.scoutOutput;
-            var _soParsed = typeof _curSo === 'string'
-              ? JSON.parse(_curSo.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim())
-              : _curSo;
-            if (_soParsed && _soParsed._redacted) {
-              /* Fetch full analysis from server */
-              fetch(SCOUT_WORKER + '/scout/full-analysis', {
-                headers: { 'Authorization': 'Bearer ' + _tok }
-              }).then(function(r3) { return r3.json(); }).then(function(fa) {
-                if (fa.output) {
-                  _curObj.scoutOutput = fa.output;
-                  localStorage.setItem(scoutKey('scout_pending_result'), JSON.stringify(_curObj));
-                  saveScoutStateToServer();
-                  /* Reload to re-render with full data */
-                  window.location.reload();
-                }
-              }).catch(function() {});
-            }
-          }
-        } catch (_) {}
-      })();
-      /* Active — trigger lead gen */
-      fetch(SCOUT_WORKER + '/scout/leads/today', {
+    try {
+      await fetch(SCOUT_WORKER + '/scout/free-lead-run', {
+        method: 'POST', headers: { 'Authorization': 'Bearer ' + _tok }
+      });
+      var _prevR = await fetch(SCOUT_WORKER + '/scout/free-preview', {
         headers: { 'Authorization': 'Bearer ' + _tok }
+      });
+      var _prevD = await _prevR.json();
+      if (_prevD.paid) { /* upgraded between calls — show paid view */ }
+      else if (_prevD.noPreview || _prevD.error) { showFreeUnlockOnAllTabs(0); }
+      else { showFreePreview(_prevD); }
+    } catch (_) { showFreeUnlockOnAllTabs(0); }
+  } else {
+    /* Paid — show paid sections */
+    var headlineBlock = document.getElementById('headlineBlock');
+    if (headlineBlock) headlineBlock.style.display = '';
+    var tabNav = document.querySelector('.tab-nav');
+    if (tabNav) tabNav.style.display = '';
+    var tabPanels = document.querySelector('.tab-panels');
+    if (tabPanels) tabPanels.style.display = '';
+    /* Check if stored analysis is redacted and fetch full version */
+    (function() {
+      var _tok2 = localStorage.getItem('g7_session_token') || '';
+      try {
+        var _curPending = localStorage.getItem(scoutKey('scout_pending_result'));
+        if (_curPending) {
+          var _curObj = JSON.parse(_curPending);
+          var _curSo = _curObj.scoutOutput;
+          var _soParsed = typeof _curSo === 'string'
+            ? JSON.parse(_curSo.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim())
+            : _curSo;
+          if (_soParsed && _soParsed._redacted) {
+            fetch(SCOUT_WORKER + '/scout/full-analysis', {
+              headers: { 'Authorization': 'Bearer ' + _tok2 }
+            }).then(function(r3) { return r3.json(); }).then(function(fa) {
+              if (fa.output) {
+                _curObj.scoutOutput = fa.output;
+                localStorage.setItem(scoutKey('scout_pending_result'), JSON.stringify(_curObj));
+                saveScoutStateToServer();
+                window.location.reload();
+              }
+            }).catch(function() {});
+          }
+        }
+      } catch (_) {}
+      /* Trigger lead gen */
+      fetch(SCOUT_WORKER + '/scout/leads/today', {
+        headers: { 'Authorization': 'Bearer ' + _tok2 }
       }).then(function(r2) { return r2.json(); }).then(function(d) {
         if (d.generating && (d.leads || []).length === 0) {
           fetch(SCOUT_WORKER + '/scout/leads/generate', {
-            method: 'POST',
-            headers: { 'Authorization': 'Bearer ' + _tok }
+            method: 'POST', headers: { 'Authorization': 'Bearer ' + _tok2 }
           }).catch(function() {});
         }
       }).catch(function() {});
-    }).catch(function() {});
-  })();
+    })();
+  }
 
+  document.body.style.visibility = 'visible';
   initCursor();
 });
 
@@ -1760,50 +1756,82 @@ function conversionRate(avg) {
   return 0.01;
 }
 
-function computeProjection(avg) {
+/* Indian short form: ₹7,500 / ₹1.2 L / ₹1–2 Cr */
+function formatINR(n) {
+  if (!n || n <= 0) return '\u2014';
+  if (n >= 10000000) {
+    var cr = n / 10000000;
+    return '\u20b9' + (cr >= 10 ? Math.round(cr) : cr.toFixed(1).replace(/\.0$/, '')) + ' Cr';
+  }
+  if (n >= 100000) {
+    var lk = n / 100000;
+    return '\u20b9' + (lk >= 10 ? Math.round(lk) : lk.toFixed(1).replace(/\.0$/, '')) + ' L';
+  }
+  return '\u20b9' + Math.round(n).toLocaleString('en-IN');
+}
+
+/* Compute projection with optional economics data for repeat-purchase businesses.
+   avg = typical sale (for conversion rate tier).
+   economics = { isRecurring, annualCustomerValue } from analysis.
+   Monthly revenue per customer = annualCustomerValue/12 if recurring, else avg. */
+function computeProjection(avg, economics) {
   if (!avg || avg <= 0) return null;
   var rate = conversionRate(avg);
-  var raw = 5 * 30 * rate; /* leads/day × days × rate */
+  var raw = 5 * 30 * rate;
   var lo, hi;
   if (raw < 2) { lo = 1; hi = 2; }
   else if (raw < 5) { lo = Math.floor(raw); hi = Math.ceil(raw + 0.5); }
   else { lo = Math.round(raw * 0.7); hi = Math.round(raw); }
   if (lo >= hi) hi = lo + 1;
+  /* Monthly value per customer: recurring businesses earn annualCustomerValue/12 per customer */
+  var monthlyVal = avg;
+  if (economics && economics.isRecurring && economics.annualCustomerValue > 0) {
+    monthlyVal = Math.round(economics.annualCustomerValue / 12);
+  }
   return {
     customersLo: lo, customersHi: hi,
-    revenueLo: lo * avg, revenueHi: hi * avg,
+    revenueLo: lo * monthlyVal, revenueHi: hi * monthlyVal,
+    monthlyVal: monthlyVal,
     rate: rate, ratePct: Math.round(rate * 100)
   };
 }
 
-function formatINR(n) {
-  if (!n || n <= 0) return '—';
-  if (n >= 10000000) return '₹' + (n / 10000000).toFixed(1).replace(/\.0$/, '') + ' Cr';
-  if (n >= 100000) return '₹' + (n / 100000).toFixed(1).replace(/\.0$/, '') + ' lakh';
-  return '₹' + Math.round(n).toLocaleString('en-IN');
+/* Read economics from pending result */
+function getEconomics() {
+  try {
+    var raw = localStorage.getItem(scoutKey('scout_pending_result'));
+    if (!raw) return null;
+    var pending = JSON.parse(raw);
+    var so = pending.scoutOutput;
+    if (typeof so === 'string') {
+      so = JSON.parse(so.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim());
+    }
+    return so && so.economics ? so.economics : null;
+  } catch (_) { return null; }
 }
 
 function setComputedMetrics() {
   var avg = parseAvgTransaction(businessData);
-  var proj = computeProjection(avg);
+  var econ = getEconomics();
+  var proj = computeProjection(avg, econ);
   var metRev = document.getElementById('metricRevenue');
   var metAcq = document.getElementById('metricAcq');
   if (!proj) {
-    if (metRev) metRev.textContent = '—';
-    if (metAcq) metAcq.textContent = '—';
+    if (metRev) metRev.textContent = '\u2014';
+    if (metAcq) metAcq.textContent = '\u2014';
     return;
   }
-  if (metRev) metRev.textContent = formatINR(proj.revenueLo) + '–' + formatINR(proj.revenueHi);
-  if (metAcq) metAcq.textContent = proj.customersLo + '–' + proj.customersHi + '/month';
+  if (metRev) metRev.textContent = formatINR(proj.revenueLo) + '\u2013' + formatINR(proj.revenueHi);
+  if (metAcq) metAcq.textContent = proj.customersLo + '\u2013' + proj.customersHi + '/month';
   var sub1 = document.getElementById('metricRevenueSub');
-  if (sub1) sub1.textContent = '5 leads/day × 30d × ' + proj.ratePct + '% × ₹' + Math.round(avg).toLocaleString('en-IN');
+  if (sub1) sub1.textContent = '5 leads/day \u00d7 30d \u00d7 ' + proj.ratePct + '% \u00d7 ' + formatINR(proj.monthlyVal);
   var sub2 = document.querySelector('.metric-card:nth-child(2) .metric-sub');
-  if (sub2) sub2.textContent = '5 leads → ' + proj.ratePct + '% convert (' + (avg < 5000 ? 'typical for < ₹5K sale' : avg < 100000 ? 'typical for ₹5K–1L sale' : 'typical for > ₹1L sale') + ')';
+  if (sub2) sub2.textContent = '5 leads \u2192 ' + proj.ratePct + '% convert (' + (avg < 5000 ? 'typical for < \u20b95K sale' : avg < 100000 ? 'typical for \u20b95K\u20131L sale' : 'typical for > \u20b91L sale') + ')';
 }
 
 /* Projection line used by both free and paid views */
-function projectionLine(avg) {
-  var proj = computeProjection(avg);
+function projectionLine(avg, economics) {
+  var proj = computeProjection(avg, economics);
   if (!proj) return '';
   return 'Win ' + proj.customersLo + '\u2013' + proj.customersHi +
     ' new customers a month = ' + formatINR(proj.revenueLo) + '\u2013' + formatINR(proj.revenueHi) + ' in new revenue.';
@@ -1892,6 +1920,7 @@ function showFreePreview(preview) {
   var whatSell = preview.whatYouSell || (businessData && businessData.whatYouSell) || '';
   var bizType = preview.businessType || (businessData && businessData.businessType) || '';
   var avg = preview.avgTransaction || parseAvgTransaction(businessData);
+  var econ = getEconomics();
   var verb = isServiceBiz(whatSell, bizType) ? 'hire' : 'buy from';
 
   /* Hide paid-only elements */
@@ -1966,7 +1995,7 @@ function showFreePreview(preview) {
 
   /* 6. Projection line */
   if (avg > 0) {
-    html += '<div class="free-projection">' + projectionLine(avg) + '</div>';
+    html += '<div class="free-projection">' + projectionLine(avg, econ) + '</div>';
   }
 
   html += '</div>'; /* close .free-hero */
@@ -4398,14 +4427,16 @@ function preparePrint() {
     var _t2 = scoutData.tab2 || {};
     var _t3 = scoutData.tab3 || {};
     var _ms = _t2.messages || [];
-    var _projRv = computeProjection(parseAvgTransaction(businessData));
+    var _pdfEcon = getEconomics();
+    var _projRv = computeProjection(parseAvgTransaction(businessData), _pdfEcon);
     rvDisplay = _projRv ? formatINR(_projRv.revenueLo) + '\u2013' + formatINR(_projRv.revenueHi) : '\u2014';
     ptChannel = (_ms[0] && _ms[0].channel) || '—';
     ptSeasonal = _t3.weeklyFocus || '—';
   } else {
     var metrics = extractMetrics(scoutRaw);
     var rData   = parseReasoningData(scoutRaw);
-    var _projRv2 = computeProjection(parseAvgTransaction(businessData));
+    var _pdfEcon2 = getEconomics();
+    var _projRv2 = computeProjection(parseAvgTransaction(businessData), _pdfEcon2);
     rvDisplay  = _projRv2 ? formatINR(_projRv2.revenueLo) + '\u2013' + formatINR(_projRv2.revenueHi) : '\u2014';
     ptChannel  = rData.primaryChannel;
     ptSeasonal = rData.seasonalContext;
