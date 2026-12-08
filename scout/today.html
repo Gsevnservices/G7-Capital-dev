@@ -297,6 +297,8 @@ window.addEventListener('DOMContentLoaded', async function() {
   /* Billing gate — shared check before loading page content */
   var _billing = await scoutCheckBilling();
   if (_billing.error) {
+    var _lsSec = document.getElementById('leadsSection');
+    if (_lsSec) _lsSec.style.display = '';
     document.getElementById('leadsList').innerHTML =
       '<div style="text-align:center;padding:48px 24px;max-width:400px;margin:40px auto">' +
       '<div style="font-size:14px;color:var(--grey1);line-height:1.7;margin-bottom:16px">Couldn\u2019t load your account.</div>' +
