@@ -1491,7 +1491,17 @@ window.addEventListener('DOMContentLoaded', async function() {
         '<div style="font-size:14px;color:var(--grey1);margin-bottom:16px">No analysis found on this device.</div>' +
         '<button onclick="rerunAnalysis()" style="background:var(--amber);color:#000;border:none;padding:10px 24px;border-radius:6px;font-family:\'Tenor Sans\',sans-serif;font-size:13px;cursor:pointer">Re-run my analysis</button></div>';
     }
-    if (!_billing.isPaid) { showFreeUnlockOnAllTabs(0); }
+    if (!_billing.isPaid) {
+      showFreeUnlockOnAllTabs(0);
+    } else {
+      /* Paid user with no analysis — show paid sections with the "no analysis" message */
+      var _hb = document.getElementById('headlineBlock');
+      if (_hb) _hb.style.display = '';
+      var _tn = document.querySelector('.tab-nav');
+      if (_tn) _tn.style.display = '';
+      var _tp = document.querySelector('.tab-panels');
+      if (_tp) _tp.style.display = '';
+    }
     document.body.style.visibility = 'visible';
     return;
   }
