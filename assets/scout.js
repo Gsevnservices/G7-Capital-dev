@@ -2355,24 +2355,39 @@ function scoutOpenUpgrade() {
 }
 
 /* ── Shared billing check — used by all scout pages ──
-   Returns { isPaid, status, plan }.
-   isPaid = true when status is 'active' (covers monthly, yearly, cancelled-but-within-period). */
+   Returns { isPaid, status, plan, error }.
+   isPaid = server's isActive (active, or cancelled within paid period + 1 day grace).
+   error = true when billing could not be checked (network/5xx) — pages show retry, not unlock. */
 var _billingCache = null;
 async function scoutCheckBilling() {
   if (_billingCache) return _billingCache;
-  try {
-    var token = localStorage.getItem('g7_session_token');
-    if (!token) return { isPaid: false, status: 'none', plan: 'free' };
-    var r = await fetch(SCOUT_WORKER + '/billing/status', {
-      headers: { 'Authorization': 'Bearer ' + token }
-    });
-    if (!r.ok) return { isPaid: false, status: 'none', plan: 'free' };
-    var d = await r.json();
-    _billingCache = { isPaid: d.status === 'active', status: d.status || 'none', plan: d.plan || 'free' };
-    return _billingCache;
-  } catch (e) {
-    return { isPaid: false, status: 'none', plan: 'free' };
+  var token = localStorage.getItem('g7_session_token');
+  if (!token) return { isPaid: false, status: 'none', plan: 'free' };
+
+  /* Try up to 2 times (initial + 1 retry after 1 s) */
+  for (var _attempt = 0; _attempt < 2; _attempt++) {
+    try {
+      if (_attempt > 0) await new Promise(function(ok) { setTimeout(ok, 1000); });
+      var r = await fetch(SCOUT_WORKER + '/billing/status', {
+        headers: { 'Authorization': 'Bearer ' + token }
+      });
+      if (r.ok) {
+        var d = await r.json();
+        _billingCache = { isPaid: !!d.isActive, status: d.status || 'none', plan: d.plan || 'free' };
+        return _billingCache;
+      }
+      /* 5xx — retry */
+      if (r.status >= 500) continue;
+      /* 4xx — not retryable, treat as no billing */
+      _billingCache = { isPaid: false, status: 'none', plan: 'free' };
+      return _billingCache;
+    } catch (e) {
+      /* Network error — retry */
+      continue;
+    }
   }
+  /* Both attempts failed — return error state (do NOT cache) */
+  return { isPaid: false, status: 'none', plan: 'free', error: true };
 }
 
 // ─────────────────────────────────────────────────────────────

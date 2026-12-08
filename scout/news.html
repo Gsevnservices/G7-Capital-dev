@@ -94,6 +94,14 @@ window.addEventListener('DOMContentLoaded', async function() {
 
   /* Billing gate — free users see unlock card instead of news */
   var _billing = await scoutCheckBilling();
+  if (_billing.error) {
+    document.getElementById('newsWrap').innerHTML =
+      '<div style="text-align:center;padding:48px 24px;max-width:400px;margin:40px auto">' +
+      '<div style="font-size:14px;color:var(--grey1);line-height:1.7;margin-bottom:16px">Couldn\u2019t load your account.</div>' +
+      '<button onclick="location.reload()" style="background:var(--amber);color:#000;border:none;padding:10px 24px;border-radius:6px;font-family:\'Tenor Sans\',sans-serif;font-size:13px;cursor:pointer">Tap to retry</button></div>';
+    document.body.style.visibility = 'visible';
+    return;
+  }
   if (!_billing.isPaid) {
     document.getElementById('newsWrap').innerHTML =
       '<div style="text-align:center;padding:48px 24px;max-width:400px;margin:40px auto">' +

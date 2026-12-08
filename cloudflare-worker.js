@@ -13492,10 +13492,12 @@ export default {
       var _bsSess = await validateSession(request, env);
       if (!_bsSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _bsBill = await getBilling(env, _bsSess.firmCode);
-      if (!_bsBill) return jsonResponse({ status: 'none' });
+      if (!_bsBill) return jsonResponse({ status: 'none', isActive: false });
+      var _bsActive = await isBillingActive(env, _bsSess.firmCode);
       return jsonResponse({
         status: _bsBill.status,
         plan: _bsBill.plan,
+        isActive: _bsActive,
         currentPeriodEnd: _bsBill.current_period_end,
         cancelAtPeriodEnd: !!_bsBill.cancel_at_period_end,
         firstPaidAt: _bsBill.first_paid_at,
