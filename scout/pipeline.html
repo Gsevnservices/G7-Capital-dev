@@ -1199,6 +1199,10 @@ window.addEventListener('DOMContentLoaded', async function() {
 
   /* Billing gate — check billing status before loading pipeline */
   var _billing = await scoutCheckBilling();
+  if (_billing.expired) {
+    window.location.href = '../login.html?product=scout&next=scout/pipeline.html';
+    return;
+  }
   if (_billing.error) {
     var _pw = document.querySelector('.page-wrap');
     if (_pw) {

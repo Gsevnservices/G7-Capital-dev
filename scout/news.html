@@ -94,6 +94,10 @@ window.addEventListener('DOMContentLoaded', async function() {
 
   /* Billing gate — free users see unlock card instead of news */
   var _billing = await scoutCheckBilling();
+  if (_billing.expired) {
+    window.location.href = '../login.html?product=scout&next=scout/news.html';
+    return;
+  }
   if (_billing.error) {
     document.getElementById('newsWrap').innerHTML =
       '<div style="text-align:center;padding:48px 24px;max-width:400px;margin:40px auto">' +
