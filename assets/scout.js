@@ -129,7 +129,10 @@ function scoutSessionExpired() {
   _scoutExpiring = true;
   scoutMarkUnsynced();
   try { localStorage.removeItem('g7_session_token'); } catch (e) {}
-  window.location.href = '../login.html?product=scout&expired=1';
+  /* Preserve current page as next= so login redirects back */
+  var _curPage = window.location.pathname.replace(/.*\/(scout\/[^?#]+).*/, '$1');
+  var _next = /^scout\//.test(_curPage) ? '&next=' + _curPage : '';
+  window.location.href = '../login.html?product=scout&expired=1' + _next;
 }
 
 /* Single source of truth for sign-out cleanup. Iterates SCOUT_STATE_KEYS so
