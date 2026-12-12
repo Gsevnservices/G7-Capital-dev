@@ -3077,17 +3077,18 @@ async function runMorningForFirm(env, firmCode, day) {
   var cost = newCostAccum();
   var news = null, move = null, m = { status: 'skipped' }, n = { status: 'skipped', resendId: null };
 
-  /* 1. News build */
+  /* 1. Morning email FIRST (leads + follow-ups, no move yet) —
+     send before news/move so slow AI calls or timeouts never block it */
+  try { m = await sendMorningLeadsEmail(env, firmCode, day, {}); } catch (e) { m = { status: 'error' }; console.log(JSON.stringify({ morningEmailError: firmCode, error: String(e && e.message || e).slice(0, 300) })); }
+
+  /* 2. News build */
   var effectiveNewsPrefs;
   try { effectiveNewsPrefs = await resolveNewsPrefs(env, firmCode, user.newsPrefs); } catch (e) { effectiveNewsPrefs = user.newsPrefs || []; }
   try { news = await buildDailyNews(env, firmCode, day, saved.context, saved.city || '', effectiveNewsPrefs, cost); } catch (e) { console.log(JSON.stringify({ newsError: firmCode, error: String(e && e.message || e).slice(0, 300) })); try { await recordError(env, { source: 'worker', route: 'cron/news', firmCode: firmCode, kind: 'rss_all_failed', message: String(e && e.message || e) }); } catch(e2) {} }
 
-  /* 2. Scout's Move */
+  /* 3. Scout's Move */
   const st = await loadScoutState(env, firmCode);
   try { move = await generateScoutMove(env, firmCode, day, saved.context, news, st, false, cost); } catch (e) { console.log(JSON.stringify({ moveError: firmCode, error: String(e && e.message || e).slice(0, 300) })); try { await recordError(env, { source: 'worker', route: 'cron/move', firmCode: firmCode, kind: 'move_failed', message: String(e && e.message || e) }); } catch(e2) {} }
-
-  /* 3. Merged morning email (leads + follow-ups + move + yesterday) */
-  try { m = await sendMorningLeadsEmail(env, firmCode, day, { move: move }); } catch (e) { m = { status: 'error' }; console.log(JSON.stringify({ morningEmailError: firmCode, error: String(e && e.message || e).slice(0, 300) })); }
 
   /* 4. News email */
   if (news) { try { n = await sendNewsEmail(env, firmCode, day); } catch (e) { n = { status: 'error', resendId: null }; console.log(JSON.stringify({ newsEmailError: firmCode, error: String(e && e.message || e).slice(0, 300) })); } } else { n = { status: 'no_news', resendId: null }; }
@@ -11082,7 +11083,7 @@ export default {
             _rlGoUrl = (env.WORKER_URL || 'https://g7-proxy-dev.gsevnservices.workers.dev') + '/go/' + _rlExisting.code;
           } else {
             /* Create one — destination is the r.html join page */
-            var _rlDest = 'https://gsevnservices.github.io/G7-Capital/scout/r.html?f=' + encodeURIComponent(_rlConfig.code);
+            var _rlDest = ((env.SITE_URL || 'https://gsevnservices.github.io/G7-Capital').replace(/\/$/, '')) + '/scout/r.html?f=' + encodeURIComponent(_rlConfig.code);
             var _rlNewCode = Array.from(crypto.getRandomValues(new Uint8Array(8))).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('');
             await env.DB.prepare(
               "INSERT INTO tracked_links (firm_code, code, kind, url) VALUES (?, ?, 'regulars_qr', ?)"
@@ -13773,7 +13774,16 @@ export default {
             await flushCost(env, day, _dFirm, _dlCost);
             _devLeadReport.push({ firm: _dFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _dlt0 });
           }
-          /* ── News build + Scout's Move ── */
+          /* ── Morning email FIRST (leads + follow-ups, no move yet) ──
+             Send before news/move so the email is never blocked by slow AI calls
+             or cron timeouts. */
+          try {
+            var _dMeResult = await sendMorningLeadsEmail(env, _dFirm, day, {});
+            _devMeReport.push({ firm: _dFirm, status: _dMeResult.status, leadCount: _dMeResult.leadCount, followUpCount: _dMeResult.followUpCount, sections: _dMeResult.sections, resendId: _dMeResult.resendId || null });
+          } catch (e) {
+            _devMeReport.push({ firm: _dFirm, status: 'error', error: String(e.message || e).slice(0, 200) });
+          }
+          /* ── News build + Scout's Move (after email, so timeouts don't block it) ── */
           var _dNews = null, _dMove = null, _dNewsStatus = 'skipped';
           var _dSaved = await getMarketContext(env, _dFirm);
           if (_dSaved && _dSaved.context) {
@@ -13793,13 +13803,6 @@ export default {
               console.log(JSON.stringify({ devMoveError: _dFirm, error: String(e && e.message || e).slice(0, 200) }));
             }
             try { await flushCost(env, day, _dFirm, _dNewsCost); } catch (e) {}
-          }
-          /* ── Merged morning email (leads + follow-ups + move + yesterday) ── */
-          try {
-            var _dMeResult = await sendMorningLeadsEmail(env, _dFirm, day, { move: _dMove });
-            _devMeReport.push({ firm: _dFirm, status: _dMeResult.status, leadCount: _dMeResult.leadCount, followUpCount: _dMeResult.followUpCount, sections: _dMeResult.sections, resendId: _dMeResult.resendId || null });
-          } catch (e) {
-            _devMeReport.push({ firm: _dFirm, status: 'error', error: String(e.message || e).slice(0, 200) });
           }
           /* ── News email ── */
           if (_dNews) {
@@ -13942,7 +13945,10 @@ export default {
       delete report.current;
       report.finishedAt = new Date().toISOString();
       console.log(JSON.stringify({ cron: report }));
-      await kvPut(env, 'cron:last', JSON.stringify(report), { expirationTtl: 7 * 86400 });
+      var _cronJson = JSON.stringify(report);
+      await kvPut(env, 'cron:last', _cronJson, { expirationTtl: 7 * 86400 });
+      /* Per-run report kept 3 days for debugging */
+      await kvPut(env, 'cron:run:' + report.startedAt, _cronJson, { expirationTtl: 3 * 86400 });
       return;
     }
 
@@ -14256,7 +14262,10 @@ export default {
     delete report.current;
     report.finishedAt = new Date().toISOString();
     console.log(JSON.stringify({ cron: report }));
-    await kvPut(env,'cron:last', JSON.stringify(report), { expirationTtl: 7 * 86400 });
+    var _cronJson2 = JSON.stringify(report);
+    await kvPut(env,'cron:last', _cronJson2, { expirationTtl: 7 * 86400 });
+    /* Per-run report kept 3 days for debugging */
+    await kvPut(env,'cron:run:' + report.startedAt, _cronJson2, { expirationTtl: 3 * 86400 });
 
     /* ── Billing cron: expire + past_due → expired + yearly reminder ── */
     if (env.DB) {

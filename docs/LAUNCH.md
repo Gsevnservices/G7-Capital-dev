@@ -222,7 +222,10 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 | `cloudflare-worker.js` | ~1338 | Password reset link resolver references `G7-Capital-dev` for GitHub Pages origin | Only triggers for GitHub Pages origin, not `gsevnservices.in` — harmless in prod |
 | `assets/env.js` | 4-7 | Routes `gsevnservices.in` to prod worker, everything else to dev | Correct — no issue |
 
-**Must fix before launch:** Line ~11085 hard-coded QR URL. Change to use `env.SITE_URL + '/scout/r.html?f='`.
+**Fixed (12 Dec 2026):**
+- Line ~11085 QR URL now uses `env.SITE_URL + '/scout/r.html?f='` instead of hard-coded GitHub Pages URL.
+- Morning email now sends BEFORE news/move build (both dev and prod cron paths). This prevents slow AI calls or cron timeouts from blocking the email.
+- Per-run cron reports stored as `cron:run:<startedAt>` with 3-day TTL for debugging.
 
 ---
 
