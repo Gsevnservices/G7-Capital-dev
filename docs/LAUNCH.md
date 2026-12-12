@@ -1,0 +1,239 @@
+# G7 Scout — Production Launch Runbook
+
+**Last updated: 12 December 2026**
+
+---
+
+## Pre-launch checklist
+
+- [ ] Razorpay live keys ready (not test keys)
+- [ ] Resend domain verified for `gsevnservices.in`
+- [ ] Google Places API key with billing enabled
+- [ ] `gsevnservices.in` DNS pointing to GitHub Pages (or Hostinger)
+- [ ] `go.gsevnservices.in` CNAME ready for Cloudflare Workers route
+
+---
+
+## 1. Create the prod D1 database
+
+Prod currently has **no D1 binding**. All 12 tables (customers, billing, leads, etc.) must be created.
+
+```bash
+source .env.local && npx wrangler d1 create g7-scout-prod
+```
+
+Copy the returned `database_id` and add to `wrangler.toml` **top-level** (not under `[env.dev]`):
+
+```toml
+[[d1_databases]]
+binding = "DB"
+database_name = "g7-scout-prod"
+database_id = "<paste-id-here>"
+```
+
+## 2. Run all migrations (0001-0011)
+
+```bash
+source .env.local && npx wrangler d1 migrations apply g7-scout-prod --remote
+```
+
+This runs all 11 migrations in order:
+
+| Migration | Creates |
+|-----------|---------|
+| 0001_customers.sql | `customers`, `customer_events` |
+| 0002_synced_at.sql | Adds `synced_at` column to `customers` |
+| 0003_errors.sql | `errors` |
+| 0004_leads.sql | Adds `place_id` to `customers`, `lead_stats` |
+| 0005_lead_pool.sql | `lead_pool` |
+| 0006_place_snapshots.sql | `place_snapshots` |
+| 0007_firm_settings.sql | `firm_settings` |
+| 0008_link_clicks.sql | `link_clicks`, `tracked_links` |
+| 0009_billing.sql | `billing`, `billing_events` |
+| 0010_billing_refund_id.sql | Adds `razorpay_refund_id` to `billing` |
+| 0011_signups.sql | `signups` |
+
+Verify:
+```bash
+source .env.local && npx wrangler d1 execute g7-scout-prod --remote --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
+```
+
+Expected: 12 tables + `d1_migrations`.
+
+## 3. Set prod secrets
+
+Each secret must be set **without** `--env dev` (prod is the top-level environment):
+
+```bash
+npx wrangler secret put ANTHROPIC_API_KEY
+npx wrangler secret put RESEND_API_KEY
+npx wrangler secret put ADMIN_PASSWORD
+npx wrangler secret put ADMIN_EMAIL
+npx wrangler secret put GOOGLE_PLACES_KEY
+npx wrangler secret put RAZORPAY_KEY_ID
+npx wrangler secret put RAZORPAY_KEY_SECRET
+npx wrangler secret put RAZORPAY_WEBHOOK_SECRET
+npx wrangler secret put UNSUBSCRIBE_SECRET
+```
+
+**9 secrets total.** `RAZORPAY_KEY_ID` and `RAZORPAY_KEY_SECRET` must be **live keys** (prefix `rzp_live_`, not `rzp_test_`).
+
+## 4. Set prod vars
+
+Already in `wrangler.toml` top-level `[vars]`:
+
+| Variable | Value | Notes |
+|----------|-------|-------|
+| `WORKER_URL` | `https://g7-proxy.gsevnservices.workers.dev` | Already set |
+| `SITE_URL` | `https://gsevnservices.in` | Already set |
+
+**Not set (intentional):** `ENVIRONMENT` is undefined in prod. This gates dev-only routes (they return 403/404 when `ENVIRONMENT !== 'dev'`).
+
+Dashboard-managed vars (set via Cloudflare dashboard after first deploy):
+- `COST_CAP_FIRM` (default: `0.50`)
+- `COST_CAP_SHARED` (default: `0.30`)
+
+## 5. Prod cron
+
+Already configured in `wrangler.toml` top-level:
+
+```toml
+[triggers]
+crons = ["*/30 * * * *"]
+```
+
+Prod runs the **full cron schedule** (news, digest, creators, rank, expire, error digest + leads + emails). Dev runs email-only because `ENVIRONMENT === 'dev'` skips the rest.
+
+No action needed — cron is restored automatically on deploy.
+
+## 6. Set up `go.gsevnservices.in` link domain
+
+The `/go/:code` routes serve landing pages and track link clicks. To use `go.gsevnservices.in`:
+
+1. In Cloudflare DNS for `gsevnservices.in`, add:
+   ```
+   CNAME  go  g7-proxy.gsevnservices.workers.dev  (proxied)
+   ```
+
+2. In the Cloudflare Workers dashboard, add a **Custom Domain** to the `g7-proxy` worker:
+   ```
+   go.gsevnservices.in
+   ```
+
+3. Verify: `curl -I https://go.gsevnservices.in/go/info` should return 200 or 302.
+
+## 7. Dry run
+
+```bash
+source .env.local && npx wrangler deploy --dry-run
+```
+
+Review the output. Confirm:
+- D1 binding `DB` → `g7-scout-prod`
+- KV binding `G7_KV` → `df5fd3fe75ef4e619c861237df4fc83b`
+- Cron: `*/30 * * * *`
+- Vars: `WORKER_URL`, `SITE_URL` (no `ENVIRONMENT`)
+
+## 8. Deploy prod worker
+
+**This command is given by Pallav only:**
+
+```bash
+source .env.local && npx wrangler deploy
+```
+
+## 9. Re-enable prod pushes
+
+Prod pushes are currently disabled at the git level. To re-enable:
+
+```bash
+git remote set-url prod https://github.com/Gsevnservices/G7-Capital.git
+git push prod main
+```
+
+Then set up GitHub Pages for `gsevnservices.in` custom domain in the repo settings.
+
+## 10. Post-deploy checks
+
+### Dev-only routes return 403/404
+
+```bash
+# These should all fail in prod:
+curl -s https://g7-proxy.gsevnservices.workers.dev/admin/test-session \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"adminPassword":"test"}' | jq .error
+# Expected: "dev only" or "Forbidden"
+
+curl -s https://g7-proxy.gsevnservices.workers.dev/admin/leads/dry-run \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"adminPassword":"test"}' | jq .error
+# Expected: "dev only"
+
+curl -s https://g7-proxy.gsevnservices.workers.dev/admin/test-webhook \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"adminPassword":"test"}' | jq .error
+# Expected: "dev only"
+
+curl -s https://g7-proxy.gsevnservices.workers.dev/admin/firms/soft-delete \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"adminPassword":"test"}' | jq .error
+# Expected: "dev only"
+```
+
+### /billing/status works
+
+```bash
+# Should return { "status": "none", "isActive": false } for unauthenticated
+curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
+# Expected: { "error": "unauthorized" }
+```
+
+### Live payment + refund
+
+1. Sign up a real firm on `gsevnservices.in`
+2. Complete Razorpay payment (live mode)
+3. Confirm `/billing/status` returns `isActive: true`
+4. Trigger refund via Settings page within 7 days
+5. Confirm refund processed, `isActive: false`
+
+---
+
+## Prod vs dev differences
+
+| Item | Prod | Dev |
+|------|------|-----|
+| Worker name | `g7-proxy` | `g7-proxy-dev` |
+| KV namespace | `df5fd3fe...` | `25f358b1...` |
+| D1 database | `g7-scout-prod` (to create) | `g7-scout-dev` |
+| `SITE_URL` | `https://gsevnservices.in` | `https://gsevnservices.github.io/G7-Capital-dev` |
+| `WORKER_URL` | `https://g7-proxy.gsevnservices.workers.dev` | `https://g7-proxy-dev.gsevnservices.workers.dev` |
+| `ENVIRONMENT` | undefined | `"dev"` |
+| Cron scope | Full (news, digest, leads, emails, rank, expire) | Email-only (leads + morning + weekly) |
+| Razorpay keys | Live (`rzp_live_*`) | Test (`rzp_test_*`) |
+| Dev-only admin routes | Return 403/404 | Active |
+
+## Code that still assumes dev
+
+| File | Line | Issue | Risk |
+|------|------|-------|------|
+| `cloudflare-worker.js` | ~11085 | Hard-coded `gsevnservices.github.io/G7-Capital/scout/r.html` for QR link URLs | QR links point to old GitHub Pages instead of `gsevnservices.in` — **fix before launch** |
+| `cloudflare-worker.js` | ~7784 | Fallback `env.SITE_URL \|\| 'https://gsevnservices.github.io/G7-Capital'` | Safe — prod sets `SITE_URL`, but fallback is wrong if var is ever unset |
+| `cloudflare-worker.js` | ~1206, ~1217 | Fallback `env.WORKER_URL \|\| 'https://g7-proxy-dev.gsevnservices.workers.dev'` | Safe — prod sets `WORKER_URL`, but fallback points to dev |
+| `cloudflare-worker.js` | ~1338 | Password reset link resolver references `G7-Capital-dev` for GitHub Pages origin | Only triggers for GitHub Pages origin, not `gsevnservices.in` — harmless in prod |
+| `assets/env.js` | 4-7 | Routes `gsevnservices.in` to prod worker, everything else to dev | Correct — no issue |
+
+**Must fix before launch:** Line ~11085 hard-coded QR URL. Change to use `env.SITE_URL + '/scout/r.html?f='`.
+
+---
+
+## Risks
+
+1. **No prod D1 yet.** Until step 1-2 are done, any route that touches D1 returns null or skips silently. Billing, leads, customers, errors, link tracking all depend on D1.
+
+2. **Prod cron runs full schedule.** First deploy will trigger news generation, digest, creators, rank, expire cycles immediately on the next 30-min mark. If no firms exist in prod KV, these are no-ops, but monitor the first few runs.
+
+3. **CORS is `Access-Control-Allow-Origin: *`.** Any website can call the API. Auth is session-token-based, so this is acceptable but worth noting.
+
+4. **No rate limiting.** The worker has no request rate limiting beyond cost caps. Monitor for abuse after launch.
+
+5. **Morning email deduplication.** Dedupe keys are stored in KV with TTLs. Prod KV is empty — no risk of false deduplication, but the first morning email run will generate for all paid firms simultaneously.

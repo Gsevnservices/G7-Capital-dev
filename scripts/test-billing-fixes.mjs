@@ -239,6 +239,47 @@ try {
     await ctx.close();
   }
   await browser3.close();
+  console.log('');
+
+  /* ── Test 4: Invalid token (401) → redirects to login with next= ── */
+  console.log('--- Test 4: Invalid token → login redirect ---');
+  const browser4 = await chromium.launch({ headless: true });
+  for (const pg of PAGES) {
+    const ctx = await browser4.newContext();
+    const page = await ctx.newPage();
+
+    await page.goto(DEV_SITE + '/' + pg.path, { waitUntil: 'commit' });
+    /* Set an invalid token — server will return 401 */
+    await page.evaluate(() => {
+      localStorage.setItem('g7_session_token', 'invalid_expired_token_12345');
+      localStorage.setItem('g7_session_firm', 'FAKE999');
+    });
+    await page.reload({ waitUntil: 'commit' });
+
+    /* Wait for the redirect to login.html */
+    try {
+      await page.waitForURL('**/login.html**', { timeout: 15000 });
+      const url = page.url();
+      const hasNext = url.includes('next=scout/' + pg.name);
+      /* Check both the page name in the path and the next param format */
+      const nextParam = new URL(url).searchParams.get('next') || '';
+      const correctNext = nextParam.includes('scout/');
+      if (correctNext) pass(pg.name + ': redirected to login with next=' + nextParam);
+      else fail(pg.name + ': redirected to login but next param wrong: ' + url);
+    } catch (e) {
+      /* Did not redirect — check what happened */
+      const finalUrl = page.url();
+      const text = await getVisibleText(page).catch(() => '');
+      if (finalUrl.includes('login.html')) {
+        pass(pg.name + ': redirected to login');
+      } else {
+        fail(pg.name + ': did not redirect to login. URL: ' + finalUrl + ' Text: ' + text.slice(0, 200));
+      }
+    }
+
+    await ctx.close();
+  }
+  await browser4.close();
 
 } finally {
   for (const f of firmsToDelete) { await softDelete(f); }

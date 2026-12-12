@@ -1480,6 +1480,10 @@ window.addEventListener('DOMContentLoaded', async function() {
 
   /* Billing check early — decides what to show before making body visible */
   var _billing = await scoutCheckBilling();
+  if (_billing.expired) {
+    window.location.href = '../login.html?product=scout&next=scout/result.html';
+    return;
+  }
   if (_billing.error) {
     var _errEl = document.getElementById('tab1Content');
     if (_errEl) {

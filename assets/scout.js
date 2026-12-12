@@ -2378,7 +2378,9 @@ async function scoutCheckBilling() {
       }
       /* 5xx — retry */
       if (r.status >= 500) continue;
-      /* 4xx — not retryable, treat as no billing */
+      /* 401 — session expired or invalid, redirect to login */
+      if (r.status === 401) return { isPaid: false, status: 'none', plan: 'free', expired: true };
+      /* Other 4xx — not retryable, treat as no billing */
       _billingCache = { isPaid: false, status: 'none', plan: 'free' };
       return _billingCache;
     } catch (e) {

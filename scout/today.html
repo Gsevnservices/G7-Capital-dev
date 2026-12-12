@@ -296,6 +296,10 @@ window.addEventListener('DOMContentLoaded', async function() {
 
   /* Billing gate — shared check before loading page content */
   var _billing = await scoutCheckBilling();
+  if (_billing.expired) {
+    window.location.href = '../login.html?product=scout&next=scout/today.html';
+    return;
+  }
   if (_billing.error) {
     var _lsSec = document.getElementById('leadsSection');
     if (_lsSec) _lsSec.style.display = '';
