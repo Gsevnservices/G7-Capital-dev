@@ -227,6 +227,11 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 - Morning email now sends BEFORE news/move build (both dev and prod cron paths). This prevents slow AI calls or cron timeouts from blocking the email.
 - Per-run cron reports stored as `cron:run:<startedAt>` with 3-day TTL for debugging.
 
+**Fixed (13 Dec 2026):**
+- **Scalable two-phase morning pipeline.** Cron now splits into PREPARE (news + Scout's Move built in 4 pre-email slots, hash-distributed) and SEND (leads + emails at the firm's configured time). 20s wall-time budget per invocation with pending continuation — no firm is ever skipped. Per-firm step reports in `cron:report:{day}:{firm}` (3-day TTL). Tested with 15 firms: all got prep (news=ok, move=ok) and send completed with moveMissing=false.
+- New admin routes: `POST /admin/cron/simulate` (runs pipeline for a simulated IST slot), `POST /admin/cron/report` (reads per-firm step reports).
+- Account is on **Workers Free plan**, not Paid. `limits.cpu_ms` not available. Pipeline uses wall-time budgeting instead.
+
 ---
 
 ## Risks
