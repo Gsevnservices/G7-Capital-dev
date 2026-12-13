@@ -229,8 +229,41 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 
 **Fixed (13 Dec 2026):**
 - **Scalable two-phase morning pipeline.** Cron now splits into PREPARE (news + Scout's Move built in 4 pre-email slots, hash-distributed) and SEND (leads + emails at the firm's configured time). 20s wall-time budget per invocation with pending continuation — no firm is ever skipped. Per-firm step reports in `cron:report:{day}:{firm}` (3-day TTL). Tested with 15 firms: all got prep (news=ok, move=ok) and send completed with moveMissing=false.
-- New admin routes: `POST /admin/cron/simulate` (runs pipeline for a simulated IST slot), `POST /admin/cron/report` (reads per-firm step reports).
+- New admin routes: `POST /admin/cron/simulate` (runs pipeline for a simulated IST slot, `force` flag clears dedupe keys), `POST /admin/cron/report` (reads per-firm step reports).
 - Account is on **Workers Free plan**, not Paid. `limits.cpu_ms` not available. Pipeline uses wall-time budgeting instead.
+
+**Fixed (14 Dec 2026):**
+- **Leads moved to prepare step.** Lead generation now runs alongside news + Scout's Move in 06:00–07:30 prep slots. The 08:00 send step is email-only (reads leads from prep). Falls back to running leads if prep was missed.
+- **CRON_BUDGET_MS env var.** Wall-time budget is now configurable via `CRON_BUDGET_MS` setting (default 20s). Set to 600000 after upgrading to Workers Paid.
+- **Resend 429 retry.** `sendEmail` now retries on HTTP 429 with `retry-after` header pause (min 1.5s, max 2 retries).
+- **late_send logging.** `_sendForFirm` logs `late_send` with minutes late when a firm's email is sent more than 30 min after its scheduled time.
+- **Prepare step tolerates missing market context.** News/move are skipped but leads still run when market context is absent (leads use the separate lead profile).
+- **simulate `force` optimised.** Only clears dedupe keys for the current slot's firms, not all firms.
+- **15-firm retest results (13 Dec 2026):** 5 Bengaluru, 5 Bareilly, 5 Lucknow. 13/15 firms got leads (5 each; 2 firms had 0 after type/competitor filtering — correct behaviour). **15/15 morning emails sent** to `delivered@resend.dev`. Emails confirmed by dedupe keys. Test hit Workers Free KV write limit (1,000/day) during mass setup — not a production concern.
+
+---
+
+## Plan requirements
+
+### Workers Paid plan required ($5/month)
+
+The Workers Free plan has these hard limits that block production use with more than 2-3 firms:
+- **1,000 KV writes/day** — exhausted during 15-firm test; production needs ~50-100 writes per firm per day
+- **1,000 subrequests per invocation** — leads + AI calls for 5+ firms exceed this
+- **100s HTTP timeout** — simulate route can't process more than 2-3 firms
+- **No `limits.cpu_ms`** — can't raise the 30s CPU time limit
+
+After upgrading, set `CRON_BUDGET_MS = 600000` (10 min) in Cloudflare dashboard.
+
+### Resend plan
+
+Free plan: 100 emails/day, 3,000/month. For N paying firms:
+- Morning email: 1 per firm per day = N/day
+- News email: 1 per firm per day = N/day
+- Weekly email: 1 per firm per week
+- Budget alerts, billing receipts: occasional
+
+**Sizing:** Up to 50 firms → Free plan is sufficient (100 emails/day handles 50 morning + 50 news). Beyond 50 firms → Resend Pro ($20/month, 50,000 emails/month).
 
 ---
 
@@ -245,3 +278,5 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 4. **No rate limiting.** The worker has no request rate limiting beyond cost caps. Monitor for abuse after launch.
 
 5. **Morning email deduplication.** Dedupe keys are stored in KV with TTLs. Prod KV is empty — no risk of false deduplication, but the first morning email run will generate for all paid firms simultaneously.
+
+6. **Workers Free plan limits.** See "Plan requirements" above. Must upgrade before launch.
