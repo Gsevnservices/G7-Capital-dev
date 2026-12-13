@@ -7559,6 +7559,181 @@ export {
   TRUSTED_NEWS_DOMAINS, BLOCKED_SEARCH_DOMAINS, COST_TABLE, NEWS_CATS, INDUSTRIES, FEED_CATS
 };
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// Scalable Morning Pipeline — Helper Functions
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/* prepSlotFor — hash a firmCode to one of 4 half-hour prep slots
+   before that firm's emailTime.  E.g. emailTime "08:00" →
+   slots ["06:00","06:30","07:00","07:30"]. */
+function _prepSlotFor(firmCode, emailTime) {
+  var PREP_SLOTS = 4;
+  var parts = emailTime.split(':');
+  var emailMin = parseInt(parts[0], 10) * 60 + parseInt(parts[1], 10);
+  var slots = [];
+  for (var i = PREP_SLOTS; i >= 1; i--) {
+    var t = emailMin - i * 30;
+    if (t < 0) t += 1440;
+    var sh = Math.floor(t / 60);
+    var sm = t % 60;
+    slots.push(String(sh).padStart(2, '0') + ':' + String(sm).padStart(2, '0'));
+  }
+  var hash = 0;
+  for (var c = 0; c < firmCode.length; c++) hash += firmCode.charCodeAt(c);
+  return slots[hash % PREP_SLOTS];
+}
+
+/* slotToMinutes — "08:30" → 510 */
+function _slotToMinutes(slot) {
+  var p = slot.split(':');
+  return parseInt(p[0], 10) * 60 + parseInt(p[1], 10);
+}
+
+/* collectActiveFirms — iterate a KV prefix, skip deleted/no-billing,
+   return [{ firmCode, emailTime, emailOn }].  Prefix is 'scout:leadprofile:'
+   for dev, 'market:ctx:' for prod. */
+async function _collectActiveFirms(env, prefix) {
+  var firms = [];
+  var cursor;
+  do {
+    var pg = await env.G7_KV.list({ prefix: prefix, cursor: cursor });
+    for (var k of pg.keys) {
+      if (k.name.indexOf(':src:') !== -1) continue;
+      var fc = k.name.slice(prefix.length);
+      if (!fc) continue;
+      var u = await env.G7_KV.get('auth:users:' + fc, 'json');
+      if (u && u.deleted_at) continue;
+      var active = await isBillingActive(env, fc);
+      if (!active) continue;
+      var mePref = await getFirmSetting(env, fc, 'morningEmail');
+      if (!mePref) mePref = { on: true, time: '08:00' };
+      firms.push({ firmCode: fc, emailTime: mePref.time || '08:00', emailOn: mePref.on !== false });
+    }
+    cursor = pg.list_complete ? undefined : pg.cursor;
+  } while (cursor);
+  return firms;
+}
+
+/* prepareForFirm — build news + Scout's Move, store in prep:{firm}:{day} */
+async function _prepareForFirm(env, firmCode, day, currentSlot) {
+  var pt0 = Date.now();
+  var result = { newsStatus: 'skipped', moveStatus: 'skipped', news: null, move: null };
+  var cost = newCostAccum();
+
+  var saved = await getMarketContext(env, firmCode);
+  if (!saved || !saved.context) {
+    result.newsStatus = 'no_context';
+    result.totalMs = Date.now() - pt0;
+    await kvPut(env, 'prep:' + firmCode + ':' + day, JSON.stringify(result), { expirationTtl: 172800 });
+    return result;
+  }
+
+  /* News */
+  var user = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
+  var newsPrefs;
+  try { newsPrefs = await resolveNewsPrefs(env, firmCode, user.newsPrefs); } catch (e) { newsPrefs = user.newsPrefs || []; }
+  var nt0 = Date.now();
+  try {
+    result.news = await buildDailyNews(env, firmCode, day, saved.context, saved.city || '', newsPrefs, cost);
+    result.newsStatus = 'ok';
+  } catch (e) {
+    result.newsStatus = 'error';
+    console.log(JSON.stringify({ prepNewsError: firmCode, error: String(e && e.message || e).slice(0, 200) }));
+  }
+  result.newsMs = Date.now() - nt0;
+
+  /* Scout's Move */
+  var st = await loadScoutState(env, firmCode);
+  var mt0 = Date.now();
+  try {
+    result.move = await generateScoutMove(env, firmCode, day, saved.context, result.news, st, false, cost);
+    result.moveStatus = 'ok';
+  } catch (e) {
+    result.moveStatus = 'error';
+    console.log(JSON.stringify({ prepMoveError: firmCode, error: String(e && e.message || e).slice(0, 200) }));
+  }
+  result.moveMs = Date.now() - mt0;
+
+  try { await flushCost(env, day, firmCode, cost); } catch (e) {}
+
+  result.preparedAt = new Date().toISOString();
+  result.totalMs = Date.now() - pt0;
+  await kvPut(env, 'prep:' + firmCode + ':' + day, JSON.stringify(result), { expirationTtl: 172800 });
+
+  /* Per-firm report */
+  var rKey = 'cron:report:' + day + ':' + firmCode;
+  var existing = await env.G7_KV.get(rKey, 'json') || { firm: firmCode, day: day };
+  existing.prep = { slot: currentSlot, startedAt: new Date(pt0).toISOString(), newsMs: result.newsMs, newsStatus: result.newsStatus, moveMs: result.moveMs, moveStatus: result.moveStatus, totalMs: result.totalMs };
+  await kvPut(env, rKey, JSON.stringify(existing), { expirationTtl: 259200 });
+
+  return result;
+}
+
+/* sendForFirm — leads + morning email (with pre-built move) + news email */
+async function _sendForFirm(env, firmCode, day, sendOpts) {
+  var st0 = Date.now();
+  var dryRun = !!(sendOpts && sendOpts.dryRun);
+  var result = {};
+
+  /* 1. Leads */
+  var lt0 = Date.now();
+  var lCost = newCostAccum();
+  try {
+    var lResult = await runLeadsForFirm(env, firmCode, day, lCost, { scheduled: true });
+    await flushCost(env, day, firmCode, lCost);
+    result.leadsStatus = lResult.status;
+    result.leadsFound = lResult.found || 0;
+    if (lResult.reason) result.leadsReason = lResult.reason;
+  } catch (e) {
+    await flushCost(env, day, firmCode, lCost);
+    result.leadsStatus = 'error';
+    result.leadsError = String(e.message || e).slice(0, 200);
+  }
+  result.leadsMs = Date.now() - lt0;
+
+  /* 2. Load prep (move) */
+  var prep = await env.G7_KV.get('prep:' + firmCode + ':' + day, 'json');
+  var move = (prep && prep.move) || null;
+  result.moveMissing = !move;
+  if (!move) console.log(JSON.stringify({ move_missing: firmCode, day: day }));
+
+  /* 3. Morning email */
+  var met0 = Date.now();
+  try {
+    var meResult = await sendMorningLeadsEmail(env, firmCode, day, { move: move, dryRun: dryRun });
+    result.morningEmailStatus = meResult.status;
+    result.morningEmailResendId = meResult.resendId || null;
+    if (meResult.leadCount != null) result.leadCount = meResult.leadCount;
+    if (meResult.followUpCount != null) result.followUpCount = meResult.followUpCount;
+  } catch (e) {
+    result.morningEmailStatus = 'error';
+    result.morningEmailError = String(e.message || e).slice(0, 200);
+  }
+  result.morningEmailMs = Date.now() - met0;
+
+  /* 4. News email */
+  var net0 = Date.now();
+  try {
+    var neResult = await sendNewsEmail(env, firmCode, day);
+    result.newsEmailStatus = neResult.status;
+    result.newsEmailResendId = neResult.resendId || null;
+  } catch (e) {
+    result.newsEmailStatus = 'error';
+    result.newsEmailError = String(e.message || e).slice(0, 200);
+  }
+  result.newsEmailMs = Date.now() - net0;
+
+  result.totalMs = Date.now() - st0;
+
+  /* Per-firm report */
+  var rKey = 'cron:report:' + day + ':' + firmCode;
+  var existing = await env.G7_KV.get(rKey, 'json') || { firm: firmCode, day: day };
+  existing.send = result;
+  await kvPut(env, rKey, JSON.stringify(existing), { expirationTtl: 259200 });
+
+  return result;
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // MAIN HANDLER
 // ─────────────────────────────────────────────────────────────────────────────
@@ -8598,6 +8773,102 @@ export default {
       } catch (e) {
         return jsonResponse({ error: 'run_failed', detail: String(e.message || '').slice(0, 300) }, 500);
       }
+    }
+
+    // ── POST /admin/cron/simulate ──────────────────────────────────────────
+    // Runs the cron pipeline for a simulated IST time slot.
+    // Body: { adminPassword, istTime: "08:00", phase?: "prepare"|"send"|"both",
+    //         wallBudget?: ms, dryRun?: bool }
+    if (request.method === 'POST' && path === '/admin/cron/simulate') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
+      if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
+        return jsonResponse({ error: 'Invalid admin password' }, 403);
+      }
+      var simSlot = String(body.istTime || '').trim();
+      if (!/^\d{2}:\d{2}$/.test(simSlot)) return jsonResponse({ error: 'istTime must be HH:MM' }, 400);
+      var simPhase = body.phase || 'both';
+      var simDryRun = !!body.dryRun;
+      var ist = new Date(Date.now() + 5.5 * 3600 * 1000);
+      var simDay = ist.toISOString().slice(0, 10);
+      var SIM_BUDGET = body.wallBudget || 120000;
+      var simT0 = Date.now();
+      var simReport = { day: simDay, simSlot: simSlot, phase: simPhase, dryRun: simDryRun, firms: [] };
+
+      /* Collect active firms */
+      var simFirms = await _collectActiveFirms(env, 'scout:leadprofile:');
+      simReport.totalFirms = simFirms.length;
+
+      if (simPhase === 'prepare' || simPhase === 'both') {
+        var toPrepare = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
+        for (var spi = 0; spi < toPrepare.length; spi++) {
+          if (Date.now() - simT0 > SIM_BUDGET) { simReport.budgetExceeded = true; break; }
+          var spFirm = toPrepare[spi].firmCode;
+          if (await env.G7_KV.get('prep:' + spFirm + ':' + simDay)) {
+            simReport.firms.push({ firm: spFirm, action: 'prep_skipped' });
+            continue;
+          }
+          try {
+            var spR = await _prepareForFirm(env, spFirm, simDay, simSlot);
+            simReport.firms.push({ firm: spFirm, action: 'prepared', totalMs: spR.totalMs, newsStatus: spR.newsStatus, moveStatus: spR.moveStatus, newsMs: spR.newsMs, moveMs: spR.moveMs });
+          } catch (e) {
+            simReport.firms.push({ firm: spFirm, action: 'prep_error', error: String(e.message || e).slice(0, 200) });
+          }
+        }
+      }
+
+      if (simPhase === 'send' || simPhase === 'both') {
+        var toSend = simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
+        for (var ssi = 0; ssi < toSend.length; ssi++) {
+          if (Date.now() - simT0 > SIM_BUDGET) { simReport.budgetExceeded = true; break; }
+          var ssFirm = toSend[ssi].firmCode;
+          try {
+            var ssR = await _sendForFirm(env, ssFirm, simDay, { dryRun: simDryRun });
+            simReport.firms.push({ firm: ssFirm, action: 'sent', totalMs: ssR.totalMs, leadsStatus: ssR.leadsStatus, leadsFound: ssR.leadsFound, morningEmailStatus: ssR.morningEmailStatus, newsEmailStatus: ssR.newsEmailStatus, moveMissing: ssR.moveMissing, leadsMs: ssR.leadsMs, morningEmailMs: ssR.morningEmailMs, newsEmailMs: ssR.newsEmailMs });
+          } catch (e) {
+            simReport.firms.push({ firm: ssFirm, action: 'send_error', error: String(e.message || e).slice(0, 200) });
+          }
+        }
+      }
+
+      simReport.wallMs = Date.now() - simT0;
+      return jsonResponse(simReport);
+    }
+
+    // ── POST /admin/cron/report ─────────────────────────────────────────────
+    // Returns per-firm cron reports for a given day.
+    // Body: { adminPassword, day: "2026-12-13", firmCode?: "ABC123" }
+    if (request.method === 'POST' && path === '/admin/cron/report') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
+      if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
+        return jsonResponse({ error: 'Invalid admin password' }, 403);
+      }
+      var rDay = String(body.day || '').trim();
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(rDay)) return jsonResponse({ error: 'day must be YYYY-MM-DD' }, 400);
+
+      if (body.firmCode) {
+        /* Single firm report */
+        var rKey = 'cron:report:' + rDay + ':' + String(body.firmCode).toUpperCase().trim();
+        var rData = await env.G7_KV.get(rKey, 'json');
+        return jsonResponse(rData || { error: 'not_found' });
+      }
+
+      /* All firms for the day: scan cron:report:{day}: prefix */
+      var rReports = [];
+      var rPrefix = 'cron:report:' + rDay + ':';
+      var rCursor;
+      do {
+        var rPage = await env.G7_KV.list({ prefix: rPrefix, cursor: rCursor });
+        for (var rk of rPage.keys) {
+          var rVal = await env.G7_KV.get(rk.name, 'json');
+          if (rVal) rReports.push(rVal);
+        }
+        rCursor = rPage.list_complete ? undefined : rPage.cursor;
+      } while (rCursor);
+      return jsonResponse({ day: rDay, count: rReports.length, reports: rReports });
     }
 
     // POST /admin/regen-move — { adminPassword, firmCode }
@@ -13720,103 +13991,161 @@ export default {
     report.state = 'running';
     await kvPut(env,'cron:last', JSON.stringify(report), { expirationTtl: 7 * 86400 });
 
-    /* ── DEV-ONLY: email-only cron ──
-       On dev, skip news, digest, creators, rank, expire, error digest.
-       Only run: lead generation + morning email + weekly email
-       for firms whose morningEmail is on. No time-of-day gate. */
+    /* ── DEV-ONLY: two-phase scalable morning pipeline ──
+       PREPARE (pre-email slots): build news + Scout's Move, store as prep.
+       SEND (at firm's email time): leads + morning email + news email.
+       20s wall-time budget — unfinished firms saved as pending for next run.
+       Catch-up: firms past their email time with no morning email get processed. */
     if (env.ENVIRONMENT === 'dev') {
-      var _devMeSlot = String(ist.getHours()).padStart(2, '0') + ':' + (ist.getMinutes() < 30 ? '00' : '30');
-      var _devLeadReport = [];
-      var _devMeReport = [];
-      var _devWeReport = [];
-      var _devCursor;
-      do {
-        var _devPage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: _devCursor });
-        for (var _dk of _devPage.keys) {
-          if (_dk.name.indexOf(':src:') !== -1) continue;
-          var _dFirm = _dk.name.slice('scout:leadprofile:'.length);
-          if (!_dFirm) continue;
-          /* Skip soft-deleted firms */
-          var _dDelUser = await env.G7_KV.get('auth:users:' + _dFirm, 'json');
-          if (_dDelUser && _dDelUser.deleted_at) { _devLeadReport.push({ firm: _dFirm, status: 'deleted' }); continue; }
-          /* Billing gate — skip leads, emails, cron for firms without active billing */
-          var _dBillingActive = await isBillingActive(env, _dFirm);
-          if (!_dBillingActive) {
-            _devLeadReport.push({ firm: _dFirm, status: 'no_billing' });
-            _devMeReport.push({ firm: _dFirm, status: 'no_billing' });
-            _devWeReport.push({ firm: _dFirm, status: 'no_billing' });
-            continue;
-          }
-          /* Weekly email runs for every firm (has its own ISO-week dedupe).
-             Moved outside the slot-match gate so firms with non-matching
-             morningEmail.time still get their weekly email. */
+      var _devSlot = String(ist.getHours()).padStart(2, '0') + ':' + (ist.getMinutes() < 30 ? '00' : '30');
+      var WALL_BUDGET = 20000;
+      var _t0 = Date.now();
+      report.slot = _devSlot;
+      report.devOnly = true;
+      report.phases = {};
+
+      /* ── STEP 0: Resume pending from previous invocations ── */
+      var _pending = await env.G7_KV.get('cron:pending:' + day, 'json');
+      var _pendingReport = { processed: 0, remaining: 0 };
+      if (_pending && _pending.firms && _pending.firms.length > 0) {
+        var _pendRemaining = [];
+        for (var _pi = 0; _pi < _pending.firms.length; _pi++) {
+          if (Date.now() - _t0 > WALL_BUDGET) { _pendRemaining = _pending.firms.slice(_pi); break; }
+          var _pFirm = _pending.firms[_pi];
           try {
-            var _dWeResult = await sendWeeklyEmail(env, _dFirm, {});
-            _devWeReport.push({ firm: _dFirm, status: _dWeResult.status, resendId: _dWeResult.resendId || null });
-          } catch (e) {
-            _devWeReport.push({ firm: _dFirm, status: 'error', error: String(e.message || e).slice(0, 200) });
-          }
-          /* Check morningEmail is on and slot matches — only for leads + morning email */
-          var _dMePref = await getFirmSetting(env, _dFirm, 'morningEmail');
-          if (!_dMePref) _dMePref = { on: true, time: '08:00' };
-          if (!_dMePref.on) { _devMeReport.push({ firm: _dFirm, status: 'email_off' }); continue; }
-          if (_dMePref.time !== _devMeSlot) { _devMeReport.push({ firm: _dFirm, status: 'not_this_slot', slot: _dMePref.time, cronSlot: _devMeSlot }); continue; }
-          /* Lead generation (needed for morning email content) */
-          var _dlt0 = Date.now();
-          var _dlCost = newCostAccum();
-          try {
-            var _dlResult = await runLeadsForFirm(env, _dFirm, day, _dlCost, { scheduled: true });
-            await flushCost(env, day, _dFirm, _dlCost);
-            var _dlEntry = { firm: _dFirm, status: _dlResult.status, found: _dlResult.found || 0, ms: Date.now() - _dlt0 };
-            if (_dlResult.reason) _dlEntry.reason = _dlResult.reason;
-            _devLeadReport.push(_dlEntry);
-          } catch (e) {
-            await flushCost(env, day, _dFirm, _dlCost);
-            _devLeadReport.push({ firm: _dFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _dlt0 });
-          }
-          /* ── Morning email FIRST (leads + follow-ups, no move yet) ──
-             Send before news/move so the email is never blocked by slow AI calls
-             or cron timeouts. */
-          try {
-            var _dMeResult = await sendMorningLeadsEmail(env, _dFirm, day, {});
-            _devMeReport.push({ firm: _dFirm, status: _dMeResult.status, leadCount: _dMeResult.leadCount, followUpCount: _dMeResult.followUpCount, sections: _dMeResult.sections, resendId: _dMeResult.resendId || null });
-          } catch (e) {
-            _devMeReport.push({ firm: _dFirm, status: 'error', error: String(e.message || e).slice(0, 200) });
-          }
-          /* ── News build + Scout's Move (after email, so timeouts don't block it) ── */
-          var _dNews = null, _dMove = null, _dNewsStatus = 'skipped';
-          var _dSaved = await getMarketContext(env, _dFirm);
-          if (_dSaved && _dSaved.context) {
-            var _dNewsCost = newCostAccum();
-            var _dUser2 = await env.G7_KV.get('auth:users:' + _dFirm, 'json') || {};
-            var _dNewsPrefs;
-            try { _dNewsPrefs = await resolveNewsPrefs(env, _dFirm, _dUser2.newsPrefs); } catch (e) { _dNewsPrefs = _dUser2.newsPrefs || []; }
-            try {
-              _dNews = await buildDailyNews(env, _dFirm, day, _dSaved.context, _dSaved.city || '', _dNewsPrefs, _dNewsCost);
-            } catch (e) {
-              console.log(JSON.stringify({ devNewsError: _dFirm, error: String(e && e.message || e).slice(0, 200) }));
+            if (_pending.phase === 'prepare') {
+              var _ppResult = await _prepareForFirm(env, _pFirm, day, _devSlot);
+              report.firms.push({ firm: _pFirm, action: 'prepared_pending', ms: _ppResult.totalMs });
+            } else {
+              var _psResult = await _sendForFirm(env, _pFirm, day, {});
+              report.firms.push({ firm: _pFirm, action: 'sent_pending', ms: _psResult.totalMs });
             }
-            var _dSt = await loadScoutState(env, _dFirm);
-            try {
-              _dMove = await generateScoutMove(env, _dFirm, day, _dSaved.context, _dNews, _dSt, false, _dNewsCost);
-            } catch (e) {
-              console.log(JSON.stringify({ devMoveError: _dFirm, error: String(e && e.message || e).slice(0, 200) }));
-            }
-            try { await flushCost(env, day, _dFirm, _dNewsCost); } catch (e) {}
+            _pendingReport.processed++;
+          } catch (e) {
+            report.firms.push({ firm: _pFirm, action: 'error_pending', error: String(e.message || e).slice(0, 200) });
+            _pendingReport.processed++;
           }
-          /* ── News email ── */
-          if (_dNews) {
-            try { var _dNR = await sendNewsEmail(env, _dFirm, day); _dNewsStatus = _dNR.status; } catch (e) { _dNewsStatus = 'error:' + String(e.message || e).slice(0, 100); }
-          } else { _dNewsStatus = 'no_news'; }
-          _devMeReport.push({ firm: _dFirm, type: 'news', news: _dNewsStatus, move: _dMove ? 'ok' : 'none' });
         }
-        _devCursor = _devPage.list_complete ? undefined : _devPage.cursor;
-      } while (_devCursor);
-      /* ── Billing cron: expire + past_due → expired + yearly reminder ── */
+        if (_pendRemaining.length > 0) {
+          await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: _pending.phase, firms: _pendRemaining, createdAt: new Date().toISOString(), fromSlot: _devSlot }), { expirationTtl: 86400 });
+          _pendingReport.remaining = _pendRemaining.length;
+        } else {
+          try { await env.G7_KV.delete('cron:pending:' + day); } catch (e) {}
+        }
+      }
+      report.phases.pending_catchup = _pendingReport;
+
+      /* ── STEP 1: Collect all active firms ── */
+      var _allFirms = await _collectActiveFirms(env, 'scout:leadprofile:');
+
+      /* ── STEP 2: Weekly email (unconditional, every firm, own dedupe) ── */
+      var _devWeReport = [];
+      for (var _wi = 0; _wi < _allFirms.length; _wi++) {
+        if (Date.now() - _t0 > WALL_BUDGET) break;
+        var _wFirm = _allFirms[_wi].firmCode;
+        try {
+          var _wResult = await sendWeeklyEmail(env, _wFirm, {});
+          _devWeReport.push({ firm: _wFirm, status: _wResult.status, resendId: _wResult.resendId || null });
+        } catch (e) {
+          _devWeReport.push({ firm: _wFirm, status: 'error', error: String(e.message || e).slice(0, 200) });
+        }
+      }
+      report.weeklyEmail = _devWeReport;
+
+      /* ── STEP 3: PREPARE phase — news + move for firms whose prep slot = now ── */
+      var _prepReport = { processed: 0, skipped: 0, errors: 0, remaining: 0 };
+      var _firmsToPrepare = _allFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === _devSlot; });
+      /* Also catch missed preps: prep slot < current slot < emailTime and no prep key */
+      for (var _mi = 0; _mi < _allFirms.length; _mi++) {
+        var _mf = _allFirms[_mi];
+        var _mfPrepSlot = _prepSlotFor(_mf.firmCode, _mf.emailTime);
+        if (_slotToMinutes(_mfPrepSlot) < _slotToMinutes(_devSlot) && _slotToMinutes(_devSlot) < _slotToMinutes(_mf.emailTime)) {
+          if (!_firmsToPrepare.some(function(f) { return f.firmCode === _mf.firmCode; })) {
+            _firmsToPrepare.push(_mf);
+          }
+        }
+      }
+      var _prepPending = [];
+      for (var _pri = 0; _pri < _firmsToPrepare.length; _pri++) {
+        if (Date.now() - _t0 > WALL_BUDGET) { _prepPending = _firmsToPrepare.slice(_pri).map(function(f) { return f.firmCode; }); break; }
+        var _prFirm = _firmsToPrepare[_pri].firmCode;
+        /* Skip if already prepared */
+        if (await env.G7_KV.get('prep:' + _prFirm + ':' + day)) { _prepReport.skipped++; report.firms.push({ firm: _prFirm, action: 'prep_skipped' }); continue; }
+        try {
+          var _prResult = await _prepareForFirm(env, _prFirm, day, _devSlot);
+          _prepReport.processed++;
+          report.firms.push({ firm: _prFirm, action: 'prepared', ms: _prResult.totalMs, newsStatus: _prResult.newsStatus, moveStatus: _prResult.moveStatus });
+        } catch (e) {
+          _prepReport.errors++;
+          report.firms.push({ firm: _prFirm, action: 'prep_error', error: String(e.message || e).slice(0, 200) });
+        }
+      }
+      if (_prepPending.length > 0) {
+        await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'prepare', firms: _prepPending, createdAt: new Date().toISOString(), fromSlot: _devSlot }), { expirationTtl: 86400 });
+        _prepReport.remaining = _prepPending.length;
+      }
+      report.phases.prepare = _prepReport;
+
+      /* ── STEP 4: SEND phase — leads + emails for firms whose emailTime = slot ── */
+      var _sendReport = { processed: 0, skipped: 0, errors: 0, remaining: 0 };
+      var _firmsToSend = _allFirms.filter(function(f) { return f.emailOn && f.emailTime === _devSlot; });
+      var _sendPending = [];
+      for (var _si = 0; _si < _firmsToSend.length; _si++) {
+        if (Date.now() - _t0 > WALL_BUDGET) { _sendPending = _firmsToSend.slice(_si).map(function(f) { return f.firmCode; }); break; }
+        var _sFirm = _firmsToSend[_si].firmCode;
+        try {
+          var _sResult = await _sendForFirm(env, _sFirm, day, {});
+          _sendReport.processed++;
+          report.firms.push({ firm: _sFirm, action: 'sent', ms: _sResult.totalMs, leadsFound: _sResult.leadsFound, morningEmail: _sResult.morningEmailStatus, newsEmail: _sResult.newsEmailStatus, moveMissing: _sResult.moveMissing });
+        } catch (e) {
+          _sendReport.errors++;
+          report.firms.push({ firm: _sFirm, action: 'send_error', error: String(e.message || e).slice(0, 200) });
+        }
+      }
+      if (_sendPending.length > 0) {
+        await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'send', firms: _sendPending, createdAt: new Date().toISOString(), fromSlot: _devSlot }), { expirationTtl: 86400 });
+        _sendReport.remaining = _sendPending.length;
+      }
+      report.phases.send = _sendReport;
+
+      /* ── STEP 5: Catch-up — firms past their emailTime with no morning email sent ── */
+      var _catchupReport = { processed: 0, remaining: 0 };
+      var _catchupFirms = [];
+      for (var _cui = 0; _cui < _allFirms.length; _cui++) {
+        var _cf = _allFirms[_cui];
+        if (!_cf.emailOn) continue;
+        if (_slotToMinutes(_cf.emailTime) >= _slotToMinutes(_devSlot)) continue;
+        /* Already sent today? Check dedupe key */
+        if (await env.G7_KV.get('email:morning:' + _cf.firmCode + ':' + day)) continue;
+        _catchupFirms.push(_cf);
+      }
+      var _catchupPending = [];
+      for (var _cci = 0; _cci < _catchupFirms.length; _cci++) {
+        if (Date.now() - _t0 > WALL_BUDGET) { _catchupPending = _catchupFirms.slice(_cci).map(function(f) { return f.firmCode; }); break; }
+        var _ccFirm = _catchupFirms[_cci].firmCode;
+        try {
+          /* Prep if missing */
+          if (!await env.G7_KV.get('prep:' + _ccFirm + ':' + day)) {
+            await _prepareForFirm(env, _ccFirm, day, _devSlot);
+          }
+          var _ccResult = await _sendForFirm(env, _ccFirm, day, {});
+          _catchupReport.processed++;
+          report.firms.push({ firm: _ccFirm, action: 'catchup', ms: _ccResult.totalMs, moveMissing: _ccResult.moveMissing });
+        } catch (e) {
+          report.firms.push({ firm: _ccFirm, action: 'catchup_error', error: String(e.message || e).slice(0, 200) });
+          _catchupReport.processed++;
+        }
+      }
+      if (_catchupPending.length > 0) {
+        await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'send', firms: _catchupPending, createdAt: new Date().toISOString(), fromSlot: _devSlot }), { expirationTtl: 86400 });
+        _catchupReport.remaining = _catchupPending.length;
+      }
+      report.phases.catchup = _catchupReport;
+
+      /* ── STEP 6: Billing cron (unchanged) ── */
       var _billingCron = [];
       if (env.DB) {
         try {
-          /* 1. Expire yearly plans past their end date */
           var _expRows = await env.DB.prepare(
             "SELECT firm_code, current_period_end FROM billing WHERE plan = 'yearly' AND status = 'active' AND current_period_end < datetime('now')"
           ).all();
@@ -13826,8 +14155,6 @@ export default {
             await logBillingEvent(env, 'cron_expire_' + _exr.firm_code + '_' + Date.now(), 'cron.yearly_expired', _exr.firm_code, {});
             _billingCron.push({ firm: _exr.firm_code, action: 'yearly_expired' });
           }
-
-          /* 1b. Active monthly/yearly with period ended >3 days ago → expired (stale rows) */
           var _staleRows = await env.DB.prepare(
             "SELECT firm_code, current_period_end FROM billing WHERE status = 'active' AND current_period_end IS NOT NULL AND current_period_end < datetime('now', '-3 days')"
           ).all();
@@ -13837,8 +14164,6 @@ export default {
             await logBillingEvent(env, 'cron_stale_expire_' + _str.firm_code + '_' + Date.now(), 'cron.active_stale_expired', _str.firm_code, { period_end: _str.current_period_end });
             _billingCron.push({ firm: _str.firm_code, action: 'active_stale_expired', period_end: _str.current_period_end });
           }
-
-          /* 2. Move past_due to expired after 3 days */
           var _pdRows = await env.DB.prepare(
             "SELECT firm_code, updated_at FROM billing WHERE status = 'past_due' AND updated_at < datetime('now', '-3 days')"
           ).all();
@@ -13848,8 +14173,6 @@ export default {
             await logBillingEvent(env, 'cron_pastdue_expire_' + _pdr.firm_code + '_' + Date.now(), 'cron.pastdue_expired', _pdr.firm_code, {});
             _billingCron.push({ firm: _pdr.firm_code, action: 'pastdue_expired' });
           }
-
-          /* 3. Send reminder 3 days before yearly plan ends */
           var _remRows = await env.DB.prepare(
             "SELECT firm_code, current_period_end FROM billing WHERE plan = 'yearly' AND status = 'active' AND current_period_end BETWEEN datetime('now', '+2 days') AND datetime('now', '+4 days')"
           ).all();
@@ -13876,8 +14199,6 @@ export default {
             }
             _billingCron.push({ firm: _remr.firm_code, action: 'yearly_reminder_sent' });
           }
-
-          /* 4. Cancelled subscriptions past period end → expired */
           var _canRows = await env.DB.prepare(
             "SELECT firm_code FROM billing WHERE status = 'cancelled' AND cancel_at_period_end = 1 AND current_period_end < datetime('now')"
           ).all();
@@ -13893,7 +14214,7 @@ export default {
       }
       report.billingCron = _billingCron;
 
-      /* ── Free-nudge emails: 2+ days after free analysis, still free ── */
+      /* ── Free-nudge emails (unchanged) ── */
       var _nudgeReport = [];
       try {
         var _nudgeCursor;
@@ -13902,22 +14223,17 @@ export default {
           for (var _nk of _nudgePage.keys) {
             var _nFirm = _nk.name.slice('scout:freelead:'.length);
             if (!_nFirm) continue;
-            /* Already sent? */
             var _nudgeDedup = 'email:freenudge:' + _nFirm;
             if (await env.G7_KV.get(_nudgeDedup)) { _nudgeReport.push({ firm: _nFirm, status: 'already_sent' }); continue; }
-            /* Still free? */
             var _nBActive = await isBillingActive(env, _nFirm);
             if (_nBActive) { _nudgeReport.push({ firm: _nFirm, status: 'paid' }); continue; }
-            /* Created 2+ days ago? */
             var _nPreview = await env.G7_KV.get('scout:freelead:' + _nFirm, 'json');
             if (!_nPreview || !_nPreview.createdAt) { _nudgeReport.push({ firm: _nFirm, status: 'no_data' }); continue; }
             var _nAgeMs = Date.now() - new Date(_nPreview.createdAt).getTime();
             if (_nAgeMs < 2 * 86400000) { _nudgeReport.push({ firm: _nFirm, status: 'too_soon', ageH: Math.round(_nAgeMs / 3600000) }); continue; }
-            /* Has email? */
             var _nUser = await env.G7_KV.get('auth:users:' + _nFirm, 'json');
             if (!_nUser || !_nUser.recoveryEmail) { _nudgeReport.push({ firm: _nFirm, status: 'no_email' }); continue; }
             if (_nUser.deleted_at) { _nudgeReport.push({ firm: _nFirm, status: 'deleted' }); continue; }
-            /* Build and send */
             var _nFirstName = (_nUser.contactName || '').split(' ')[0];
             var _nGroupName = (_nPreview.unlockedLead && _nPreview.unlockedLead.group) || (_nPreview.groups && _nPreview.groups[0]) || 'business';
             var _nMail = buildFreeNudgeEmail({
@@ -13936,18 +14252,14 @@ export default {
       }
       report.freeNudge = _nudgeReport;
 
-      report.leads = _devLeadReport;
-      report.morningEmail = _devMeReport;
-      report.weeklyEmail = _devWeReport;
-      report.devOnly = true;
-      report.slot = _devMeSlot;
-      report.state = 'done';
+      /* ── STEP 7: Write report ── */
+      report.wallMs = Date.now() - _t0;
+      report.state = (_prepReport.remaining > 0 || _sendReport.remaining > 0 || _catchupReport.remaining > 0) ? 'partial' : 'done';
       delete report.current;
       report.finishedAt = new Date().toISOString();
       console.log(JSON.stringify({ cron: report }));
       var _cronJson = JSON.stringify(report);
       await kvPut(env, 'cron:last', _cronJson, { expirationTtl: 7 * 86400 });
-      /* Per-run report kept 3 days for debugging */
       await kvPut(env, 'cron:run:' + report.startedAt, _cronJson, { expirationTtl: 3 * 86400 });
       return;
     }
@@ -14022,114 +14334,140 @@ export default {
     /* Flush shared-news cost under firm "SHARED". */
     try { await flushCost(env, day, 'SHARED', cost); } catch (e) {}
 
-    let cursor;
-    do {
-      const page = await env.G7_KV.list({ prefix: 'market:ctx:', cursor: cursor });
-      for (const k of page.keys) {
-        const firmCode = k.name.slice('market:ctx:'.length);
-        /* Skip soft-deleted firms */
-        var _mfDelUser = await env.G7_KV.get('auth:users:' + firmCode, 'json');
-        if (_mfDelUser && _mfDelUser.deleted_at) { report.firms.push({ firm: firmCode, status: 'deleted' }); continue; }
-        report.current = firmCode;
-        await kvPut(env,'cron:last', JSON.stringify(report), { expirationTtl: 7 * 86400 });
-        /* Billing gate — skip firms without active billing */
-        var _mfBilling = await isBillingActive(env, firmCode);
-        if (!_mfBilling) { report.firms.push({ firm: firmCode, status: 'no_billing' }); continue; }
-        const t0 = Date.now();
-        try {
-          const result = await runMorningForFirm(env, firmCode, day);
-          if (typeof result === 'string') {
-            report.firms.push({ firm: firmCode, status: result, ms: Date.now() - t0 });
-          } else {
-            report.firms.push({ firm: firmCode, status: result.status, cost: result.cost, ms: Date.now() - t0 });
-          }
-          await kvPut(env,'cron:last', JSON.stringify(report), { expirationTtl: 7 * 86400 });
-        } catch (e) {
-          report.firms.push({ firm: firmCode, status: 'error',
-            error: String((e && e.message) || e).slice(0, 300), ms: Date.now() - t0 });
-          await kvPut(env,'cron:last', JSON.stringify(report), { expirationTtl: 7 * 86400 });
-          try { await recordError(env, { source: 'worker', route: 'cron', firmCode: firmCode, kind: 'morning_job', message: String(e && e.message || e) }); } catch(e2) {}
-        }
-      }
-      cursor = page.list_complete ? undefined : page.cursor;
-    } while (cursor);
-    /* ── Customer Finder v2: generate daily leads for each firm ──
-       Runs after morning content so budget is mostly consumed by news first. */
-    var _leadReport = [];
-    let leadCursor;
-    do {
-      var leadPage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: leadCursor });
-      for (var _lk of leadPage.keys) {
-        /* Only process profile keys, not src hashes */
-        if (_lk.name.indexOf(':src:') !== -1) continue;
-        var _lfirm = _lk.name.slice('scout:leadprofile:'.length);
-        if (!_lfirm) continue;
-        /* Skip soft-deleted firms */
-        var _lfDelUser = await env.G7_KV.get('auth:users:' + _lfirm, 'json');
-        if (_lfDelUser && _lfDelUser.deleted_at) { _leadReport.push({ firm: _lfirm, status: 'deleted' }); continue; }
-        /* Billing gate */
-        var _lfBilling = await isBillingActive(env, _lfirm);
-        if (!_lfBilling) { _leadReport.push({ firm: _lfirm, status: 'no_billing' }); continue; }
-        var _lt0 = Date.now();
-        var _lCost = newCostAccum();
-        try {
-          var _lResult = await runLeadsForFirm(env, _lfirm, day, _lCost);
-          await flushCost(env, day, _lfirm, _lCost);
-          var _lEntry = { firm: _lfirm, status: _lResult.status, found: _lResult.found || 0, ms: Date.now() - _lt0 };
-          if (_lResult.reason) _lEntry.reason = _lResult.reason;
-          _leadReport.push(_lEntry);
-        } catch (e) {
-          _leadReport.push({ firm: _lfirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _lt0 });
-          try { await recordError(env, { source: 'worker', route: 'cron/leads', firmCode: _lfirm, kind: 'lead_gen', message: String(e.message || e) }); } catch(e2) {}
-        }
-      }
-      leadCursor = leadPage.list_complete ? undefined : leadPage.cursor;
-    } while (leadCursor);
-    report.leads = _leadReport;
+    /* ── Prod two-phase pipeline: PREPARE + SEND ── */
+    var _prodSlot = String(ist.getHours()).padStart(2, '0') + ':' + (ist.getMinutes() < 30 ? '00' : '30');
+    var _prodT0 = Date.now();
+    var PROD_WALL_BUDGET = 20000;
+    report.slot = _prodSlot;
+    report.phases = {};
 
-    /* ── Morning leads email: send to firms whose time slot matches now ──
-       IST half-hour slots from 06:00 to 11:00. Each firm's morningEmail.time
-       is compared against the current IST HH:MM (rounded to the half hour). */
-    var _meReport = [];
-    var _meHour = ist.getHours();
-    var _meMin = ist.getMinutes() < 30 ? '00' : '30';
-    var _meSlot = String(_meHour).padStart(2, '0') + ':' + _meMin;
-    if (_meHour >= 6 && _meHour <= 11) {
-      /* Scan all firms with lead profiles (same cursor as leads above). */
-      var meCursor;
-      do {
-        var mePage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: meCursor });
-        for (var _mk of mePage.keys) {
-          if (_mk.name.indexOf(':src:') !== -1) continue;
-          var _mFirm = _mk.name.slice('scout:leadprofile:'.length);
-          if (!_mFirm) continue;
-          /* Skip soft-deleted firms */
-          var _mfDelUser2 = await env.G7_KV.get('auth:users:' + _mFirm, 'json');
-          if (_mfDelUser2 && _mfDelUser2.deleted_at) { _meReport.push({ firm: _mFirm, status: 'deleted' }); continue; }
-          /* Billing gate */
-          var _mfBill2 = await isBillingActive(env, _mFirm);
-          if (!_mfBill2) { _meReport.push({ firm: _mFirm, status: 'no_billing' }); continue; }
-          try {
-            var _mePref3 = await getFirmSetting(env, _mFirm, 'morningEmail');
-            if (!_mePref3) _mePref3 = { on: true, time: '08:00' };
-            if (!_mePref3.on) { _meReport.push({ firm: _mFirm, status: 'email_off' }); continue; }
-            /* Check if this firm's time slot matches the current cron slot */
-            if (_mePref3.time !== _meSlot) { _meReport.push({ firm: _mFirm, status: 'not_this_slot', slot: _mePref3.time }); continue; }
-            var _meResult = await sendMorningLeadsEmail(env, _mFirm, day);
-            _meReport.push({ firm: _mFirm, status: _meResult.status, leadCount: _meResult.leadCount, followUpCount: _meResult.followUpCount });
-          } catch (e) {
-            _meReport.push({ firm: _mFirm, status: 'error', error: String(e.message || e).slice(0, 200) });
-            try { await recordError(env, { source: 'worker', route: 'cron/morning-email', firmCode: _mFirm, kind: 'morning_email', message: String(e.message || e) }); } catch(e2) {}
+    /* Resume pending from previous invocations */
+    var _prodPending = await env.G7_KV.get('cron:pending:' + day, 'json');
+    var _prodPendReport = { processed: 0, remaining: 0 };
+    if (_prodPending && _prodPending.firms && _prodPending.firms.length > 0) {
+      var _prodPendRemaining = [];
+      for (var _ppi = 0; _ppi < _prodPending.firms.length; _ppi++) {
+        if (Date.now() - _prodT0 > PROD_WALL_BUDGET) { _prodPendRemaining = _prodPending.firms.slice(_ppi); break; }
+        var _ppFirm = _prodPending.firms[_ppi];
+        try {
+          if (_prodPending.phase === 'prepare') {
+            var _ppR = await _prepareForFirm(env, _ppFirm, day, _prodSlot);
+            report.firms.push({ firm: _ppFirm, action: 'prepared_pending', ms: _ppR.totalMs });
+          } else {
+            var _psR = await _sendForFirm(env, _ppFirm, day, {});
+            report.firms.push({ firm: _ppFirm, action: 'sent_pending', ms: _psR.totalMs });
           }
+          _prodPendReport.processed++;
+        } catch (e) {
+          report.firms.push({ firm: _ppFirm, action: 'error_pending', error: String(e.message || e).slice(0, 200) });
+          _prodPendReport.processed++;
         }
-        meCursor = mePage.list_complete ? undefined : mePage.cursor;
-      } while (meCursor);
+      }
+      if (_prodPendRemaining.length > 0) {
+        await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: _prodPending.phase, firms: _prodPendRemaining, createdAt: new Date().toISOString(), fromSlot: _prodSlot }), { expirationTtl: 86400 });
+        _prodPendReport.remaining = _prodPendRemaining.length;
+      } else {
+        try { await env.G7_KV.delete('cron:pending:' + day); } catch (e) {}
+      }
     }
-    report.morningEmail = _meReport;
+    report.phases.pending_catchup = _prodPendReport;
+
+    /* Collect all active firms (prod uses market:ctx: prefix) */
+    var _allProdFirms = await _collectActiveFirms(env, 'market:ctx:');
+
+    /* PREPARE phase */
+    var _prodPrepReport = { processed: 0, skipped: 0, errors: 0, remaining: 0 };
+    var _prodToPrepare = _allProdFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === _prodSlot; });
+    /* Catch missed preps */
+    for (var _pmi = 0; _pmi < _allProdFirms.length; _pmi++) {
+      var _pmf = _allProdFirms[_pmi];
+      var _pmfPrepSlot = _prepSlotFor(_pmf.firmCode, _pmf.emailTime);
+      if (_slotToMinutes(_pmfPrepSlot) < _slotToMinutes(_prodSlot) && _slotToMinutes(_prodSlot) < _slotToMinutes(_pmf.emailTime)) {
+        if (!_prodToPrepare.some(function(f) { return f.firmCode === _pmf.firmCode; })) {
+          _prodToPrepare.push(_pmf);
+        }
+      }
+    }
+    var _prodPrepPending = [];
+    for (var _ppri = 0; _ppri < _prodToPrepare.length; _ppri++) {
+      if (Date.now() - _prodT0 > PROD_WALL_BUDGET) { _prodPrepPending = _prodToPrepare.slice(_ppri).map(function(f) { return f.firmCode; }); break; }
+      var _pprFirm = _prodToPrepare[_ppri].firmCode;
+      if (await env.G7_KV.get('prep:' + _pprFirm + ':' + day)) { _prodPrepReport.skipped++; report.firms.push({ firm: _pprFirm, action: 'prep_skipped' }); continue; }
+      try {
+        var _pprResult = await _prepareForFirm(env, _pprFirm, day, _prodSlot);
+        _prodPrepReport.processed++;
+        report.firms.push({ firm: _pprFirm, action: 'prepared', ms: _pprResult.totalMs, newsStatus: _pprResult.newsStatus, moveStatus: _pprResult.moveStatus });
+      } catch (e) {
+        _prodPrepReport.errors++;
+        report.firms.push({ firm: _pprFirm, action: 'prep_error', error: String(e.message || e).slice(0, 200) });
+        try { await recordError(env, { source: 'worker', route: 'cron/prepare', firmCode: _pprFirm, kind: 'prepare', message: String(e.message || e) }); } catch(e2) {}
+      }
+    }
+    if (_prodPrepPending.length > 0) {
+      await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'prepare', firms: _prodPrepPending, createdAt: new Date().toISOString(), fromSlot: _prodSlot }), { expirationTtl: 86400 });
+      _prodPrepReport.remaining = _prodPrepPending.length;
+    }
+    report.phases.prepare = _prodPrepReport;
+
+    /* SEND phase — leads + morning email + news email */
+    var _prodSendReport = { processed: 0, errors: 0, remaining: 0 };
+    var _prodToSend = _allProdFirms.filter(function(f) { return f.emailOn && f.emailTime === _prodSlot; });
+    var _prodSendPending = [];
+    for (var _psi = 0; _psi < _prodToSend.length; _psi++) {
+      if (Date.now() - _prodT0 > PROD_WALL_BUDGET) { _prodSendPending = _prodToSend.slice(_psi).map(function(f) { return f.firmCode; }); break; }
+      var _psFirm = _prodToSend[_psi].firmCode;
+      try {
+        var _psResult = await _sendForFirm(env, _psFirm, day, {});
+        _prodSendReport.processed++;
+        report.firms.push({ firm: _psFirm, action: 'sent', ms: _psResult.totalMs, leadsFound: _psResult.leadsFound, morningEmail: _psResult.morningEmailStatus, newsEmail: _psResult.newsEmailStatus, moveMissing: _psResult.moveMissing });
+      } catch (e) {
+        _prodSendReport.errors++;
+        report.firms.push({ firm: _psFirm, action: 'send_error', error: String(e.message || e).slice(0, 200) });
+        try { await recordError(env, { source: 'worker', route: 'cron/send', firmCode: _psFirm, kind: 'send', message: String(e.message || e) }); } catch(e2) {}
+      }
+    }
+    if (_prodSendPending.length > 0) {
+      await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'send', firms: _prodSendPending, createdAt: new Date().toISOString(), fromSlot: _prodSlot }), { expirationTtl: 86400 });
+      _prodSendReport.remaining = _prodSendPending.length;
+    }
+    report.phases.send = _prodSendReport;
+
+    /* Catch-up: firms past their email time with no morning email sent */
+    var _prodCatchupReport = { processed: 0, remaining: 0 };
+    var _prodCatchup = [];
+    for (var _pcui = 0; _pcui < _allProdFirms.length; _pcui++) {
+      var _pcf = _allProdFirms[_pcui];
+      if (!_pcf.emailOn) continue;
+      if (_slotToMinutes(_pcf.emailTime) >= _slotToMinutes(_prodSlot)) continue;
+      if (await env.G7_KV.get('email:morning:' + _pcf.firmCode + ':' + day)) continue;
+      _prodCatchup.push(_pcf);
+    }
+    var _prodCatchupPending = [];
+    for (var _pcci = 0; _pcci < _prodCatchup.length; _pcci++) {
+      if (Date.now() - _prodT0 > PROD_WALL_BUDGET) { _prodCatchupPending = _prodCatchup.slice(_pcci).map(function(f) { return f.firmCode; }); break; }
+      var _pccFirm = _prodCatchup[_pcci].firmCode;
+      try {
+        if (!await env.G7_KV.get('prep:' + _pccFirm + ':' + day)) {
+          await _prepareForFirm(env, _pccFirm, day, _prodSlot);
+        }
+        var _pccResult = await _sendForFirm(env, _pccFirm, day, {});
+        _prodCatchupReport.processed++;
+        report.firms.push({ firm: _pccFirm, action: 'catchup', ms: _pccResult.totalMs, moveMissing: _pccResult.moveMissing });
+      } catch (e) {
+        report.firms.push({ firm: _pccFirm, action: 'catchup_error', error: String(e.message || e).slice(0, 200) });
+        _prodCatchupReport.processed++;
+      }
+    }
+    if (_prodCatchupPending.length > 0) {
+      await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'send', firms: _prodCatchupPending, createdAt: new Date().toISOString(), fromSlot: _prodSlot }), { expirationTtl: 86400 });
+      _prodCatchupReport.remaining = _prodCatchupPending.length;
+    }
+    report.phases.catchup = _prodCatchupReport;
 
     /* ── Weekly proof email: Mondays only, in the morning email time slot ── */
     var _weReport = [];
-    if (ist.getDay() === 1 && _meHour >= 6 && _meHour <= 11) {
+    var _prodHour = ist.getHours();
+    if (ist.getDay() === 1 && _prodHour >= 6 && _prodHour <= 11) {
       var weCursor;
       do {
         var wePage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: weCursor });
@@ -14147,7 +14485,7 @@ export default {
             /* Use morning email time slot — send weekly email at the same time */
             var _wePref = await getFirmSetting(env, _wFirm, 'morningEmail');
             if (!_wePref) _wePref = { on: true, time: '08:00' };
-            if (_wePref.time !== _meSlot) { _weReport.push({ firm: _wFirm, status: 'not_this_slot' }); continue; }
+            if (_wePref.time !== _prodSlot) { _weReport.push({ firm: _wFirm, status: 'not_this_slot' }); continue; }
             var _weResult = await sendWeeklyEmail(env, _wFirm, {});
             _weReport.push({ firm: _wFirm, status: _weResult.status, stats: _weResult.stats });
           } catch (e) {
@@ -14258,7 +14596,8 @@ export default {
     }
     report.rank = _rankReport;
 
-    report.state = 'done';
+    report.wallMs = Date.now() - _prodT0;
+    report.state = (_prodPrepReport.remaining > 0 || _prodSendReport.remaining > 0 || _prodCatchupReport.remaining > 0) ? 'partial' : 'done';
     delete report.current;
     report.finishedAt = new Date().toISOString();
     console.log(JSON.stringify({ cron: report }));
