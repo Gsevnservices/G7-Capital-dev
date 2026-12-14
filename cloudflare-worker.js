@@ -418,19 +418,33 @@ function recordCost(cost, model, data) {
   if (cost.log) cost.log.push({ model: model, input: inp, output: out, search: srch, usd: callUsd });
 }
 
-/* Flush accumulated cost to KV. firmCode = the firm that triggered the
-   request, or "SHARED" for shared-news generation. Returns total USD added. */
+/* Flush accumulated cost to D1 (atomic upsert). firmCode = the firm that
+   triggered the request, or "SHARED" for shared-news generation.
+   Falls back to KV when D1 is unavailable. Returns total USD added. */
 async function flushCost(env, day, firmCode, cost) {
   if (!cost || cost.usd <= 0) return 0;
   var amt = cost.usd;
+  var src = cost.src || { haiku: 0, sonnet: 0, places_text: 0, places_details: 0 };
+  if (env.DB) {
+    try {
+      /* Atomic D1 upsert — no read-then-write race */
+      await env.DB.prepare(
+        "INSERT INTO cost_daily (firm_code, day, usd, haiku, sonnet, places_text, places_details, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(firm_code, day) DO UPDATE SET usd = usd + excluded.usd, haiku = haiku + excluded.haiku, sonnet = sonnet + excluded.sonnet, places_text = places_text + excluded.places_text, places_details = places_details + excluded.places_details, updated_at = excluded.updated_at"
+      ).bind(firmCode, day, amt, src.haiku || 0, src.sonnet || 0, src.places_text || 0, src.places_details || 0).run();
+      /* Also update the 'total' row */
+      await env.DB.prepare(
+        "INSERT INTO cost_daily (firm_code, day, usd, haiku, sonnet, places_text, places_details, updated_at) VALUES ('total', ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(firm_code, day) DO UPDATE SET usd = usd + excluded.usd, haiku = haiku + excluded.haiku, sonnet = sonnet + excluded.sonnet, places_text = places_text + excluded.places_text, places_details = places_details + excluded.places_details, updated_at = excluded.updated_at"
+      ).bind(day, amt, src.haiku || 0, src.sonnet || 0, src.places_text || 0, src.places_details || 0).run();
+      return amt;
+    } catch (e) { /* fall through to KV */ }
+  }
+  /* KV fallback */
   var firmKey = 'cost:' + day + ':' + firmCode;
   var totalKey = 'cost:' + day + ':total';
   var prev = parseFloat(await env.G7_KV.get(firmKey) || '0');
   var prevTotal = parseFloat(await env.G7_KV.get(totalKey) || '0');
-  /* Store per-source breakdown alongside the total */
   var breakdownKey = 'cost:' + day + ':' + firmCode + ':src';
   var prevSrc = (await env.G7_KV.get(breakdownKey, 'json')) || { haiku: 0, sonnet: 0, places_text: 0, places_details: 0 };
-  var src = cost.src || { haiku: 0, sonnet: 0, places_text: 0, places_details: 0 };
   var mergedSrc = {
     haiku: (prevSrc.haiku || 0) + src.haiku,
     sonnet: (prevSrc.sonnet || 0) + src.sonnet,
@@ -473,12 +487,110 @@ async function featureIncrement(env, gate) {
   }
 }
 
+/* Read cost from D1 (preferred) or KV fallback. */
+async function getCostForDay(env, day, firmCode) {
+  if (env.DB) {
+    try {
+      var row = await env.DB.prepare("SELECT usd FROM cost_daily WHERE firm_code = ? AND day = ?").bind(firmCode, day).first();
+      if (row) return row.usd || 0;
+      return 0;
+    } catch (e) { /* fall through to KV */ }
+  }
+  return parseFloat(await env.G7_KV.get('cost:' + day + ':' + firmCode) || '0');
+}
+
+/* ── Email dedupe: D1 preferred, KV fallback ── */
+async function emailAlreadySent(env, firmCode, day, kind) {
+  if (env.DB) {
+    try {
+      var row = await env.DB.prepare("SELECT 1 FROM email_log WHERE firm_code = ? AND day = ? AND kind = ?").bind(firmCode, day, kind).first();
+      if (row) return true;
+    } catch (e) { /* fall through to KV */ }
+  }
+  /* KV fallback — check the legacy key */
+  var kvKey = kind === 'morning' ? ('email:morning:' + firmCode + ':' + day)
+            : kind === 'news' ? ('market:emailed:' + firmCode + ':' + day)
+            : kind === 'weekly' ? ('email:weekly:' + firmCode + ':' + day)
+            : kind === 'freenudge' ? ('email:freenudge:' + firmCode)
+            : null;
+  if (kvKey) return !!(await env.G7_KV.get(kvKey));
+  return false;
+}
+async function markEmailSent(env, firmCode, day, kind, resendId) {
+  if (env.DB) {
+    try {
+      await env.DB.prepare(
+        "INSERT OR IGNORE INTO email_log (firm_code, day, kind, resend_id) VALUES (?, ?, ?, ?)"
+      ).bind(firmCode, day, kind, resendId || '').run();
+      return;
+    } catch (e) { /* fall through to KV */ }
+  }
+  /* KV fallback */
+  var kvKey = kind === 'morning' ? ('email:morning:' + firmCode + ':' + day)
+            : kind === 'news' ? ('market:emailed:' + firmCode + ':' + day)
+            : kind === 'weekly' ? ('email:weekly:' + firmCode + ':' + day)
+            : kind === 'freenudge' ? ('email:freenudge:' + firmCode)
+            : null;
+  var ttl = kind === 'freenudge' ? 31536000 : kind === 'weekly' ? 864000 : 172800;
+  if (kvKey) await kvPut(env, kvKey, '1', { expirationTtl: ttl });
+}
+
+/* ── Cron report: D1 preferred, KV fallback ── */
+async function saveCronReport(env, firmCode, day, phase, data) {
+  if (env.DB) {
+    try {
+      /* Read existing, merge phase data, upsert */
+      var existing = await env.DB.prepare("SELECT payload FROM cron_reports WHERE firm_code = ? AND day = ?").bind(firmCode, day).first();
+      var payload = existing ? JSON.parse(existing.payload) : { firm: firmCode, day: day };
+      payload[phase] = data;
+      await env.DB.prepare(
+        "INSERT INTO cron_reports (firm_code, day, phase, payload, updated_at) VALUES (?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(firm_code, day) DO UPDATE SET phase = excluded.phase, payload = excluded.payload, updated_at = excluded.updated_at"
+      ).bind(firmCode, day, phase, JSON.stringify(payload)).run();
+      return;
+    } catch (e) { /* fall through to KV */ }
+  }
+  var rKey = 'cron:report:' + day + ':' + firmCode;
+  var ex = await env.G7_KV.get(rKey, 'json') || { firm: firmCode, day: day };
+  ex[phase] = data;
+  await kvPut(env, rKey, JSON.stringify(ex), { expirationTtl: 259200 });
+}
+async function getCronReport(env, firmCode, day) {
+  if (env.DB) {
+    try {
+      var row = await env.DB.prepare("SELECT payload FROM cron_reports WHERE firm_code = ? AND day = ?").bind(firmCode, day).first();
+      if (row) return JSON.parse(row.payload);
+    } catch (e) { /* fall through */ }
+  }
+  return await env.G7_KV.get('cron:report:' + day + ':' + firmCode, 'json');
+}
+async function getAllCronReports(env, day) {
+  if (env.DB) {
+    try {
+      var rows = await env.DB.prepare("SELECT payload FROM cron_reports WHERE day = ?").bind(day).all();
+      return (rows.results || []).map(function(r) { try { return JSON.parse(r.payload); } catch(e) { return null; } }).filter(Boolean);
+    } catch (e) { /* fall through */ }
+  }
+  /* KV fallback */
+  var reports = [];
+  var prefix = 'cron:report:' + day + ':';
+  var cursor;
+  do {
+    var page = await env.G7_KV.list({ prefix: prefix, cursor: cursor });
+    for (var k of page.keys) {
+      var val = await env.G7_KV.get(k.name, 'json');
+      if (val) reports.push(val);
+    }
+    cursor = page.list_complete ? undefined : page.cursor;
+  } while (cursor);
+  return reports;
+}
+
 /* Firm money backstop — only firm-level, no global day cap.
    Analysis is exempt (opts.exemptFirm). $0.50/day for all active firms. */
 async function budgetCheck(env, day, firmCode, opts) {
   if (opts && opts.exemptFirm) return { ok: true, firmSpent: 0 };
   var firmCap = parseFloat(env.COST_CAP_FIRM || '0.50');
-  var firmSpent = parseFloat(await env.G7_KV.get('cost:' + day + ':' + firmCode) || '0');
+  var firmSpent = await getCostForDay(env, day, firmCode);
   if (firmSpent >= firmCap) {
     return { ok: false, reason: 'firm', firmSpent: firmSpent, cap: firmCap };
   }
@@ -488,7 +600,7 @@ async function budgetCheck(env, day, firmCode, opts) {
 /* Shared-news cost cap — checked before generating shared categories in cron. */
 async function sharedBudgetCheck(env, day) {
   var cap = parseFloat(env.COST_CAP_SHARED || '0.30');
-  var spent = parseFloat(await env.G7_KV.get('cost:' + day + ':SHARED') || '0');
+  var spent = await getCostForDay(env, day, 'SHARED');
   if (spent >= cap) return { ok: false, spent: spent, cap: cap };
   return { ok: true, spent: spent };
 }
@@ -2323,8 +2435,7 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   var move = (opts && opts.move) || null;
 
   /* ── Guard: already sent today? ── */
-  var sentKey = 'email:morning:' + firmCode + ':' + day;
-  if (!dryRun && await env.G7_KV.get(sentKey)) return { status: 'already_sent' };
+  if (!dryRun && await emailAlreadySent(env, firmCode, day, 'morning')) return { status: 'already_sent' };
 
   /* ── Guard: morningEmail preference on? ── */
   var mePref = await getFirmSetting(env, firmCode, 'morningEmail');
@@ -2626,7 +2737,7 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
     'List-Unsubscribe': '<' + unsubUrl + '>',
     'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
   }, { fromName: 'Scout by G7' });
-  if (_sendRes.ok) await kvPut(env, sentKey, '1', { expirationTtl: 172800 });
+  if (_sendRes.ok) await markEmailSent(env, firmCode, day, 'morning', _sendRes.id);
   return { status: _sendRes.ok ? 'sent' : 'send_failed', subject: subject,
            leadCount: leads.length, followUpCount: due.length, sections: sections,
            leadGenStatus: _leadGenStatus, resendId: _sendRes.id || null };
@@ -2644,8 +2755,7 @@ async function sendWeeklyEmail(env, firmCode, opts) {
 
   /* Dedupe: one weekly email per ISO week */
   var isoWeek = getISOWeek();
-  var dedupeKey = 'email:weekly:' + firmCode + ':' + isoWeek;
-  if (!dryRun && await env.G7_KV.get(dedupeKey)) return { status: 'already_sent' };
+  if (!dryRun && await emailAlreadySent(env, firmCode, isoWeek, 'weekly')) return { status: 'already_sent' };
 
   /* Preference check */
   var wePref = await getFirmSetting(env, firmCode, 'weeklyEmail');
@@ -2842,7 +2952,7 @@ async function sendWeeklyEmail(env, firmCode, opts) {
     'List-Unsubscribe': '<' + unsubUrl + '>',
     'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
   }, { fromName: 'Scout by G7' });
-  if (_sendRes.ok) await kvPut(env, dedupeKey, '1', { expirationTtl: 10 * 86400 });
+  if (_sendRes.ok) await markEmailSent(env, firmCode, isoWeek, 'weekly', _sendRes.id);
   return { status: _sendRes.ok ? 'sent' : 'send_failed', subject: subject,
            stats: stats, reachRate: reachRate, replyRate: replyRate,
            resendId: _sendRes.id || null };
@@ -2964,8 +3074,7 @@ function newsGreetingName(user, context, firmCode) {
    No news param — calls assembleNews internally so it can never drift
    from GET /scout/news or the test-email path. */
 async function sendNewsEmail(env, firmCode, day) {
-  const sentKey = 'market:emailed:' + firmCode + ':' + day;
-  if (await env.G7_KV.get(sentKey)) return { status: 'already_sent', resendId: null };
+  if (await emailAlreadySent(env, firmCode, day, 'news')) return { status: 'already_sent', resendId: null };
   const user = await env.G7_KV.get('auth:users:' + firmCode, 'json');
   if (!emailPrefs(user).news) return { status: 'not_opted_in', resendId: null };
   if (!user || !user.recoveryEmail) return { status: 'no_email', resendId: null };
@@ -3013,7 +3122,7 @@ async function sendNewsEmail(env, firmCode, day) {
     'List-Unsubscribe': '<' + unsubUrl + '>',
     'List-Unsubscribe-Post': 'List-Unsubscribe=One-Click'
   }, { fromName: 'Scout by G7' });
-  if (_sendRes.ok) await kvPut(env,sentKey, '1', { expirationTtl: 172800 });
+  if (_sendRes.ok) await markEmailSent(env, firmCode, day, 'news', _sendRes.id);
   return { status: _sendRes.ok ? 'sent' : 'send_failed', resendId: _sendRes.id || null };
 }
 
@@ -5955,7 +6064,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   if (!dryRun) {
     if (scheduled) {
       var LEAD_CEILING = 1.00;
-      var _lcSpent = parseFloat(await env.G7_KV.get('cost:' + day + ':' + firmCode) || '0');
+      var _lcSpent = await getCostForDay(env, day, firmCode);
       if (_lcSpent >= LEAD_CEILING) {
         try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'lead_ceiling_hit', message: 'Scheduled lead run hit $' + LEAD_CEILING.toFixed(2) + ' ceiling. Spent: $' + _lcSpent.toFixed(2) }); } catch(e) {}
         try { await sendBudgetEmail(env, day, firmCode, _lcSpent, LEAD_CEILING); } catch(e) {}
@@ -7695,10 +7804,7 @@ async function _prepareForFirm(env, firmCode, day, currentSlot) {
   await kvPut(env, 'prep:' + firmCode + ':' + day, JSON.stringify(result), { expirationTtl: 172800 });
 
   /* Per-firm report */
-  var rKey = 'cron:report:' + day + ':' + firmCode;
-  var existing = await env.G7_KV.get(rKey, 'json') || { firm: firmCode, day: day };
-  existing.prep = { slot: currentSlot, startedAt: new Date(pt0).toISOString(), newsMs: result.newsMs, newsStatus: result.newsStatus, moveMs: result.moveMs, moveStatus: result.moveStatus, leadsMs: result.leadsMs, leadsStatus: result.leadsStatus, leadsFound: result.leadsFound || 0, totalMs: result.totalMs };
-  await kvPut(env, rKey, JSON.stringify(existing), { expirationTtl: 259200 });
+  await saveCronReport(env, firmCode, day, 'prep', { slot: currentSlot, startedAt: new Date(pt0).toISOString(), newsMs: result.newsMs, newsStatus: result.newsStatus, moveMs: result.moveMs, moveStatus: result.moveStatus, leadsMs: result.leadsMs, leadsStatus: result.leadsStatus, leadsFound: result.leadsFound || 0, totalMs: result.totalMs });
 
   return result;
 }
@@ -7783,10 +7889,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
   result.totalMs = Date.now() - st0;
 
   /* Per-firm report */
-  var rKey = 'cron:report:' + day + ':' + firmCode;
-  var existing = await env.G7_KV.get(rKey, 'json') || { firm: firmCode, day: day };
-  existing.send = result;
-  await kvPut(env, rKey, JSON.stringify(existing), { expirationTtl: 259200 });
+  await saveCronReport(env, firmCode, day, 'send', result);
 
   return result;
 }
@@ -8871,6 +8974,8 @@ export default {
             await env.G7_KV.delete('prep:' + _ffc + ':' + simDay);
             await env.G7_KV.delete('leads:' + _ffc + ':' + simDay);
             await env.G7_KV.delete('email:morning:' + _ffc + ':' + simDay);
+            if (env.DB) { try { await env.DB.prepare("DELETE FROM email_log WHERE firm_code = ? AND day = ? AND kind = 'morning'").bind(_ffc, simDay).run(); } catch(e) {} }
+            if (env.DB) { try { await env.DB.prepare("DELETE FROM cron_reports WHERE firm_code = ? AND day = ?").bind(_ffc, simDay).run(); } catch(e) {} }
             await env.G7_KV.delete('scout:leads:' + _ffc + ':' + simDay);
           }
         }
@@ -8924,23 +9029,12 @@ export default {
 
       if (body.firmCode) {
         /* Single firm report */
-        var rKey = 'cron:report:' + rDay + ':' + String(body.firmCode).toUpperCase().trim();
-        var rData = await env.G7_KV.get(rKey, 'json');
+        var rData = await getCronReport(env, String(body.firmCode).toUpperCase().trim(), rDay);
         return jsonResponse(rData || { error: 'not_found' });
       }
 
-      /* All firms for the day: scan cron:report:{day}: prefix */
-      var rReports = [];
-      var rPrefix = 'cron:report:' + rDay + ':';
-      var rCursor;
-      do {
-        var rPage = await env.G7_KV.list({ prefix: rPrefix, cursor: rCursor });
-        for (var rk of rPage.keys) {
-          var rVal = await env.G7_KV.get(rk.name, 'json');
-          if (rVal) rReports.push(rVal);
-        }
-        rCursor = rPage.list_complete ? undefined : rPage.cursor;
-      } while (rCursor);
+      /* All firms for the day */
+      var rReports = await getAllCronReports(env, rDay);
       return jsonResponse({ day: rDay, count: rReports.length, reports: rReports });
     }
 
@@ -9426,9 +9520,22 @@ export default {
       }
       const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
       const day = ist.toISOString().slice(0, 10);
+      /* D1 preferred: single query for all firms */
+      if (env.DB) {
+        try {
+          var _costRows = await env.DB.prepare("SELECT firm_code, usd, haiku, sonnet, places_text, places_details FROM cost_daily WHERE day = ?").bind(day).all();
+          var firms = {};
+          var _total = 0;
+          for (var _cr of (_costRows.results || [])) {
+            if (_cr.firm_code === 'total') { _total = _cr.usd || 0; continue; }
+            firms[_cr.firm_code] = { usd: _cr.usd || 0, haiku: _cr.haiku || 0, sonnet: _cr.sonnet || 0, places_text: _cr.places_text || 0, places_details: _cr.places_details || 0 };
+          }
+          return jsonResponse({ day: day, total: _total, firms: firms });
+        } catch (e) { /* fall through to KV */ }
+      }
+      /* KV fallback */
       var totalRaw = await env.G7_KV.get('cost:' + day + ':total');
       var firms = {};
-      /* List all cost keys for today by iterating known firms. */
       let _cc;
       do {
         const _pg = await env.G7_KV.list({ prefix: 'cost:' + day + ':', cursor: _cc });
@@ -14040,7 +14147,7 @@ export default {
     try { _errPath = new URL(request.url).pathname; } catch(e2) {}
     ctx.waitUntil(recordError(env, { source: 'worker', route: _errPath, kind: 'uncaught', message: String(_uncaught && _uncaught.message || _uncaught) }));
     console.error('Uncaught in fetch:', _uncaught);
-    return jsonResponse({ error: 'Internal error', detail: String(_uncaught && _uncaught.message || _uncaught).slice(0, 200) }, 500);
+    return jsonResponse({ error: 'Internal error' }, 500);
    }
   },
 
@@ -14188,8 +14295,8 @@ export default {
         var _cf = _allFirms[_cui];
         if (!_cf.emailOn) continue;
         if (_slotToMinutes(_cf.emailTime) >= _slotToMinutes(_devSlot)) continue;
-        /* Already sent today? Check dedupe key */
-        if (await env.G7_KV.get('email:morning:' + _cf.firmCode + ':' + day)) continue;
+        /* Already sent today? */
+        if (await emailAlreadySent(env, _cf.firmCode, day, 'morning')) continue;
         _catchupFirms.push(_cf);
       }
       var _catchupPending = [];
@@ -14296,8 +14403,7 @@ export default {
           for (var _nk of _nudgePage.keys) {
             var _nFirm = _nk.name.slice('scout:freelead:'.length);
             if (!_nFirm) continue;
-            var _nudgeDedup = 'email:freenudge:' + _nFirm;
-            if (await env.G7_KV.get(_nudgeDedup)) { _nudgeReport.push({ firm: _nFirm, status: 'already_sent' }); continue; }
+            if (await emailAlreadySent(env, _nFirm, 'forever', 'freenudge')) { _nudgeReport.push({ firm: _nFirm, status: 'already_sent' }); continue; }
             var _nBActive = await isBillingActive(env, _nFirm);
             if (_nBActive) { _nudgeReport.push({ firm: _nFirm, status: 'paid' }); continue; }
             var _nPreview = await env.G7_KV.get('scout:freelead:' + _nFirm, 'json');
@@ -14315,7 +14421,7 @@ export default {
               n: _nPreview.n || 0, groupName: _nGroupName
             });
             var _nRes = await sendEmail(env, _nUser.recoveryEmail, _nMail.subject, _nMail.text, _nMail.html, {}, { fromName: 'Scout by G7' });
-            await kvPut(env, _nudgeDedup, '1', { expirationTtl: 365 * 86400 });
+            await markEmailSent(env, _nFirm, 'forever', 'freenudge', _nRes.id);
             _nudgeReport.push({ firm: _nFirm, status: 'sent', resendId: _nRes.id || null });
           }
           _nudgeCursor = _nudgePage.list_complete ? undefined : _nudgePage.cursor;
@@ -14512,7 +14618,7 @@ export default {
       var _pcf = _allProdFirms[_pcui];
       if (!_pcf.emailOn) continue;
       if (_slotToMinutes(_pcf.emailTime) >= _slotToMinutes(_prodSlot)) continue;
-      if (await env.G7_KV.get('email:morning:' + _pcf.firmCode + ':' + day)) continue;
+      if (await emailAlreadySent(env, _pcf.firmCode, day, 'morning')) continue;
       _prodCatchup.push(_pcf);
     }
     var _prodCatchupPending = [];
