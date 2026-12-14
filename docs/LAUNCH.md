@@ -1,6 +1,6 @@
 # G7 Scout — Production Launch Runbook
 
-**Last updated: 12 December 2026**
+**Last updated: 14 December 2026**
 
 ---
 
@@ -237,9 +237,31 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 - **CRON_BUDGET_MS env var.** Wall-time budget is now configurable via `CRON_BUDGET_MS` setting (default 20s). Set to 600000 after upgrading to Workers Paid.
 - **Resend 429 retry.** `sendEmail` now retries on HTTP 429 with `retry-after` header pause (min 1.5s, max 2 retries).
 - **late_send logging.** `_sendForFirm` logs `late_send` with minutes late when a firm's email is sent more than 30 min after its scheduled time.
-- **Prepare step tolerates missing market context.** News/move are skipped but leads still run when market context is absent (leads use the separate lead profile).
+- **`runLeadsForFirm` no longer requires market context.** The hard `no_context` guard was removed from `runLeadsForFirm`. Leads now run with the lead profile alone (which contains areas + ownTypes). Market context is still used if present (for `ownCategory` extraction); `ownTypes[0]` is the fallback. Self-healing profile rebuild still requires context (returns `no_context` only if the profile is also missing).
 - **simulate `force` optimised.** Only clears dedupe keys for the current slot's firms, not all firms.
-- **15-firm retest results (13 Dec 2026):** 5 Bengaluru, 5 Bareilly, 5 Lucknow. 13/15 firms got leads (5 each; 2 firms had 0 after type/competitor filtering — correct behaviour). **15/15 morning emails sent** to `delivered@resend.dev`. Emails confirmed by dedupe keys. Test hit Workers Free KV write limit (1,000/day) during mass setup — not a production concern.
+- **15-firm test results (14 Dec 2026):** 5 Jaipur, 5 Pune, 5 Ahmedabad. All firms had no market context (new accounts). **15/15 morning emails sent** to `delivered@resend.dev` with captured Resend IDs. 8/15 got leads (31 total); 7 got 0 due to Workers Free subrequest limit (1,000/invocation) exhausted by concurrent test runs — not a production concern at normal cadence.
+
+  | Code   | City      | Leads | Resend ID |
+  |--------|-----------|-------|-----------|
+  | JAI101 | Jaipur    | 0*    | 01a2743b-daa2-77d7-a754-83d09ee62ff2 |
+  | JAI202 | Jaipur    | 0*    | 01a2743b-dc23-7be6-a226-667660e8f6d6 |
+  | JAI303 | Jaipur    | 0*    | 01a2743b-dc57-738f-86b9-e878eda63b49 |
+  | JAI404 | Jaipur    | 0*    | 01a2743b-dc82-728a-8b1d-e02495e1dca9 |
+  | JAI505 | Jaipur    | 0*    | 01a2743b-e040-7c13-a884-c090b75a310e |
+  | PNE101 | Pune      | 0*    | 01a2743b-f867-7dca-9fb0-9345bddcfac1 |
+  | PNE202 | Pune      | 0*    | 01a2743b-f3ee-7e5e-8306-3d3385175a89 |
+  | PNE303 | Pune      | 5     | 01a2743c-b819-7634-a1dd-ea60dddfd4e7 |
+  | PNE404 | Pune      | 5     | 01a2743c-988e-7c03-ba15-e0dcbe024c1c |
+  | PNE505 | Pune      | 5     | 01a2743c-b6fe-7e44-90f4-3598d5402b2b |
+  | AHM101 | Ahmedabad | 5     | 01a27436-ae48-773b-ad94-db5e40490774 |
+  | AHM202 | Ahmedabad | 0†    | 01a27436-cb7e-7e19-96e5-ebc538cf9d84 |
+  | AHM303 | Ahmedabad | 5     | 01a27436-d541-7191-995d-05bfa2f27137 |
+  | AHM404 | Ahmedabad | 3     | 01a27437-82d0-720c-9cfb-6bb09772d75e |
+  | AHM505 | Ahmedabad | 3     | 01a27437-e805-7c6c-bd39-92dab4fc8952 |
+
+  *Subrequest limit hit during concurrent test runs. †Coaching center — query returned no matching places after type filtering.
+  AHM firms processed by real dev cron at 10:30 IST. JAI/PNE via `POST /admin/email/morning`.
+  All 15 test firms soft-deleted after the test.
 
 ---
 

@@ -5968,12 +5968,15 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   }
 
   var saved = await getMarketContext(env, firmCode);
-  if (!saved || !saved.context) return { status: 'no_context' };
-  var context = saved.context;
-  var city = saved.city || '';
+  /* Market context is optional for lead generation — the lead profile already
+     contains areas and ownTypes. Context is only needed for ownCategory extraction
+     and self-healing profile rebuild. */
+  var context = (saved && saved.context) || '';
+  var city = (saved && saved.city) || '';
 
-  /* Self-healing: rebuild lead profile from analysis if missing */
+  /* Self-healing: rebuild lead profile from analysis if missing (requires context) */
   if (!profileJson) {
+    if (!context) return { status: 'no_context' };
     var _rbErrMsg = '';
     try {
       profileJson = await rebuildLeadProfile(env, firmCode, context, city, cost);
@@ -5996,13 +5999,19 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     if (/regional/i.test(lang)) lang = 'Hinglish';
   } catch (e) {}
 
-  /* Get own business category for exclusion */
+  /* Get own business category for exclusion.
+     Falls back to profileJson.ownTypes[0] when market context is absent. */
   var ownCategory = '';
-  var typeMatch = context.match(/TYPE:\s*(.+)/);
-  if (typeMatch) { ownCategory = typeMatch[1].trim().toLowerCase(); }
-  else {
-    var _bizFallback = context.match(/BUSINESS:\s*[^|]+\|\s*([^|]+)/);
-    if (_bizFallback) ownCategory = _bizFallback[1].trim().toLowerCase();
+  if (context) {
+    var typeMatch = context.match(/TYPE:\s*(.+)/);
+    if (typeMatch) { ownCategory = typeMatch[1].trim().toLowerCase(); }
+    else {
+      var _bizFallback = context.match(/BUSINESS:\s*[^|]+\|\s*([^|]+)/);
+      if (_bizFallback) ownCategory = _bizFallback[1].trim().toLowerCase();
+    }
+  }
+  if (!ownCategory && profileJson.ownTypes && profileJson.ownTypes.length > 0) {
+    ownCategory = profileJson.ownTypes[0].toLowerCase();
   }
 
   var enabledGroups = profileJson.groups.filter(function(g) { return g.enabled !== false; });
@@ -14031,7 +14040,7 @@ export default {
     try { _errPath = new URL(request.url).pathname; } catch(e2) {}
     ctx.waitUntil(recordError(env, { source: 'worker', route: _errPath, kind: 'uncaught', message: String(_uncaught && _uncaught.message || _uncaught) }));
     console.error('Uncaught in fetch:', _uncaught);
-    return jsonResponse({ error: 'Internal error' }, 500);
+    return jsonResponse({ error: 'Internal error', detail: String(_uncaught && _uncaught.message || _uncaught).slice(0, 200) }, 500);
    }
   },
 
