@@ -37,7 +37,7 @@ database_id = "<paste-id-here>"
 source .env.local && npx wrangler d1 migrations apply g7-scout-prod --remote
 ```
 
-This runs all 11 migrations in order:
+This runs all 12 migrations in order:
 
 | Migration | Creates |
 |-----------|---------|
@@ -52,13 +52,14 @@ This runs all 11 migrations in order:
 | 0009_billing.sql | `billing`, `billing_events` |
 | 0010_billing_refund_id.sql | Adds `razorpay_refund_id` to `billing` |
 | 0011_signups.sql | `signups` |
+| 0012_cron_kv_to_d1.sql | `cron_reports`, `email_log`, `cost_daily` |
 
 Verify:
 ```bash
 source .env.local && npx wrangler d1 execute g7-scout-prod --remote --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
 ```
 
-Expected: 12 tables + `d1_migrations`.
+Expected: 15 tables + `d1_migrations`.
 
 ## 3. Set prod secrets
 
@@ -230,7 +231,7 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 **Fixed (13 Dec 2026):**
 - **Scalable two-phase morning pipeline.** Cron now splits into PREPARE (news + Scout's Move built in 4 pre-email slots, hash-distributed) and SEND (leads + emails at the firm's configured time). 20s wall-time budget per invocation with pending continuation — no firm is ever skipped. Per-firm step reports in `cron:report:{day}:{firm}` (3-day TTL). Tested with 15 firms: all got prep (news=ok, move=ok) and send completed with moveMissing=false.
 - New admin routes: `POST /admin/cron/simulate` (runs pipeline for a simulated IST slot, `force` flag clears dedupe keys), `POST /admin/cron/report` (reads per-firm step reports).
-- Account is on **Workers Free plan**, not Paid. `limits.cpu_ms` not available. Pipeline uses wall-time budgeting instead.
+- Account upgraded to **Workers Paid plan** (14 Dec 2026). `CRON_BUDGET_MS = 600000` set for dev. Pipeline uses wall-time budgeting (10 min budget on Paid).
 
 **Fixed (14 Dec 2026):**
 - **Leads moved to prepare step.** Lead generation now runs alongside news + Scout's Move in 06:00–07:30 prep slots. The 08:00 send step is email-only (reads leads from prep). Falls back to running leads if prep was missed.
@@ -263,6 +264,20 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
   AHM firms processed by real dev cron at 10:30 IST. JAI/PNE via `POST /admin/email/morning`.
   All 15 test firms soft-deleted after the test.
 
+- **KV write optimization (migration 0012).** Moved cost tracking, cron reports, and email dedupe from KV to D1. Three new tables: `cost_daily` (atomic upsert — no read-modify-write race), `cron_reports` (per-firm per-day, merged across prep/send phases), `email_log` (morning/news/weekly/freenudge dedupe). All have KV fallback when D1 is unavailable.
+
+  | | Before | After |
+  |---|--------|-------|
+  | KV writes/firm/day | ~17 | ~6 |
+  | D1 rows/firm/day | 0 | ~8 |
+  | 100 firms × 30 days KV | 51,000 | 18,000 |
+  | 100 firms × 30 days D1 | 0 | 24,000 |
+  | KV included (Paid) | 1,000,000/mo | 1,000,000/mo |
+  | D1 included (Paid) | — | 50,000,000/mo |
+
+  65% fewer KV writes. Both well within included allowances at 100+ firms.
+  Atomic D1 `INSERT ... ON CONFLICT ... SET usd = usd + ?` eliminates the KV read-modify-write race in `flushCost`.
+
 ---
 
 ## Plan requirements
@@ -270,7 +285,7 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 ### Workers Paid plan required ($5/month)
 
 The Workers Free plan has these hard limits that block production use with more than 2-3 firms:
-- **1,000 KV writes/day** — exhausted during 15-firm test; production needs ~50-100 writes per firm per day
+- **1,000 KV writes/day** — exhausted during 15-firm test; production needs ~6 KV writes + ~8 D1 rows per firm per day (after migration 0012)
 - **1,000 subrequests per invocation** — leads + AI calls for 5+ firms exceed this
 - **100s HTTP timeout** — simulate route can't process more than 2-3 firms
 - **No `limits.cpu_ms`** — can't raise the 30s CPU time limit
