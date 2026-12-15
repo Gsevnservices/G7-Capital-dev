@@ -6364,19 +6364,9 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       picked.push(s);
       groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
     });
-    /* Pass 4: relax per-group cap — only when relaxCap is true
-       (all searches exhausted or every other group came back empty) */
-    var _relaxed = false;
-    if (relaxCap) {
-      scored.forEach(function(s) {
-        if (picked.length >= PICK_TARGET) return;
-        if (picked.indexOf(s) !== -1) return;
-        if ((groupCounts[s._groupName] || 0) >= 3) _relaxed = true;
-        picked.push(s);
-        groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
-      });
-    }
-    return { picked: picked, groupCounts: groupCounts, capRelaxed: _relaxed };
+    /* Pass 4 removed — strict 3-per-group cap enforced at D1 save.
+       relaxCap parameter kept for signature compatibility but ignored. */
+    return { picked: picked, groupCounts: groupCounts, capRelaxed: false };
   }
 
   /* ── STEP 2–4: Search → score → pick, retry up to MAX_SEARCHES if < 5 pass ── */
@@ -6682,10 +6672,30 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   await removeFromPool(env, firmCode, promotedIds);
 
   /* ── STEP 8: Save to D1 as customers with stage=found, source=places ── */
+  /* Hard cap: exactly 5 per firm per IST day, max 3 per group.
+     Check D1 for existing leads first so no path (re-run, generate, cron) can exceed the cap. */
   var savedLeads = [];
   if (env.DB) {
+    var _existingCount = 0;
+    var _existingGroupCounts = {};
+    try {
+      var _exRows = await env.DB.prepare(
+        "SELECT kind, COUNT(*) as cnt FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ? GROUP BY kind"
+      ).bind(firmCode, day).all();
+      if (_exRows && _exRows.results) {
+        for (var _exi = 0; _exi < _exRows.results.length; _exi++) {
+          _existingGroupCounts[_exRows.results[_exi].kind] = _exRows.results[_exi].cnt;
+          _existingCount += _exRows.results[_exi].cnt;
+        }
+      }
+    } catch (e) {}
+    var DAY_CAP = 5;
+    var GROUP_CAP = 3;
     for (var si = 0; si < picked.length; si++) {
+      if (_existingCount >= DAY_CAP) { shortfallReasons.push('day_cap_at_save:' + _existingCount); break; }
       var lead = picked[si];
+      var _lgc = (_existingGroupCounts[lead._groupName] || 0);
+      if (_lgc >= GROUP_CAP) { shortfallReasons.push('group_cap_at_save:' + lead._groupName + ':' + _lgc); continue; }
       /* Stable ID: lead_{placeId} so one place = one lead per firm, never overwrites a different lead */
       var custId = lead.placeId ? 'lead_' + lead.placeId : 'lead_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
       var custData = {
@@ -6738,6 +6748,8 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
           distance: lead._distance,
           enrichment: lead.enrichment || {}
         });
+        _existingCount++;
+        _existingGroupCounts[lead._groupName] = (_existingGroupCounts[lead._groupName] || 0) + 1;
       } catch (e) {
         await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'save_failed', message: String(e.message || e) });
       }
@@ -8951,6 +8963,7 @@ export default {
       var simPhase = body.phase || 'both';
       var simDryRun = !!body.dryRun;
       var simForce = !!body.force;
+      var simUseQueue = !!body.useQueue;
       var ist = new Date(Date.now() + 5.5 * 3600 * 1000);
       var simDay = ist.toISOString().slice(0, 10);
       var SIM_BUDGET = body.wallBudget || 120000;
@@ -8961,25 +8974,51 @@ export default {
       var simFirms = await _collectActiveFirms(env, 'scout:leadprofile:');
       simReport.totalFirms = simFirms.length;
 
-      if (simPhase === 'prepare' || simPhase === 'both') {
-        var toPrepare = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
+      /* If force, clear dedupe keys for target firms */
+      if (simForce) {
+        var _forcePrep = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
+        var _forceSend = simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
+        var _forceTargets = (simPhase === 'both') ? _forcePrep.concat(_forceSend) : (simPhase === 'send') ? _forceSend : _forcePrep;
+        var _forceSeen = new Set();
+        for (var _fi = 0; _fi < _forceTargets.length; _fi++) {
+          var _ffc = _forceTargets[_fi].firmCode;
+          if (_forceSeen.has(_ffc)) continue;
+          _forceSeen.add(_ffc);
+          await env.G7_KV.delete('prep:' + _ffc + ':' + simDay);
+          await env.G7_KV.delete('leads:' + _ffc + ':' + simDay);
+          await env.G7_KV.delete('email:morning:' + _ffc + ':' + simDay);
+          if (env.DB) { try { await env.DB.prepare("DELETE FROM email_log WHERE firm_code = ? AND day = ? AND kind = 'morning'").bind(_ffc, simDay).run(); } catch(e) {} }
+          if (env.DB) { try { await env.DB.prepare("DELETE FROM cron_reports WHERE firm_code = ? AND day = ?").bind(_ffc, simDay).run(); } catch(e) {} }
+          await env.G7_KV.delete('scout:leads:' + _ffc + ':' + simDay);
+        }
+      }
 
-        /* If force, clear dedupe keys only for this slot's firms */
-        if (simForce) {
-          var _forceTargets = (simPhase === 'send' || simPhase === 'both')
-            ? simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; }).concat(toPrepare)
-            : toPrepare;
-          for (var _fi = 0; _fi < _forceTargets.length; _fi++) {
-            var _ffc = _forceTargets[_fi].firmCode;
-            await env.G7_KV.delete('prep:' + _ffc + ':' + simDay);
-            await env.G7_KV.delete('leads:' + _ffc + ':' + simDay);
-            await env.G7_KV.delete('email:morning:' + _ffc + ':' + simDay);
-            if (env.DB) { try { await env.DB.prepare("DELETE FROM email_log WHERE firm_code = ? AND day = ? AND kind = 'morning'").bind(_ffc, simDay).run(); } catch(e) {} }
-            if (env.DB) { try { await env.DB.prepare("DELETE FROM cron_reports WHERE firm_code = ? AND day = ?").bind(_ffc, simDay).run(); } catch(e) {} }
-            await env.G7_KV.delete('scout:leads:' + _ffc + ':' + simDay);
+      /* ── Queue mode: enqueue jobs and return immediately ── */
+      if (simUseQueue && env.CRON_QUEUE) {
+        var _simEnq = { prepare: 0, send: 0 };
+        if (simPhase === 'prepare' || simPhase === 'both') {
+          var _sqPrep = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
+          for (var _sqi = 0; _sqi < _sqPrep.length; _sqi++) {
+            await env.CRON_QUEUE.send({ type: 'prepare', firmCode: _sqPrep[_sqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqPrep[_sqi].emailTime });
+            _simEnq.prepare++;
           }
         }
+        if (simPhase === 'send' || simPhase === 'both') {
+          var _sqSend = simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
+          for (var _ssqi = 0; _ssqi < _sqSend.length; _ssqi++) {
+            await env.CRON_QUEUE.send({ type: 'send', firmCode: _sqSend[_ssqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqSend[_ssqi].emailTime });
+            _simEnq.send++;
+          }
+        }
+        simReport.useQueue = true;
+        simReport.enqueued = _simEnq;
+        simReport.wallMs = Date.now() - simT0;
+        return jsonResponse(simReport);
+      }
 
+      /* ── Inline mode: process firms directly (original behavior) ── */
+      if (simPhase === 'prepare' || simPhase === 'both') {
+        var toPrepare = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
         for (var spi = 0; spi < toPrepare.length; spi++) {
           if (Date.now() - simT0 > SIM_BUDGET) { simReport.budgetExceeded = true; break; }
           var spFirm = toPrepare[spi].firmCode;
@@ -9003,7 +9042,7 @@ export default {
           var ssFirm = toSend[ssi].firmCode;
           try {
             var ssR = await _sendForFirm(env, ssFirm, simDay, { dryRun: simDryRun, emailTime: toSend[ssi].emailTime, currentSlot: simSlot });
-            simReport.firms.push({ firm: ssFirm, action: 'sent', totalMs: ssR.totalMs, leadsStatus: ssR.leadsStatus, leadsFound: ssR.leadsFound, morningEmailStatus: ssR.morningEmailStatus, newsEmailStatus: ssR.newsEmailStatus, moveMissing: ssR.moveMissing, leadsMs: ssR.leadsMs, morningEmailMs: ssR.morningEmailMs, newsEmailMs: ssR.newsEmailMs });
+            simReport.firms.push({ firm: ssFirm, action: 'sent', totalMs: ssR.totalMs, leadsStatus: ssR.leadsStatus, leadsFound: ssR.leadsFound, morningEmailStatus: ssR.morningEmailStatus, morningEmailResendId: ssR.morningEmailResendId, newsEmailStatus: ssR.newsEmailStatus, moveMissing: ssR.moveMissing, leadsMs: ssR.leadsMs, morningEmailMs: ssR.morningEmailMs, newsEmailMs: ssR.newsEmailMs, leadCount: ssR.leadCount, followUpCount: ssR.followUpCount });
           } catch (e) {
             simReport.firms.push({ firm: ssFirm, action: 'send_error', error: String(e.message || e).slice(0, 200) });
           }
@@ -12137,9 +12176,14 @@ export default {
         'RATING: ' + (_qaRating > 0 ? _qaRating + ' stars' : 'unknown') + '\n\n' +
         'Generate a lead profile as JSON. The profile tells a local lead-finding engine WHO to search for near this business.\n\n' +
         'Rules:\n' +
-        '- Exactly 3 groups of potential customers or partners who would buy from this business\n' +
-        '- Groups must be BUYERS of this business\'s product or service. Never include realtors, real estate agents, insurance agents, brokers, or commission-based intermediaries as a customer group unless the business explicitly sells TO them.\n' +
-        '- Each group: name (short, human-readable), placesTypes (1-3 valid Google Places types from this list ONLY: restaurant, cafe, gym, fitness_center, yoga_studio, hotel, school, hospital, clinic, pharmacy, salon, beauty_salon, hair_salon, coworking_space, office, store, clothing_store, supermarket, grocery_store, bakery, bar, spa, wellness_center, dentist, doctor, veterinary_care, pet_store, real_estate_agency, insurance_agency, accounting, lawyer, florist, event_venue, wedding_venue, church, temple, mosque, preschool, university, library, park, community_center, shopping_mall), reason (1 line why they would buy)\n' +
+        '- Exactly 3 groups. Each group must be a type of person or business that would DIRECTLY PAY this business for its service or product.\n' +
+        '- Ask yourself: "Do people at [this place] need and pay for [' + _qaSells + ']?" If the answer is no, do NOT include that group.\n' +
+        '- For services (clinics, gyms, coaching): groups are places where target customers are (offices for working adults who need dental care, schools for students who need coaching). The PEOPLE at these places pay, and that is the connection.\n' +
+        '- For B2B services (CA firms, lawyers): groups are businesses that need the service (retail stores need GST filing, clinics need compliance).\n' +
+        '- WRONG groups: salons for a dental clinic (salon staff don\'t especially need dental work), parks for a gym (park visitors don\'t convert to members), wedding venues for a CA firm (venues already have accountants).\n' +
+        '- RIGHT groups: corporate offices for a clinic (employees need dental care and can be reached via office channels), schools for a coaching centre (students and parents are the buyers), retail stores for a CA firm (store owners need tax filing).\n' +
+        '- Never include realtors, insurance agents, brokers, or commission-based intermediaries unless the business explicitly sells TO them.\n' +
+        '- Each group: name (short, human-readable), placesTypes (1-3 valid Google Places types from this list ONLY: restaurant, cafe, gym, fitness_center, yoga_studio, hotel, school, hospital, clinic, pharmacy, salon, beauty_salon, hair_salon, coworking_space, office, store, clothing_store, supermarket, grocery_store, bakery, bar, spa, wellness_center, dentist, doctor, veterinary_care, pet_store, real_estate_agency, insurance_agency, accounting, lawyer, florist, event_venue, wedding_venue, church, temple, mosque, preschool, university, library, park, community_center, shopping_mall), reason (1 line: WHO pays and WHY they need this service)\n' +
         '- allowedTypes: same as placesTypes (the types this group IS)\n' +
         '- blockedTypes: types that should be EXCLUDED from search results for this group (competitors, irrelevant)\n' +
         '- ownTypes: the Google Places types that describe THIS business (so the firm is never shown as its own lead)\n' +
@@ -14178,149 +14222,114 @@ export default {
        Catch-up: firms past their email time with no morning email get processed. */
     if (env.ENVIRONMENT === 'dev') {
       var _devSlot = String(ist.getHours()).padStart(2, '0') + ':' + (ist.getMinutes() < 30 ? '00' : '30');
-      var WALL_BUDGET = parseInt(env.CRON_BUDGET_MS || '20000', 10);
       var _t0 = Date.now();
       report.slot = _devSlot;
       report.devOnly = true;
       report.phases = {};
 
-      /* ── STEP 0: Resume pending from previous invocations ── */
-      var _pending = await env.G7_KV.get('cron:pending:' + day, 'json');
-      var _pendingReport = { processed: 0, remaining: 0 };
-      if (_pending && _pending.firms && _pending.firms.length > 0) {
-        var _pendRemaining = [];
-        for (var _pi = 0; _pi < _pending.firms.length; _pi++) {
-          if (Date.now() - _t0 > WALL_BUDGET) { _pendRemaining = _pending.firms.slice(_pi); break; }
-          var _pFirm = _pending.firms[_pi];
-          try {
-            if (_pending.phase === 'prepare') {
-              var _ppResult = await _prepareForFirm(env, _pFirm, day, _devSlot);
-              report.firms.push({ firm: _pFirm, action: 'prepared_pending', ms: _ppResult.totalMs });
-            } else {
-              var _psResult = await _sendForFirm(env, _pFirm, day, { currentSlot: _devSlot });
-              report.firms.push({ firm: _pFirm, action: 'sent_pending', ms: _psResult.totalMs });
-            }
-            _pendingReport.processed++;
-          } catch (e) {
-            report.firms.push({ firm: _pFirm, action: 'error_pending', error: String(e.message || e).slice(0, 200) });
-            _pendingReport.processed++;
-          }
-        }
-        if (_pendRemaining.length > 0) {
-          await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: _pending.phase, firms: _pendRemaining, createdAt: new Date().toISOString(), fromSlot: _devSlot }), { expirationTtl: 86400 });
-          _pendingReport.remaining = _pendRemaining.length;
-        } else {
-          try { await env.G7_KV.delete('cron:pending:' + day); } catch (e) {}
-        }
-      }
-      report.phases.pending_catchup = _pendingReport;
-
       /* ── STEP 1: Collect all active firms ── */
       var _allFirms = await _collectActiveFirms(env, 'scout:leadprofile:');
 
-      /* ── STEP 2: Weekly email (unconditional, every firm, own dedupe) ── */
-      var _devWeReport = [];
-      for (var _wi = 0; _wi < _allFirms.length; _wi++) {
-        if (Date.now() - _t0 > WALL_BUDGET) break;
-        var _wFirm = _allFirms[_wi].firmCode;
-        try {
-          var _wResult = await sendWeeklyEmail(env, _wFirm, {});
-          _devWeReport.push({ firm: _wFirm, status: _wResult.status, resendId: _wResult.resendId || null });
-        } catch (e) {
-          _devWeReport.push({ firm: _wFirm, status: 'error', error: String(e.message || e).slice(0, 200) });
-        }
-      }
-      report.weeklyEmail = _devWeReport;
+      /* ── STEP 2: Enqueue jobs via Queue (one message per firm) ── */
+      var _enqueued = { prepare: 0, send: 0, weekly: 0, catchup: 0 };
 
-      /* ── STEP 3: PREPARE phase — news + move for firms whose prep slot = now ── */
-      var _prepReport = { processed: 0, skipped: 0, errors: 0, remaining: 0 };
-      var _firmsToPrepare = _allFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === _devSlot; });
-      /* Also catch missed preps: prep slot < current slot < emailTime and no prep key */
-      for (var _mi = 0; _mi < _allFirms.length; _mi++) {
-        var _mf = _allFirms[_mi];
-        var _mfPrepSlot = _prepSlotFor(_mf.firmCode, _mf.emailTime);
-        if (_slotToMinutes(_mfPrepSlot) < _slotToMinutes(_devSlot) && _slotToMinutes(_devSlot) < _slotToMinutes(_mf.emailTime)) {
-          if (!_firmsToPrepare.some(function(f) { return f.firmCode === _mf.firmCode; })) {
-            _firmsToPrepare.push(_mf);
+      if (env.CRON_QUEUE) {
+        /* Weekly email jobs */
+        for (var _wi = 0; _wi < _allFirms.length; _wi++) {
+          await env.CRON_QUEUE.send({ type: 'weekly', firmCode: _allFirms[_wi].firmCode, day: day, slot: _devSlot });
+          _enqueued.weekly++;
+        }
+
+        /* PREPARE: firms whose prep slot matches current slot, plus missed preps */
+        var _firmsToPrepare = _allFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === _devSlot; });
+        for (var _mi = 0; _mi < _allFirms.length; _mi++) {
+          var _mf = _allFirms[_mi];
+          var _mfPrepSlot = _prepSlotFor(_mf.firmCode, _mf.emailTime);
+          if (_slotToMinutes(_mfPrepSlot) < _slotToMinutes(_devSlot) && _slotToMinutes(_devSlot) < _slotToMinutes(_mf.emailTime)) {
+            if (!_firmsToPrepare.some(function(f) { return f.firmCode === _mf.firmCode; })) {
+              _firmsToPrepare.push(_mf);
+            }
           }
         }
-      }
-      var _prepPending = [];
-      for (var _pri = 0; _pri < _firmsToPrepare.length; _pri++) {
-        if (Date.now() - _t0 > WALL_BUDGET) { _prepPending = _firmsToPrepare.slice(_pri).map(function(f) { return f.firmCode; }); break; }
-        var _prFirm = _firmsToPrepare[_pri].firmCode;
-        /* Skip if already prepared */
-        if (await env.G7_KV.get('prep:' + _prFirm + ':' + day)) { _prepReport.skipped++; report.firms.push({ firm: _prFirm, action: 'prep_skipped' }); continue; }
-        try {
-          var _prResult = await _prepareForFirm(env, _prFirm, day, _devSlot);
-          _prepReport.processed++;
-          report.firms.push({ firm: _prFirm, action: 'prepared', ms: _prResult.totalMs, newsStatus: _prResult.newsStatus, moveStatus: _prResult.moveStatus });
-        } catch (e) {
-          _prepReport.errors++;
-          report.firms.push({ firm: _prFirm, action: 'prep_error', error: String(e.message || e).slice(0, 200) });
+        for (var _pri = 0; _pri < _firmsToPrepare.length; _pri++) {
+          await env.CRON_QUEUE.send({ type: 'prepare', firmCode: _firmsToPrepare[_pri].firmCode, day: day, slot: _devSlot, emailTime: _firmsToPrepare[_pri].emailTime });
+          _enqueued.prepare++;
         }
-      }
-      if (_prepPending.length > 0) {
-        await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'prepare', firms: _prepPending, createdAt: new Date().toISOString(), fromSlot: _devSlot }), { expirationTtl: 86400 });
-        _prepReport.remaining = _prepPending.length;
-      }
-      report.phases.prepare = _prepReport;
 
-      /* ── STEP 4: SEND phase — leads + emails for firms whose emailTime = slot ── */
-      var _sendReport = { processed: 0, skipped: 0, errors: 0, remaining: 0 };
-      var _firmsToSend = _allFirms.filter(function(f) { return f.emailOn && f.emailTime === _devSlot; });
-      var _sendPending = [];
-      for (var _si = 0; _si < _firmsToSend.length; _si++) {
-        if (Date.now() - _t0 > WALL_BUDGET) { _sendPending = _firmsToSend.slice(_si).map(function(f) { return f.firmCode; }); break; }
-        var _sFirm = _firmsToSend[_si].firmCode;
-        try {
-          var _sResult = await _sendForFirm(env, _sFirm, day, { emailTime: _firmsToSend[_si].emailTime, currentSlot: _devSlot });
-          _sendReport.processed++;
-          report.firms.push({ firm: _sFirm, action: 'sent', ms: _sResult.totalMs, leadsFound: _sResult.leadsFound, morningEmail: _sResult.morningEmailStatus, newsEmail: _sResult.newsEmailStatus, moveMissing: _sResult.moveMissing });
-        } catch (e) {
-          _sendReport.errors++;
-          report.firms.push({ firm: _sFirm, action: 'send_error', error: String(e.message || e).slice(0, 200) });
+        /* SEND: firms whose emailTime matches current slot */
+        var _firmsToSend = _allFirms.filter(function(f) { return f.emailOn && f.emailTime === _devSlot; });
+        for (var _si = 0; _si < _firmsToSend.length; _si++) {
+          await env.CRON_QUEUE.send({ type: 'send', firmCode: _firmsToSend[_si].firmCode, day: day, slot: _devSlot, emailTime: _firmsToSend[_si].emailTime });
+          _enqueued.send++;
         }
-      }
-      if (_sendPending.length > 0) {
-        await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'send', firms: _sendPending, createdAt: new Date().toISOString(), fromSlot: _devSlot }), { expirationTtl: 86400 });
-        _sendReport.remaining = _sendPending.length;
-      }
-      report.phases.send = _sendReport;
 
-      /* ── STEP 5: Catch-up — firms past their emailTime with no morning email sent ── */
-      var _catchupReport = { processed: 0, remaining: 0 };
-      var _catchupFirms = [];
-      for (var _cui = 0; _cui < _allFirms.length; _cui++) {
-        var _cf = _allFirms[_cui];
-        if (!_cf.emailOn) continue;
-        if (_slotToMinutes(_cf.emailTime) >= _slotToMinutes(_devSlot)) continue;
-        /* Already sent today? */
-        if (await emailAlreadySent(env, _cf.firmCode, day, 'morning')) continue;
-        _catchupFirms.push(_cf);
-      }
-      var _catchupPending = [];
-      for (var _cci = 0; _cci < _catchupFirms.length; _cci++) {
-        if (Date.now() - _t0 > WALL_BUDGET) { _catchupPending = _catchupFirms.slice(_cci).map(function(f) { return f.firmCode; }); break; }
-        var _ccFirm = _catchupFirms[_cci].firmCode;
-        try {
-          /* Prep if missing */
-          if (!await env.G7_KV.get('prep:' + _ccFirm + ':' + day)) {
-            await _prepareForFirm(env, _ccFirm, day, _devSlot);
+        /* CATCH-UP: firms past their emailTime with no morning email sent */
+        for (var _cui = 0; _cui < _allFirms.length; _cui++) {
+          var _cf = _allFirms[_cui];
+          if (!_cf.emailOn) continue;
+          if (_slotToMinutes(_cf.emailTime) >= _slotToMinutes(_devSlot)) continue;
+          if (await emailAlreadySent(env, _cf.firmCode, day, 'morning')) continue;
+          /* Enqueue as send — the consumer will prep if missing */
+          await env.CRON_QUEUE.send({ type: 'send', firmCode: _cf.firmCode, day: day, slot: _devSlot, emailTime: _cf.emailTime });
+          _enqueued.catchup++;
+        }
+
+        report.phases = { enqueued: _enqueued };
+      } else {
+        /* ── Fallback: no queue binding — process inline (original logic) ── */
+        var WALL_BUDGET = parseInt(env.CRON_BUDGET_MS || '20000', 10);
+
+        /* Weekly email */
+        var _devWeReport = [];
+        for (var _fwi = 0; _fwi < _allFirms.length; _fwi++) {
+          if (Date.now() - _t0 > WALL_BUDGET) break;
+          var _fwFirm = _allFirms[_fwi].firmCode;
+          try {
+            var _fwResult = await sendWeeklyEmail(env, _fwFirm, {});
+            _devWeReport.push({ firm: _fwFirm, status: _fwResult.status });
+          } catch (e) {
+            _devWeReport.push({ firm: _fwFirm, status: 'error' });
           }
-          var _ccResult = await _sendForFirm(env, _ccFirm, day, { emailTime: _catchupFirms[_cci].emailTime, currentSlot: _devSlot });
-          _catchupReport.processed++;
-          report.firms.push({ firm: _ccFirm, action: 'catchup', ms: _ccResult.totalMs, moveMissing: _ccResult.moveMissing });
-        } catch (e) {
-          report.firms.push({ firm: _ccFirm, action: 'catchup_error', error: String(e.message || e).slice(0, 200) });
-          _catchupReport.processed++;
         }
+        report.weeklyEmail = _devWeReport;
+
+        /* Prepare */
+        var _prepReport = { processed: 0, skipped: 0, errors: 0 };
+        var _fbPrepFirms = _allFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === _devSlot; });
+        for (var _fpri = 0; _fpri < _fbPrepFirms.length; _fpri++) {
+          if (Date.now() - _t0 > WALL_BUDGET) break;
+          var _fprFirm = _fbPrepFirms[_fpri].firmCode;
+          if (await env.G7_KV.get('prep:' + _fprFirm + ':' + day)) { _prepReport.skipped++; continue; }
+          try { await _prepareForFirm(env, _fprFirm, day, _devSlot); _prepReport.processed++; }
+          catch (e) { _prepReport.errors++; }
+        }
+        report.phases.prepare = _prepReport;
+
+        /* Send */
+        var _sendReport = { processed: 0, errors: 0 };
+        var _fbSendFirms = _allFirms.filter(function(f) { return f.emailOn && f.emailTime === _devSlot; });
+        for (var _fsi = 0; _fsi < _fbSendFirms.length; _fsi++) {
+          if (Date.now() - _t0 > WALL_BUDGET) break;
+          try { await _sendForFirm(env, _fbSendFirms[_fsi].firmCode, day, { emailTime: _fbSendFirms[_fsi].emailTime, currentSlot: _devSlot }); _sendReport.processed++; }
+          catch (e) { _sendReport.errors++; }
+        }
+        report.phases.send = _sendReport;
+
+        /* Catch-up */
+        var _catchupReport = { processed: 0 };
+        for (var _fci = 0; _fci < _allFirms.length; _fci++) {
+          if (Date.now() - _t0 > WALL_BUDGET) break;
+          var _fcf = _allFirms[_fci];
+          if (!_fcf.emailOn || _slotToMinutes(_fcf.emailTime) >= _slotToMinutes(_devSlot)) continue;
+          if (await emailAlreadySent(env, _fcf.firmCode, day, 'morning')) continue;
+          if (!await env.G7_KV.get('prep:' + _fcf.firmCode + ':' + day)) {
+            try { await _prepareForFirm(env, _fcf.firmCode, day, _devSlot); } catch (e) {}
+          }
+          try { await _sendForFirm(env, _fcf.firmCode, day, { emailTime: _fcf.emailTime, currentSlot: _devSlot }); _catchupReport.processed++; }
+          catch (e) {}
+        }
+        report.phases.catchup = _catchupReport;
       }
-      if (_catchupPending.length > 0) {
-        await kvPut(env, 'cron:pending:' + day, JSON.stringify({ phase: 'send', firms: _catchupPending, createdAt: new Date().toISOString(), fromSlot: _devSlot }), { expirationTtl: 86400 });
-        _catchupReport.remaining = _catchupPending.length;
-      }
-      report.phases.catchup = _catchupReport;
 
       /* ── STEP 6: Billing cron (unchanged) ── */
       var _billingCron = [];
@@ -14872,5 +14881,59 @@ export default {
     try { await recordError(env, { source: 'worker', route: 'cron', kind: 'uncaught', message: String(_uncaught && _uncaught.message || _uncaught) }); } catch(e2) {}
     console.error('Uncaught in scheduled:', _uncaught);
    }
+  },
+
+  /* ── Queue consumer: processes one cron job per message ──
+     Message body: { type: "prepare"|"send", firmCode, day, slot, emailTime }
+     max_batch_size = 1 in wrangler.toml so each invocation = one firm.
+     max_retries = 3, dead_letter_queue = g7-cron-dev-dlq. */
+  async queue(batch, env) {
+    _env = env;
+    for (var _qi = 0; _qi < batch.messages.length; _qi++) {
+      var msg = batch.messages[_qi];
+      var job = msg.body;
+      try {
+        _anthropicColo = 'queue';
+        console.log(JSON.stringify({ queue_job: job.type, firm: job.firmCode, day: job.day, slot: job.slot, attempt: msg.attempts + 1 }));
+
+        if (job.type === 'prepare') {
+          /* Skip if already prepared (idempotent) */
+          if (await env.G7_KV.get('prep:' + job.firmCode + ':' + job.day)) {
+            console.log(JSON.stringify({ queue_skip: 'already_prepared', firm: job.firmCode }));
+            msg.ack();
+            continue;
+          }
+          await _prepareForFirm(env, job.firmCode, job.day, job.slot);
+          msg.ack();
+
+        } else if (job.type === 'send') {
+          /* Skip if morning email already sent (idempotent) */
+          if (await emailAlreadySent(env, job.firmCode, job.day, 'morning')) {
+            console.log(JSON.stringify({ queue_skip: 'already_sent', firm: job.firmCode }));
+            msg.ack();
+            continue;
+          }
+          await _sendForFirm(env, job.firmCode, job.day, { emailTime: job.emailTime, currentSlot: job.slot });
+          msg.ack();
+
+        } else if (job.type === 'weekly') {
+          await sendWeeklyEmail(env, job.firmCode, {});
+          msg.ack();
+
+        } else if (job.type === 'billing') {
+          /* Billing cron runs once, not per-firm — handled inline in scheduled() */
+          msg.ack();
+
+        } else {
+          console.log(JSON.stringify({ queue_unknown_type: job.type, firm: job.firmCode }));
+          msg.ack();
+        }
+
+      } catch (e) {
+        console.error(JSON.stringify({ queue_error: job.type, firm: job.firmCode, attempt: msg.attempts + 1, error: String(e.message || e).slice(0, 300) }));
+        try { await recordError(env, { source: 'worker', route: 'queue', firmCode: job.firmCode, kind: 'queue_' + job.type, message: String(e.message || e).slice(0, 300) }); } catch (e2) {}
+        msg.retry();
+      }
+    }
   }
 };

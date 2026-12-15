@@ -1,6 +1,6 @@
 # G7 Scout — Production Launch Runbook
 
-**Last updated: 14 December 2026**
+**Last updated: 15 December 2026**
 
 ---
 
@@ -94,7 +94,48 @@ Dashboard-managed vars (set via Cloudflare dashboard after first deploy):
 - `COST_CAP_FIRM` (default: `0.50`)
 - `COST_CAP_SHARED` (default: `0.30`)
 
-## 5. Prod cron
+## 5. Prod Cloudflare Queues
+
+Dev uses Cloudflare Queues for one-firm-per-message processing. Prod needs the same setup.
+
+### Create the queue and DLQ
+
+```bash
+source .env.local && npx wrangler queues create g7-cron-prod
+source .env.local && npx wrangler queues create g7-cron-prod-dlq
+```
+
+### Add to `wrangler.toml` (top-level, not under `[env.dev]`)
+
+```toml
+[[queues.producers]]
+queue = "g7-cron-prod"
+binding = "CRON_QUEUE"
+
+[[queues.consumers]]
+queue = "g7-cron-prod"
+max_retries = 3
+dead_letter_queue = "g7-cron-prod-dlq"
+max_batch_size = 1
+max_batch_timeout = 0
+```
+
+### How it works
+
+The cron handler (`scheduled()`) enqueues one message per firm per step:
+- **prepare** jobs: news + Scout's Move + leads, in 4 pre-email slots (06:00–07:30 for 08:00 email)
+- **send** jobs: load prep data, send morning email, send news email
+- **weekly** jobs: weekly digest email
+- **catchup** jobs: any firm past its email time with no morning email sent
+
+The queue consumer (`queue()`) processes one firm per message. Idempotency:
+- Prepare: skips if `prep:{firm}:{day}` already exists in KV
+- Send: skips if `emailAlreadySent()` returns true (D1 `email_log` table)
+- Failed messages retry up to 3 times, then go to the DLQ
+
+If `CRON_QUEUE` binding is missing, cron falls back to inline sequential processing (pre-queue behavior).
+
+## 6. Prod cron
 
 Already configured in `wrangler.toml` top-level:
 
@@ -107,7 +148,7 @@ Prod runs the **full cron schedule** (news, digest, creators, rank, expire, erro
 
 No action needed — cron is restored automatically on deploy.
 
-## 6. Set up `go.gsevnservices.in` link domain
+## 7. Set up `go.gsevnservices.in` link domain
 
 The `/go/:code` routes serve landing pages and track link clicks. To use `go.gsevnservices.in`:
 
@@ -123,7 +164,7 @@ The `/go/:code` routes serve landing pages and track link clicks. To use `go.gse
 
 3. Verify: `curl -I https://go.gsevnservices.in/go/info` should return 200 or 302.
 
-## 7. Dry run
+## 8. Dry run
 
 ```bash
 source .env.local && npx wrangler deploy --dry-run
@@ -132,10 +173,11 @@ source .env.local && npx wrangler deploy --dry-run
 Review the output. Confirm:
 - D1 binding `DB` → `g7-scout-prod`
 - KV binding `G7_KV` → `df5fd3fe75ef4e619c861237df4fc83b`
+- Queue binding `CRON_QUEUE` → `g7-cron-prod` (producer + consumer)
 - Cron: `*/30 * * * *`
 - Vars: `WORKER_URL`, `SITE_URL` (no `ENVIRONMENT`)
 
-## 8. Deploy prod worker
+## 9. Deploy prod worker
 
 **This command is given by Pallav only:**
 
@@ -143,7 +185,7 @@ Review the output. Confirm:
 source .env.local && npx wrangler deploy
 ```
 
-## 9. Re-enable prod pushes
+## 10. Re-enable prod pushes
 
 Prod pushes are currently disabled at the git level. To re-enable:
 
@@ -154,7 +196,7 @@ git push prod main
 
 Then set up GitHub Pages for `gsevnservices.in` custom domain in the repo settings.
 
-## 10. Post-deploy checks
+## 11. Post-deploy checks
 
 ### Dev-only routes return 403/404
 
@@ -278,6 +320,11 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
   65% fewer KV writes. Both well within included allowances at 100+ firms.
   Atomic D1 `INSERT ... ON CONFLICT ... SET usd = usd + ?` eliminates the KV read-modify-write race in `flushCost`.
 
+**Fixed (15 Dec 2026):**
+- **Cloudflare Queues for cron.** Cron handler now enqueues one job per firm per step onto a Cloudflare Queue (`CRON_QUEUE`). Queue consumer processes one firm per message with max 3 retries and a dead-letter queue. Eliminates subrequest-limit failures at scale. Falls back to inline processing if queue binding is absent.
+- **Lead cap enforcement at D1 save point.** Exactly 5 leads per firm per IST day, max 3 per group. Enforced by counting existing D1 rows before each insert — works across re-runs, generate calls, and cron. `_balancePick` Pass 4 (relaxCap) removed.
+- **Quick-analyse group prompt tightened.** Groups must be places where people who would pay for the firm's service can be found. Service vs B2B distinction added. Example: for a dental clinic, groups are "parents at schools" (they need dental care) not "wedding venues" (they don't).
+
 ---
 
 ## Plan requirements
@@ -317,3 +364,7 @@ Free plan: 100 emails/day, 3,000/month. For N paying firms:
 5. **Morning email deduplication.** Dedupe keys are stored in KV with TTLs. Prod KV is empty — no risk of false deduplication, but the first morning email run will generate for all paid firms simultaneously.
 
 6. **Workers Free plan limits.** See "Plan requirements" above. Must upgrade before launch.
+
+7. **KV Free vs Paid tier.** Even on Workers Paid, KV may still be on the Free tier (1,000 writes/day, resets midnight UTC). The Workers Paid plan includes 1M KV writes/month only if the account's billing plan covers KV. Verify via Cloudflare dashboard → Workers & Pages → Plan → check "KV" shows paid tier. The 15 Dec 2026 test hit the 1,000/day limit after ~60 firm creation+analysis cycles. Production at steady state uses ~6 KV writes/firm/day (after migration 0012), so 100 firms = 600 writes/day — fits the free tier. But test/development cycles burn through it fast.
+
+8. **Queue DLQ monitoring.** Messages that fail 3 times land in `g7-cron-prod-dlq`. Monitor this queue periodically. A message in the DLQ means a firm missed its morning pipeline. Admin can re-trigger via `/admin/cron/simulate`.
