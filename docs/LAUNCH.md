@@ -11,6 +11,9 @@
 - [ ] Google Places API key with billing enabled
 - [ ] `gsevnservices.in` DNS pointing to GitHub Pages (or Hostinger)
 - [ ] `go.gsevnservices.in` CNAME ready for Cloudflare Workers route
+- [ ] Rotate the Cloudflare API token (exposed in a dev session); give the new token minimal permissions
+- [ ] Anthropic credits topped up, with auto-reload on
+- [ ] Test the credit alert email
 
 ---
 
