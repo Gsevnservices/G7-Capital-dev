@@ -4399,11 +4399,6 @@ var GROUP_TYPE_RULES = {
    Used to block competitors from ever appearing as leads. */
 async function deriveOwnTypes(env, businessType, cost) {
   if (!businessType) return [];
-  /* Coaching centres have no matching Google Places type.
-     Schools and universities are CUSTOMERS (parents/students), not competitors.
-     Competitors are detected by name keywords instead (see _buildCompetitorKeywords). */
-  var btLower = businessType.toLowerCase();
-  if (/coaching|tuition|tutor|test.?prep|entrance|competitive.?exam/i.test(btLower)) return [];
   var validList = Array.from(VALID_PLACE_TYPES).filter(function(t) {
     return t !== 'establishment' && t !== 'point_of_interest' && t !== 'geocode' &&
            t !== 'neighborhood' && t !== 'political' && t !== 'premise' && t !== 'route' &&
@@ -4571,6 +4566,7 @@ function applyGroupTypeRules(profile) {
       g.blockedTypes = Array.from(bSet2);
     }
   });
+  _reconcileGroupTargetedTypes(profile);
   return profile;
 }
 
@@ -4608,6 +4604,37 @@ async function applyGroupTypeRulesAI(env, profile, businessType, cost) {
       g.blockedTypes = Array.from(bSet);
     }
   }
+  _reconcileGroupTargetedTypes(profile);
+  return profile;
+}
+
+/* ── Reconcile group-targeted types ──
+   A Google type that any of the firm's own groups targets (in placesTypes or
+   allowedTypes) can never appear in ownTypes, exclude, or any group's blockedTypes.
+   Call this AFTER deriveOwnTypes + applyGroupTypeRules/AI. */
+function _reconcileGroupTargetedTypes(profile) {
+  if (!profile || !Array.isArray(profile.groups)) return profile;
+  /* Collect every type that any group targets */
+  var targeted = new Set();
+  profile.groups.forEach(function(g) {
+    (g.placesTypes || []).forEach(function(t) { targeted.add(t); });
+    (g.allowedTypes || []).forEach(function(t) { targeted.add(t); });
+  });
+  if (targeted.size === 0) return profile;
+  /* Strip from ownTypes */
+  if (Array.isArray(profile.ownTypes)) {
+    profile.ownTypes = profile.ownTypes.filter(function(t) { return !targeted.has(t); });
+  }
+  /* Strip from exclude */
+  if (Array.isArray(profile.exclude)) {
+    profile.exclude = profile.exclude.filter(function(t) { return !targeted.has(t); });
+  }
+  /* Strip from each group's blockedTypes */
+  profile.groups.forEach(function(g) {
+    if (Array.isArray(g.blockedTypes)) {
+      g.blockedTypes = g.blockedTypes.filter(function(t) { return !targeted.has(t); });
+    }
+  });
   return profile;
 }
 
@@ -4796,12 +4823,6 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
   profile.areas = (Array.isArray(profile.areas) ? profile.areas : []).slice(0, 8).map(function(a) { return String(a).slice(0, 80); });
   profile.radiusKm = typeof profile.radiusKm === 'number' ? Math.min(profile.radiusKm, 15) : 3;
   profile.exclude = (Array.isArray(profile.exclude) ? profile.exclude : []).slice(0, 20).map(function(e) { return String(e).slice(0, 60).toLowerCase(); });
-  /* For coaching firms, schools/colleges/universities are CUSTOMERS, not competitors.
-     Remove education types from the exclude list so they pass through as leads. */
-  if (/coaching|tuition|tutor|test.?prep|entrance|competitive.?exam/i.test(typeLine || '')) {
-    var _eduTypes = new Set(['school','university','secondary_school','primary_school','preschool','educational_institution','library']);
-    profile.exclude = profile.exclude.filter(function(e) { return !_eduTypes.has(e); });
-  }
   /* Correct invalid types and expand synonyms */
   correctProfileTypes(profile);
   /* Derive allowed/blocked type rules per group (AI with keyword fallback) */
@@ -4813,6 +4834,8 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
     if (_bizLine) _bizType = _bizLine[1].trim();
   }
   await applyGroupTypeRulesAI(env, profile, _bizType, cost);
+  /* General rule: a type any group targets can never be in ownTypes/exclude/blockedTypes */
+  _reconcileGroupTargetedTypes(profile);
   /* Preserve confirmedAt from existing profile if re-generating */
   var _existingProf = await getLeadProfile(env, firmCode);
   profile.confirmedAt = (_existingProf && _existingProf.confirmedAt) || new Date().toISOString();
@@ -14296,7 +14319,40 @@ export default {
       return jsonResponse({ ok: true, event: _twbEvent, firm: _twbFirm, plan: _twbPlan, status: 'active', periodEnd: _twbEnd, emailId: _twbEmailId, isQuickPath: !!(await env.G7_KV.get('firms:' + _twbFirm + ':scout_state', 'json') || {}).businessData?.quickPath });
     }
 
-    // ── Catch-all 404 ─────────────────────────────────────────────────────────
+    // ── POST /admin/rebuild-profile — dev-only: re-derive ownTypes + type rules for a firm ──
+    if (request.method === 'POST' && path === '/admin/rebuild-profile') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _rpBody;
+      try { _rpBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_rpBody.adminPassword || _rpBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      var _rpFirm = String(_rpBody.firmCode || '').toUpperCase().trim();
+      if (!_rpFirm) return jsonResponse({ error: 'firmCode is required' }, 400);
+      var _rpProfile = await getLeadProfile(env, _rpFirm);
+      if (!_rpProfile) return jsonResponse({ error: 'no_profile', detail: 'No lead profile found for ' + _rpFirm }, 404);
+      var _rpCost = newCostAccum();
+      /* Get business type from market context */
+      var _rpCtx = await getMarketContext(env, _rpFirm);
+      var _rpBizType = '';
+      if (_rpCtx && _rpCtx.context) {
+        var _rpTm = _rpCtx.context.match(/BUSINESS:\s*[^|]+\|\s*([^|]+)/);
+        if (_rpTm) _rpBizType = _rpTm[1].trim();
+      }
+      /* Re-derive ownTypes */
+      _rpProfile.ownTypes = await deriveOwnTypes(env, _rpBizType, _rpCost);
+      /* Re-derive type rules per group */
+      await applyGroupTypeRulesAI(env, _rpProfile, _rpBizType, _rpCost);
+      /* Reconcile: group-targeted types can't be in ownTypes/exclude/blockedTypes */
+      _reconcileGroupTargetedTypes(_rpProfile);
+      /* Save */
+      await saveLeadProfile(env, _rpFirm, _rpProfile);
+      return jsonResponse({
+        ok: true, firm: _rpFirm,
+        ownTypes: _rpProfile.ownTypes,
+        exclude: _rpProfile.exclude,
+        groups: _rpProfile.groups.map(function(g) { return { name: g.name, allowedTypes: g.allowedTypes, blockedTypes: g.blockedTypes }; })
+      });
+    }
+
     // ── POST /admin/firms/soft-delete — dev-only: soft-delete a test firm ──
     // Sets deleted_at on the user record. Login returns 403.
     if (request.method === 'POST' && path === '/admin/firms/soft-delete') {
