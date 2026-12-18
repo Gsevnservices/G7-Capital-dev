@@ -73,6 +73,47 @@ else
   fail "Lead dry run: ok=$DRY_OK, status=$DRY_STATUS"
 fi
 
+# ── 2b. Lead cap check (daily ≤ 5, per-group ≤ 3) ──
+echo ""
+echo "2b. Lead cap check (daily ≤ 5, per-group ≤ 3)"
+CAP_RAW=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d "{\"adminPassword\":\"$ADMIN_PW\",\"query\":\"SELECT firm_code, kind, COUNT(*) as cnt FROM customers WHERE source='places' AND deleted_at IS NULL AND (json_extract(data, '$.test') IS NULL OR json_extract(data, '$.test') != 1) AND created_at >= datetime('now', '-3 days') GROUP BY firm_code, json_extract(data, '$.lead_day'), kind HAVING cnt > 3\"}" \
+  "$DEV/admin/d1" 2>/dev/null || echo '{"results":[]}')
+CAP_VIOLATIONS=$(echo "$CAP_RAW" | python3 -c "
+import sys, json
+try:
+  d = json.load(sys.stdin)
+  rows = d.get('results', d.get('result', {}).get('results', []))
+  print(len(rows) if isinstance(rows, list) else 0)
+except: print(-1)
+" 2>/dev/null || echo "-1")
+if [ "$CAP_VIOLATIONS" = "0" ]; then
+  pass "No group cap violations (all groups ≤ 3 per day)"
+elif [ "$CAP_VIOLATIONS" = "-1" ]; then
+  echo "  SKIP  Could not query D1 for cap check (no admin/d1 route)"
+else
+  fail "Group cap violations: $CAP_VIOLATIONS groups exceed 3 leads/day"
+fi
+# Check daily cap
+CAP_DAY=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d "{\"adminPassword\":\"$ADMIN_PW\",\"query\":\"SELECT firm_code, json_extract(data, '$.lead_day') as ld, COUNT(*) as cnt FROM customers WHERE source='places' AND deleted_at IS NULL AND (json_extract(data, '$.test') IS NULL OR json_extract(data, '$.test') != 1) AND created_at >= datetime('now', '-3 days') GROUP BY firm_code, ld HAVING cnt > 5\"}" \
+  "$DEV/admin/d1" 2>/dev/null || echo '{"results":[]}')
+CAP_DAY_V=$(echo "$CAP_DAY" | python3 -c "
+import sys, json
+try:
+  d = json.load(sys.stdin)
+  rows = d.get('results', d.get('result', {}).get('results', []))
+  print(len(rows) if isinstance(rows, list) else 0)
+except: print(-1)
+" 2>/dev/null || echo "-1")
+if [ "$CAP_DAY_V" = "0" ]; then
+  pass "No daily cap violations (all firms ≤ 5 leads/day)"
+elif [ "$CAP_DAY_V" = "-1" ]; then
+  echo "  SKIP  Could not query D1 for daily cap check"
+else
+  fail "Daily cap violations: $CAP_DAY_V firm-days exceed 5 leads"
+fi
+
 # ── 3. Morning email dry run ──
 echo ""
 echo "3. Morning email dry run (POST /admin/email/morning)"

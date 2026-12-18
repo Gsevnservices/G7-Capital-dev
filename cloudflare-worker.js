@@ -6851,6 +6851,48 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'save_failed', message: String(e.message || e) });
       }
     }
+
+    /* ── Post-save cap enforcement ──────────────────────────────────────────
+       A concurrent queue consumer on a different colo can bypass the in-loop
+       caps because KV and D1 reads are eventually consistent across colos.
+       Re-query D1 for the definitive count and soft-delete any excess. */
+    try {
+      var _psRows = await env.DB.prepare(
+        "SELECT id, kind FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC +
+        " AND json_extract(data, '$.lead_day') = ? ORDER BY created_at ASC"
+      ).bind(firmCode, day).all();
+      if (_psRows && _psRows.results && _psRows.results.length > DAY_CAP) {
+        var _psIds = _psRows.results.slice(DAY_CAP).map(function(r) { return r.id; });
+        for (var _psi = 0; _psi < _psIds.length; _psi++) {
+          await env.DB.prepare("UPDATE customers SET deleted_at = datetime('now') WHERE firm_code = ? AND id = ?").bind(firmCode, _psIds[_psi]).run();
+        }
+        savedLeads = savedLeads.filter(function(sl) { return _psIds.indexOf(sl.id) === -1; });
+        console.log(JSON.stringify({ cap_cleanup: firmCode, day: day, deleted: _psIds.length, reason: 'day_cap' }));
+      }
+      /* Per-group cap: soft-delete excess within each group */
+      var _pgRows = await env.DB.prepare(
+        "SELECT id, kind FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC +
+        " AND json_extract(data, '$.lead_day') = ? AND deleted_at IS NULL ORDER BY kind, created_at ASC"
+      ).bind(firmCode, day).all();
+      if (_pgRows && _pgRows.results) {
+        var _pgCounts = {};
+        var _pgDel = [];
+        for (var _pgi = 0; _pgi < _pgRows.results.length; _pgi++) {
+          var _pgr = _pgRows.results[_pgi];
+          _pgCounts[_pgr.kind] = (_pgCounts[_pgr.kind] || 0) + 1;
+          if (_pgCounts[_pgr.kind] > GROUP_CAP) _pgDel.push(_pgr.id);
+        }
+        for (var _pgdi = 0; _pgdi < _pgDel.length; _pgdi++) {
+          await env.DB.prepare("UPDATE customers SET deleted_at = datetime('now') WHERE firm_code = ? AND id = ?").bind(firmCode, _pgDel[_pgdi]).run();
+        }
+        if (_pgDel.length > 0) {
+          savedLeads = savedLeads.filter(function(sl) { return _pgDel.indexOf(sl.id) === -1; });
+          console.log(JSON.stringify({ cap_cleanup: firmCode, day: day, deleted: _pgDel.length, reason: 'group_cap' }));
+        }
+      }
+    } catch (e) {
+      console.log(JSON.stringify({ cap_cleanup_error: firmCode, error: String(e.message || e).slice(0, 200) }));
+    }
   }
 
   /* Append tracked links to first_message when myLink is on */
@@ -9062,7 +9104,7 @@ export default {
       var simForce = !!body.force;
       var simUseQueue = !!body.useQueue;
       var ist = new Date(Date.now() + 5.5 * 3600 * 1000);
-      var simDay = ist.toISOString().slice(0, 10);
+      var simDay = (body.day && /^\d{4}-\d{2}-\d{2}$/.test(String(body.day))) ? String(body.day) : ist.toISOString().slice(0, 10);
       var SIM_BUDGET = body.wallBudget || 120000;
       var simT0 = Date.now();
       var simReport = { day: simDay, simSlot: simSlot, phase: simPhase, dryRun: simDryRun, firms: [] };
@@ -14317,6 +14359,23 @@ export default {
       }
 
       return jsonResponse({ ok: true, event: _twbEvent, firm: _twbFirm, plan: _twbPlan, status: 'active', periodEnd: _twbEnd, emailId: _twbEmailId, isQuickPath: !!(await env.G7_KV.get('firms:' + _twbFirm + ':scout_state', 'json') || {}).businessData?.quickPath });
+    }
+
+    // ── POST /admin/d1 — dev-only: read-only D1 query for diagnostics ──
+    if (request.method === 'POST' && path === '/admin/d1') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _d1Body;
+      try { _d1Body = await request.json(); } catch (_e) { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_d1Body.adminPassword || _d1Body.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      var _d1q = String(_d1Body.query || '').trim();
+      if (!_d1q || !/^SELECT\s/i.test(_d1q)) return jsonResponse({ error: 'SELECT queries only' }, 400);
+      if (!env.DB) return jsonResponse({ error: 'no D1' }, 500);
+      try {
+        var _d1r = await env.DB.prepare(_d1q).all();
+        return jsonResponse({ results: _d1r.results || [] });
+      } catch (_d1e) {
+        return jsonResponse({ error: String(_d1e.message || _d1e).slice(0, 300) }, 400);
+      }
     }
 
     // ── POST /admin/rebuild-profile — dev-only: re-derive ownTypes + type rules for a firm ──
