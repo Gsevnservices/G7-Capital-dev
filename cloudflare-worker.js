@@ -4399,6 +4399,11 @@ var GROUP_TYPE_RULES = {
    Used to block competitors from ever appearing as leads. */
 async function deriveOwnTypes(env, businessType, cost) {
   if (!businessType) return [];
+  /* Coaching centres have no matching Google Places type.
+     Schools and universities are CUSTOMERS (parents/students), not competitors.
+     Competitors are detected by name keywords instead (see _buildCompetitorKeywords). */
+  var btLower = businessType.toLowerCase();
+  if (/coaching|tuition|tutor|test.?prep|entrance|competitive.?exam/i.test(btLower)) return [];
   var validList = Array.from(VALID_PLACE_TYPES).filter(function(t) {
     return t !== 'establishment' && t !== 'point_of_interest' && t !== 'geocode' &&
            t !== 'neighborhood' && t !== 'political' && t !== 'premise' && t !== 'route' &&
@@ -4791,6 +4796,12 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
   profile.areas = (Array.isArray(profile.areas) ? profile.areas : []).slice(0, 8).map(function(a) { return String(a).slice(0, 80); });
   profile.radiusKm = typeof profile.radiusKm === 'number' ? Math.min(profile.radiusKm, 15) : 3;
   profile.exclude = (Array.isArray(profile.exclude) ? profile.exclude : []).slice(0, 20).map(function(e) { return String(e).slice(0, 60).toLowerCase(); });
+  /* For coaching firms, schools/colleges/universities are CUSTOMERS, not competitors.
+     Remove education types from the exclude list so they pass through as leads. */
+  if (/coaching|tuition|tutor|test.?prep|entrance|competitive.?exam/i.test(typeLine || '')) {
+    var _eduTypes = new Set(['school','university','secondary_school','primary_school','preschool','educational_institution','library']);
+    profile.exclude = profile.exclude.filter(function(e) { return !_eduTypes.has(e); });
+  }
   /* Correct invalid types and expand synonyms */
   correctProfileTypes(profile);
   /* Derive allowed/blocked type rules per group (AI with keyword fallback) */
@@ -4962,6 +4973,12 @@ function _buildCompetitorKeywords(ownTypes, businessType) {
     supermarket: ['supermarket', 'mart']
   };
   var kws = new Set();
+  /* Coaching-specific competitor keywords: other coaching/tuition centres
+     but NOT schools, colleges, hostels — those are customers. */
+  if (/coaching|tuition|tutor|test.?prep|entrance|competitive.?exam/i.test(businessType || '')) {
+    ['coaching', 'tuition', 'tutorial', 'test prep', 'neet coaching', 'iit coaching', 'upsc coaching'].forEach(function(k) { kws.add(k); });
+    return kws;
+  }
   (ownTypes || []).forEach(function(t) {
     var tl = t.toLowerCase();
     kws.add(tl.replace(/_/g, ' '));
@@ -5012,7 +5029,10 @@ var GENERIC_PLACE_TYPES = new Set([
   'local_business', 'business', 'health', 'food', 'finance',
   'general_contractor', 'professional_services', 'shopping_mall',
   'sublocality', 'locality', 'premise', 'street_address',
-  'room', 'floor', 'geocode', 'route'
+  'room', 'floor', 'geocode', 'route',
+  /* association_or_organization covers RWAs, clubs, societies —
+     too broad to reject on; Haiku fit check decides using name + reviews. */
+  'association_or_organization'
 ]);
 
 async function filterPlacesCandidates(env, firmCode, candidates, profile, ownCategory) {
