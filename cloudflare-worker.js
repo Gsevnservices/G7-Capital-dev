@@ -2473,26 +2473,69 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   var user = await env.G7_KV.get('auth:users:' + firmCode, 'json');
   if (!user || !user.recoveryEmail) return { status: 'no_email' };
 
-  /* ── Load today's leads (generate if missing, within cap) ── */
-  var todayKey = 'scout:leads:' + firmCode + ':' + day;
-  var leadsData = await env.G7_KV.get(todayKey, 'json');
-  var _leadGenStatus = leadsData ? 'cached' : null;
-  if (!leadsData) {
+  /* ── Load today's leads from D1 (primary) with KV fallback, generate if missing ── */
+  var leads = [];
+  var _leadGenStatus = null;
+  if (env.DB) {
+    try {
+      var _mlRows = await env.DB.prepare(
+        "SELECT id, name, phone, kind, data FROM customers WHERE firm_code = ? AND " +
+        LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ? AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 5"
+      ).bind(firmCode, day).all();
+      if (_mlRows && _mlRows.results && _mlRows.results.length > 0) {
+        leads = _mlRows.results.map(function(r) {
+          var _d = {}; try { _d = JSON.parse(r.data || '{}'); } catch(_pe) {}
+          return { id: r.id, name: r.name, phone: r.phone, group: _d.group || r.kind,
+            fitReason: _d.fit_reason, fitScore: _d.fit_score, channels: _d.channels,
+            messages: _d.messages, mapsUrl: _d.mapsUrl, website: _d.website || '',
+            area: _d.area, enrichment: _d.enrichment || {} };
+        });
+        _leadGenStatus = 'd1';
+      }
+    } catch (_d1e) {}
+  }
+  /* KV fallback if D1 returned nothing */
+  if (leads.length === 0) {
+    var todayKey = 'scout:leads:' + firmCode + ':' + day;
+    var leadsData = await env.G7_KV.get(todayKey, 'json');
+    if (leadsData && Array.isArray(leadsData.leads) && leadsData.leads.length > 0) {
+      leads = leadsData.leads;
+      _leadGenStatus = 'kv_cached';
+    }
+  }
+  /* If still no leads, try generating them */
+  if (leads.length === 0 && !_leadGenStatus) {
     var cost = newCostAccum();
     var _costBucket = (opts && opts.adminCost) ? 'ADMIN' : firmCode;
     try {
       var genResult = await runLeadsForFirm(env, firmCode, day, cost, { scheduled: true });
       _leadGenStatus = genResult.status || 'unknown';
       await flushCost(env, day, _costBucket, cost);
-      if (genResult.status === 'ok' || genResult.status === 'already_generated') {
-        leadsData = await env.G7_KV.get(todayKey, 'json');
+      if ((genResult.status === 'ok' || genResult.status === 'already_generated') && genResult.leads) {
+        leads = genResult.leads;
+      } else if (genResult.status === 'ok' || genResult.status === 'already_generated') {
+        /* Leads saved to D1 — re-read them */
+        try {
+          var _ml2 = await env.DB.prepare(
+            "SELECT id, name, phone, kind, data FROM customers WHERE firm_code = ? AND " +
+            LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ? AND deleted_at IS NULL ORDER BY created_at ASC LIMIT 5"
+          ).bind(firmCode, day).all();
+          if (_ml2 && _ml2.results) {
+            leads = _ml2.results.map(function(r) {
+              var _d = {}; try { _d = JSON.parse(r.data || '{}'); } catch(_pe) {}
+              return { id: r.id, name: r.name, phone: r.phone, group: _d.group || r.kind,
+                fitReason: _d.fit_reason, fitScore: _d.fit_score, channels: _d.channels,
+                messages: _d.messages, mapsUrl: _d.mapsUrl, website: _d.website || '',
+                area: _d.area, enrichment: _d.enrichment || {} };
+            });
+          }
+        } catch (_e) {}
       }
     } catch (e) {
       _leadGenStatus = 'error';
       try { await recordError(env, { source: 'worker', route: 'morning-email', firmCode: firmCode, kind: 'lead_gen', message: String(e.message || e) }); } catch(e2) {}
     }
   }
-  var leads = (leadsData && Array.isArray(leadsData.leads)) ? leadsData.leads : [];
 
   /* ── Load follow-ups due today ── */
   var pipeline = await loadCustomersForFirm(env, firmCode);
@@ -6109,8 +6152,32 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var profileJson = await getLeadProfile(env, firmCode);
   if (profileJson) { correctProfileTypes(profileJson); applyGroupTypeRules(profileJson); }
 
-  /* Check if leads already generated today — skip in dry run */
+  /* ── Dedup via D1 lead_runs: INSERT OR IGNORE claims this day.
+       If the row already exists (changes=0), return today's leads from D1. ── */
   var todayKey = 'scout:leads:' + firmCode + ':' + day;
+  if (!dryRun && env.DB) {
+    try {
+      var _lrResult = await env.DB.prepare(
+        "INSERT OR IGNORE INTO lead_runs (firm_code, day) VALUES (?, ?)"
+      ).bind(firmCode, day).run();
+      if (_lrResult && _lrResult.meta && _lrResult.meta.changes === 0) {
+        /* Another run already claimed this day — return today's leads from D1 */
+        var _existLeads = await env.DB.prepare(
+          "SELECT id, name, phone, kind, data FROM customers WHERE firm_code = ? AND " +
+          LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ? ORDER BY created_at ASC LIMIT 5"
+        ).bind(firmCode, day).all();
+        var _retLeads = (_existLeads && _existLeads.results) ? _existLeads.results.map(function(r) {
+          var _d = {}; try { _d = JSON.parse(r.data || '{}'); } catch(_pe) {}
+          return { id: r.id, name: r.name, phone: r.phone, group: _d.group || r.kind,
+            fitReason: _d.fit_reason, fitScore: _d.fit_score, channels: _d.channels,
+            messages: _d.messages, mapsUrl: _d.mapsUrl, website: _d.website || '',
+            area: _d.area, enrichment: _d.enrichment || {} };
+        }) : [];
+        return { status: 'already_generated', found: _retLeads.length, leads: _retLeads };
+      }
+    } catch (_lrErr) { /* lead_runs table may not exist — fall through to KV guard */ }
+  }
+  /* KV fallback guard (remove once lead_runs migration is confirmed everywhere) */
   if (!dryRun) {
     var existing = await env.G7_KV.get(todayKey);
     if (existing) return { status: 'already_generated' };
@@ -6125,6 +6192,21 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       if (_capRow && _capRow.cnt >= 5) return { status: 'daily_cap', found: _capRow.cnt };
     } catch (e) {}
   }
+
+  /* ── Hard Places limit: at most 6 text searches per firm per IST day ── */
+  var HARD_PLACES_LIMIT = 6;
+  var _priorPlacesText = 0;
+  if (!dryRun && env.DB) {
+    try {
+      var _costRow = await env.DB.prepare(
+        "SELECT places_text FROM cost_daily WHERE firm_code = ? AND day = ?"
+      ).bind(firmCode, day).first();
+      if (_costRow && _costRow.places_text) {
+        _priorPlacesText = Math.round(_costRow.places_text / 0.035);
+      }
+    } catch (_pe) {}
+  }
+  var _placesRemaining = Math.max(0, HARD_PLACES_LIMIT - _priorPlacesText);
 
   /* Budget check:
      - User-triggered: normal per-plan cap ($0.35 free, $0.50 paid)
@@ -6369,11 +6451,55 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       if (!dryRun) await writePool(env, firmCode, fRes.candidates);
       pool = pool.concat(fRes.candidates);
       if (textSearchCalls > 1) shortfallReasons.push('extra_search:' + g.name);
-      /* Track exhausted groups: 0 new candidates means this group is dry */
+      /* Track exhausted groups: 0 new candidates means this group is dry in home area */
       var newCount = pool.length - poolBefore;
       if (newCount === 0) {
-        _exhaustedGroups.add(g.name);
-        shortfallReasons.push('group_exhausted:' + g.name);
+        /* Step-out: try neighbour areas if available (up to 3 rings) */
+        var _nbAreas = g.neighbourAreas || [];
+        var _nbRing = g._currentRing || 0; /* How many rings we've already tried */
+        var _nbFound = false;
+        while (_nbRing < Math.min(_nbAreas.length, 3) && !_nbFound && textSearchCalls < MAX_SEARCHES && (textSearchCalls + _priorPlacesText) < HARD_PLACES_LIMIT) {
+          var _nbArea = _nbAreas[_nbRing];
+          var _nbQ = qs[0] + ' near ' + _nbArea + (city ? ', ' + city : '');
+          var _nbCoord = (profileJson.areaCoords || {})[_nbArea];
+          var _nbLat = _nbCoord ? _nbCoord.lat : 0;
+          var _nbLng = _nbCoord ? _nbCoord.lng : 0;
+          try {
+            var _nbRes = await placesTextSearch(env, _nbQ, _nbLat, _nbLng, radiusM, 20);
+            textSearchCalls++;
+            _nbRes = _nbRes.filter(function(r) {
+              if (g.minReviews && r.reviews < g.minReviews) return false;
+              if (g.maxReviews && r.reviews > g.maxReviews) return false;
+              return true;
+            });
+            _nbRes.forEach(function(r) {
+              r._groupName = g.name; r._groupOffer = g.offer || '';
+              r._groupChannel = g.channel || 'message'; r._area = _nbArea;
+              r._query = qs[0]; r._distance = (_nbLat && _nbLng && r.lat && r.lng) ? haversineKm(_nbLat, _nbLng, r.lat, r.lng) : null;
+            });
+            var _nbFilt = await filterPlacesCandidates(env, firmCode, _nbRes, profileJson, ownCategory);
+            droppedByType += _nbFilt.droppedByType;
+            if (_nbFilt.drops) allDrops = allDrops.concat(_nbFilt.drops);
+            if (!dryRun) await writePool(env, firmCode, _nbFilt.candidates);
+            pool = pool.concat(_nbFilt.candidates);
+            if (_nbFilt.candidates.length > 0) {
+              _nbFound = true;
+              shortfallReasons.push('area_stepped:' + g.name + ':' + _nbArea);
+              _expandedAreas.push(_nbArea + ' (step-out ring ' + (_nbRing + 1) + ')');
+            }
+          } catch (_nbErr) {
+            textSearchCalls++;
+            shortfallReasons.push('stepout_failed:' + _nbArea + ':' + String(_nbErr.message || _nbErr).slice(0, 60));
+          }
+          _nbRing++;
+        }
+        /* Track ring progress for this group */
+        g._currentRing = _nbRing;
+        newCount = pool.length - poolBefore;
+        if (newCount === 0) {
+          _exhaustedGroups.add(g.name);
+          shortfallReasons.push('group_exhausted:' + g.name);
+        }
       }
       return newCount;
     } catch (e) {
@@ -6454,9 +6580,10 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var scored = [];
   var picked = [];
   var groupCounts = {};
-  var MAX_SEARCHES = 4;
+  var MAX_SEARCHES = Math.min(4, _placesRemaining);
   /* opts.maxSearches caps normal retry loop; expansion gets remaining budget up to MAX_SEARCHES */
-  var _normalSearchCap = (opts && opts.maxSearches > 0) ? opts.maxSearches : MAX_SEARCHES;
+  var _normalSearchCap = (opts && opts.maxSearches > 0) ? Math.min(opts.maxSearches, _placesRemaining) : MAX_SEARCHES;
+  var _consecutiveZeroScored = 0; /* Stop early if 4 searches produce 0 scored candidates */
   /* Track expanded areas for logging */
   var _expandedAreas = [];
 
@@ -6495,7 +6622,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
      Skip groups that returned 0 new candidates (exhausted). */
   var _searchOffset = 1;
   var _areaRotation = 0;
-  while (picked.length < PICK_TARGET && textSearchCalls < _normalSearchCap) {
+  while (picked.length < PICK_TARGET && textSearchCalls < _normalSearchCap && _consecutiveZeroScored < 4) {
     /* First try: find an unsearched group */
     var _nextGIdx = -1;
     for (var _ug = 0; _ug < enabledGroups.length; _ug++) {
@@ -6539,9 +6666,13 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         var _scoredIdsN = new Set(newScored.map(function(s) { return s.placeId; }));
         newCandidates.forEach(function(p) { if (!_scoredIdsN.has(p.placeId)) allDrops.push({ name: p.name, reason: 'fit_below_6' }); });
         scored = scored.concat(newScored);
+        if (newScored.length === 0) { _consecutiveZeroScored++; } else { _consecutiveZeroScored = 0; }
       } catch (e) {
+        _consecutiveZeroScored++;
         shortfallReasons.push('score_failed_retry:' + String(e.message || e).slice(0, 100));
       }
+    } else {
+      _consecutiveZeroScored++;
     }
     /* Re-pick from the full scored set (still strict cap — searches remain) */
     var bpN = _balancePick(scored);
@@ -6550,7 +6681,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   }
 
   /* ── Area expansion: if fewer than 5 picks and searches remain, widen radius then try neighbouring areas ── */
-  if (picked.length < PICK_TARGET && textSearchCalls < MAX_SEARCHES) {
+  if (picked.length < PICK_TARGET && textSearchCalls < MAX_SEARCHES && (textSearchCalls + _priorPlacesText) < HARD_PLACES_LIMIT && _consecutiveZeroScored < 4) {
     /* First: 2× radius on a non-exhausted group (prefer non-exhausted) */
     var _expRadius = Math.min((profileJson.radiusKm || 3) * 2, 10) * 1000;
     var _expGIdx = groupIdx % enabledGroups.length;
@@ -6617,9 +6748,9 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   }
 
   /* ── Zero-lead safety: if 0 picks with unused searches, try more groups ── */
-  if (picked.length === 0 && !dryRun && textSearchCalls < MAX_SEARCHES) {
+  if (picked.length === 0 && !dryRun && textSearchCalls < MAX_SEARCHES && (textSearchCalls + _priorPlacesText) < HARD_PLACES_LIMIT && _consecutiveZeroScored < 4) {
     shortfallReasons.push('zero_pick_retry');
-    while (picked.length === 0 && textSearchCalls < MAX_SEARCHES) {
+    while (picked.length === 0 && textSearchCalls < MAX_SEARCHES && (textSearchCalls + _priorPlacesText) < HARD_PLACES_LIMIT && _consecutiveZeroScored < 4) {
       var _retryIdx = (groupIdx + textSearchCalls) % enabledGroups.length;
       await _searchOneGroup(_retryIdx, dayOfYear + textSearchCalls + 10);
       _dedupeAndEnrich();
@@ -6868,6 +6999,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         }
         savedLeads = savedLeads.filter(function(sl) { return _psIds.indexOf(sl.id) === -1; });
         console.log(JSON.stringify({ cap_cleanup: firmCode, day: day, deleted: _psIds.length, reason: 'day_cap' }));
+        try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'cap_cleanup', message: 'Day cap enforcement deleted ' + _psIds.length + ' excess leads for ' + day }); } catch(e) {}
       }
       /* Per-group cap: soft-delete excess within each group */
       var _pgRows = await env.DB.prepare(
@@ -6888,6 +7020,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         if (_pgDel.length > 0) {
           savedLeads = savedLeads.filter(function(sl) { return _pgDel.indexOf(sl.id) === -1; });
           console.log(JSON.stringify({ cap_cleanup: firmCode, day: day, deleted: _pgDel.length, reason: 'group_cap' }));
+          try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'cap_cleanup', message: 'Group cap enforcement deleted ' + _pgDel.length + ' excess leads for ' + day }); } catch(e) {}
         }
       }
     } catch (e) {
@@ -6949,6 +7082,117 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     await kvPut(env, _rotKey, JSON.stringify({ priorityGroup: _zeroGroup, day: day }), { expirationTtl: 2 * 86400 });
   } else {
     try { await env.G7_KV.delete(_rotKey); } catch(e) {}
+  }
+
+  /* ── Profile maintenance: step-out neighbour discovery + group replacement ──
+     Runs after the save loop so it doesn't slow down lead delivery.
+     Modifies the profile for future runs. */
+  if (!dryRun && _exhaustedGroups.size > 0) {
+    var _profileChanged = false;
+
+    /* (a) Step-out: discover neighbouring localities for exhausted groups that lack them */
+    for (var _soI = 0; _soI < enabledGroups.length; _soI++) {
+      var _soG = enabledGroups[_soI];
+      if (!_exhaustedGroups.has(_soG.name)) continue;
+      if (_soG.neighbourAreas && _soG.neighbourAreas.length >= 3) continue; /* Already have enough */
+      var _soArea = areas[0] || _defArea;
+      if (!_soArea) continue;
+      try {
+        /* Ask Haiku for neighbouring localities */
+        var _soPrompt = 'List the 5 nearest neighbouring localities/areas to "' + _soArea + '"' +
+          (city ? ' in ' + city : '') + '. These should be adjacent commercial areas where ' +
+          'Google Maps would return results for "' + (_soG.queries || [_soG.name])[0] + '". ' +
+          'Return JSON: {"neighbours": ["Area1", "Area2", ...]}. Only the JSON, no explanation.';
+        var _soResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+          body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 300, messages: [{ role: 'user', content: _soPrompt }] })
+        }, 'stepout-neighbours');
+        if (_soResp.ok) {
+          var _soData = await _soResp.json();
+          recordCost(cost, 'claude-haiku-4-5-20251001', _soData);
+          var _soText = (_soData.content && _soData.content[0] && _soData.content[0].text) || '';
+          var _soClean = _soText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+          var _soParsed = JSON.parse(_soClean);
+          var _soNbs = (_soParsed.neighbours || []).filter(function(n) { return typeof n === 'string' && n.length > 1; }).slice(0, 5);
+          if (_soNbs.length > 0) {
+            _soG.neighbourAreas = _soNbs;
+            _profileChanged = true;
+            shortfallReasons.push('neighbours_discovered:' + _soG.name + ':' + _soNbs.length);
+          }
+        }
+      } catch (_soErr) {
+        console.log(JSON.stringify({ stepout_discover_error: firmCode, group: _soG.name, error: String(_soErr.message || _soErr).slice(0, 100) }));
+      }
+    }
+
+    /* (b) Group replacement: when 2+ groups exhausted, ask Haiku for 1 replacement.
+       Max 1 replacement per week (tracked in profile._lastGroupReplace). */
+    if (_exhaustedGroups.size >= 2) {
+      var _grLastReplace = profileJson._lastGroupReplace || '';
+      var _grDaySince = _grLastReplace ? Math.floor((new Date(day).getTime() - new Date(_grLastReplace).getTime()) / 86400000) : 999;
+      if (_grDaySince >= 7) {
+        var _grExhNames = [];
+        _exhaustedGroups.forEach(function(n) { _grExhNames.push(n); });
+        var _grExisting = enabledGroups.map(function(g) { return g.name; }).join(', ');
+        var _grBizType = '';
+        try {
+          var _grCtx = await getMarketContext(env, firmCode);
+          if (_grCtx && _grCtx.context) {
+            var _grTm = _grCtx.context.match(/BUSINESS:\s*[^|]+\|\s*([^|]+)/);
+            if (_grTm) _grBizType = _grTm[1].trim();
+          }
+        } catch (_) {}
+        var _grArea = areas[0] || _defArea;
+        try {
+          var _grPrompt = 'You are helping a ' + (_grBizType || 'local business') + ' in ' + _grArea +
+            (city ? ', ' + city : '') + ' find new customer groups to target via Google Maps.\n' +
+            'Current groups (some exhausted): ' + _grExisting + '\n' +
+            'Exhausted groups: ' + _grExhNames.join(', ') + '\n' +
+            'Suggest 1 NEW customer group (different from the existing ones) that:\n' +
+            '1. Maps to physical places findable on Google Maps near ' + _grArea + '\n' +
+            '2. Would be good customers for a ' + (_grBizType || 'local business') + '\n' +
+            '3. Has at least 2 Google Places types from: restaurant, school, gym, hotel, hospital, office, store, etc.\n' +
+            'Return JSON: {"name": "Group Name", "queries": ["search query 1", "search query 2"], "offer": "why they need this business", "placesTypes": ["type1", "type2"]}. Only JSON.';
+          var _grResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+            body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 400, messages: [{ role: 'user', content: _grPrompt }] })
+          }, 'group-replace');
+          if (_grResp.ok) {
+            var _grData = await _grResp.json();
+            recordCost(cost, 'claude-haiku-4-5-20251001', _grData);
+            var _grText = (_grData.content && _grData.content[0] && _grData.content[0].text) || '';
+            var _grClean = _grText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+            var _grNew = JSON.parse(_grClean);
+            if (_grNew.name && _grNew.queries && _grNew.queries.length > 0) {
+              /* Validate with test search */
+              var _grTestQ = _grNew.name + ' near ' + _grArea + (city ? ', ' + city : '');
+              var _grTestRes = await placesTextSearch(env, _grTestQ, _defLat, _defLng, 5000, 5);
+              recordPlacesCost(cost, 1, 0);
+              if (_grTestRes.length >= 5) {
+                /* Valid — add to profile */
+                _grNew.channel = 'message';
+                _grNew.enabled = true;
+                profileJson.groups.push(_grNew);
+                profileJson._lastGroupReplace = day;
+                _profileChanged = true;
+                shortfallReasons.push('group_replaced:' + _grNew.name);
+                console.log(JSON.stringify({ group_replaced: firmCode, newGroup: _grNew.name, testResults: _grTestRes.length }));
+              } else {
+                console.log(JSON.stringify({ group_replace_failed: firmCode, group: _grNew.name, testResults: _grTestRes.length, reason: 'fewer_than_5' }));
+              }
+            }
+          }
+        } catch (_grErr) {
+          console.log(JSON.stringify({ group_replace_error: firmCode, error: String(_grErr.message || _grErr).slice(0, 100) }));
+        }
+      }
+    }
+
+    if (_profileChanged) {
+      try { await saveLeadProfile(env, firmCode, profileJson); } catch (_e) {}
+    }
   }
 
   console.log(JSON.stringify({
@@ -7979,8 +8223,21 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
       result.prepFallbackError = String(e.message || e).slice(0, 200);
     }
   }
-  /* If leads weren't generated in prep, generate now */
-  if (!prep || (!prep.leadsStatus || prep.leadsStatus === 'skipped')) {
+
+  /* Check D1 lead_runs to see if leads were already generated for today.
+     If no lead_runs row, run leads now (single-writer via INSERT OR IGNORE in runLeadsForFirm). */
+  var _lrExists = false;
+  if (env.DB) {
+    try {
+      var _lrRow = await env.DB.prepare(
+        "SELECT 1 FROM lead_runs WHERE firm_code = ? AND day = ?"
+      ).bind(firmCode, day).first();
+      _lrExists = !!_lrRow;
+    } catch (_e) {}
+  }
+
+  if (!_lrExists) {
+    /* No lead_runs row — leads haven't been generated yet */
     var lt0 = Date.now();
     var lCost = newCostAccum();
     try {
@@ -7994,8 +8251,14 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
     }
     result.leadsMs = Date.now() - lt0;
   } else {
-    result.leadsStatus = prep.leadsStatus;
-    result.leadsFound = prep.leadsFound || 0;
+    /* lead_runs row exists — leads already generated, count from D1 */
+    result.leadsStatus = 'already_generated';
+    try {
+      var _slCount = await env.DB.prepare(
+        "SELECT COUNT(*) as cnt FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ?"
+      ).bind(firmCode, day).first();
+      result.leadsFound = (_slCount && _slCount.cnt) || 0;
+    } catch (_e) { result.leadsFound = 0; }
   }
 
   var move = (prep && prep.move) || null;
@@ -14435,6 +14698,19 @@ export default {
         _sdActions.push('user_stub_created');
       }
 
+      /* Save pre-delete billing + morningEmail state so restore can bring them back */
+      var _sdPriorState = {};
+      try {
+        var _sdBill = await getBilling(env, _sdFirm);
+        if (_sdBill) _sdPriorState.billing = { status: _sdBill.status, plan: _sdBill.plan, period_end: _sdBill.period_end };
+      } catch (_) {}
+      try {
+        var _sdMePref = await getFirmSetting(env, _sdFirm, 'morningEmail');
+        if (_sdMePref) _sdPriorState.morningEmail = _sdMePref;
+      } catch (_) {}
+      await kvPut(env, 'firms:' + _sdFirm + ':pre_delete_state', JSON.stringify(_sdPriorState), { expirationTtl: 90 * 86400 });
+      _sdActions.push('pre_delete_state_saved');
+
       /* Expire billing */
       try {
         await upsertBilling(env, _sdFirm, { status: 'cancelled', cancel_at_period_end: 1 });
@@ -14450,7 +14726,7 @@ export default {
       return jsonResponse({ ok: true, firm: _sdFirm, deleted_at: _sdNow, actions: _sdActions });
     }
 
-    /* POST /admin/firms/restore — dev-only: clear deleted_at */
+    /* POST /admin/firms/restore — dev-only: clear deleted_at and restore billing + morningEmail */
     if (request.method === 'POST' && path === '/admin/firms/restore') {
       if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
       var _srBody;
@@ -14462,7 +14738,28 @@ export default {
       if (!_srUser) return jsonResponse({ error: 'firm_not_found' }, 404);
       delete _srUser.deleted_at;
       await kvPut(env, 'auth:users:' + _srFirm, JSON.stringify(_srUser));
-      return jsonResponse({ ok: true, firm: _srFirm, restored: true });
+      var _srActions = ['deleted_at_cleared'];
+
+      /* Restore billing + morningEmail from pre-delete state */
+      var _srPrior = await env.G7_KV.get('firms:' + _srFirm + ':pre_delete_state', 'json');
+      if (_srPrior) {
+        if (_srPrior.billing && _srPrior.billing.status) {
+          try {
+            await upsertBilling(env, _srFirm, { status: _srPrior.billing.status, plan: _srPrior.billing.plan || 'starter', period_end: _srPrior.billing.period_end || '' });
+            _srActions.push('billing_restored:' + _srPrior.billing.status);
+          } catch (_) { _srActions.push('billing_restore_failed'); }
+        }
+        if (_srPrior.morningEmail) {
+          try {
+            await saveFirmSetting(env, _srFirm, 'morningEmail', _srPrior.morningEmail);
+            _srActions.push('morningEmail_restored:' + (_srPrior.morningEmail.on ? 'on' : 'off'));
+          } catch (_) { _srActions.push('morningEmail_restore_failed'); }
+        }
+      } else {
+        _srActions.push('no_pre_delete_state');
+      }
+
+      return jsonResponse({ ok: true, firm: _srFirm, restored: true, actions: _srActions });
     }
 
     return jsonResponse({ error: 'Not found' }, 404);
