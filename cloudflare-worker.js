@@ -400,12 +400,15 @@ function jsonResponse(body, status = 200) {
 // web_search is per-search-request ($0.01 each).
 // ─────────────────────────────────────────────────────────────────────────────
 var HAIKU_MODEL = 'claude-haiku-5-5';
+var OPUS_MODEL = 'claude-opus-5-5';
 
 const COST_TABLE = {
+  'claude-opus-5-5':            { input: 15.00, output: 75.00, search: 0.01 },
   'claude-sonnet-5-5':          { input: 2.00, output: 10.00, search: 0.01 },
   'claude-haiku-5-5':           { input: 0.10, output:  0.50, search: 0.01 },
   'claude-haiku-4-5-20251001':  { input: 1.00, output:  5.00, search: 0.01 }
 };
+var GEOCODE_COST = 0.005; /* Google Geocoding API: $5 per 1000 = $0.005 each */
 
 /* Factory for a per-request cost accumulator. Create one at the start of
    each request or cron firm-run; pass it explicitly through every function
@@ -3822,6 +3825,100 @@ async function placeDetails(env, placeId) {
   };
 }
 
+/* ── Google Geocoding API — $0.005/call, much cheaper than Text Search for coords ── */
+async function geocodeAddress(env, address) {
+  if (!env.GOOGLE_PLACES_KEY) throw new Error('No GOOGLE_PLACES_KEY');
+  var r = await fetch('https://maps.googleapis.com/maps/api/geocode/json?address=' +
+    encodeURIComponent(address) + '&key=' + env.GOOGLE_PLACES_KEY);
+  if (!r.ok) throw new Error('Geocoding API ' + r.status);
+  var data = await r.json();
+  if (data.status === 'OK' && data.results && data.results.length > 0) {
+    var loc = data.results[0].geometry.location;
+    return { lat: loc.lat, lng: loc.lng, formattedAddress: data.results[0].formatted_address };
+  }
+  return null;
+}
+
+/* ── Places Text Search — IDs only (FREE, $0/call) ──
+   Returns only place IDs. Use to check if a search has new results
+   before paying for a full search. Field mask: places.id only. */
+async function placesTextSearchIdsOnly(env, query, lat, lng, radiusKm, maxResults, includedType) {
+  if (!env.GOOGLE_PLACES_KEY) throw new Error('No GOOGLE_PLACES_KEY');
+  var body = { textQuery: query, maxResultCount: Math.min(maxResults || 20, 20) };
+  if (includedType) body.includedType = includedType;
+  if (lat && lng && radiusKm) {
+    var latD = radiusKm / 111.32;
+    var lngD = radiusKm / (111.32 * Math.cos(lat * Math.PI / 180));
+    body.locationRestriction = { rectangle: {
+      low: { latitude: lat - latD, longitude: lng - lngD },
+      high: { latitude: lat + latD, longitude: lng + lngD }
+    }};
+  }
+  var r = await fetch('https://places.googleapis.com/v1/places:searchText', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': env.GOOGLE_PLACES_KEY,
+      'X-Goog-FieldMask': 'places.id'
+    },
+    body: JSON.stringify(body)
+  });
+  if (!r.ok) {
+    var errText = await r.text().catch(function() { return ''; });
+    throw new Error('Places IDs-only ' + r.status + ': ' + errText.slice(0, 200));
+  }
+  var data = await r.json();
+  return (data.places || []).map(function(p) { return p.id || ''; }).filter(Boolean);
+}
+
+/* ── Places Text Search — restricted by type + area (Advanced, $0.035/call) ──
+   Uses includedType for strict type filtering and locationRestriction (rectangle)
+   instead of locationBias. Returns full place data. */
+async function placesTextSearchRestricted(env, query, lat, lng, radiusKm, maxResults, includedType) {
+  if (!env.GOOGLE_PLACES_KEY) throw new Error('No GOOGLE_PLACES_KEY');
+  var body = { textQuery: query, maxResultCount: Math.min(maxResults || 20, 20) };
+  if (includedType) body.includedType = includedType;
+  if (lat && lng && radiusKm) {
+    var latD = radiusKm / 111.32;
+    var lngD = radiusKm / (111.32 * Math.cos(lat * Math.PI / 180));
+    body.locationRestriction = { rectangle: {
+      low: { latitude: lat - latD, longitude: lng - lngD },
+      high: { latitude: lat + latD, longitude: lng + lngD }
+    }};
+  }
+  var r = await fetch('https://places.googleapis.com/v1/places:searchText', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': env.GOOGLE_PLACES_KEY,
+      'X-Goog-FieldMask': 'places.id,places.displayName,places.primaryType,places.types,places.location,places.businessStatus,places.rating,places.userRatingCount,places.nationalPhoneNumber,places.internationalPhoneNumber,places.formattedAddress,places.websiteUri,places.googleMapsUri'
+    },
+    body: JSON.stringify(body)
+  });
+  if (!r.ok) {
+    var errText = await r.text().catch(function() { return ''; });
+    throw new Error('Places restricted ' + r.status + ': ' + errText.slice(0, 200));
+  }
+  var data = await r.json();
+  return (data.places || []).map(function(p) {
+    return {
+      placeId: p.id || '',
+      name: (p.displayName && p.displayName.text) || '',
+      primaryType: p.primaryType || '',
+      rating: p.rating || 0,
+      reviews: p.userRatingCount || 0,
+      status: p.businessStatus || '',
+      types: p.types || [],
+      lat: (p.location && p.location.latitude) || 0,
+      lng: (p.location && p.location.longitude) || 0,
+      phone: p.nationalPhoneNumber || p.internationalPhoneNumber || '',
+      address: p.formattedAddress || '',
+      website: p.websiteUri || '',
+      mapsUrl: p.googleMapsUri || ''
+    };
+  });
+}
+
 // ═══════════════════════════════════════════════════════════════════════════════
 // "HOW PEOPLE FIND YOU ON GOOGLE" — rank, reviews, competitors
 // ═══════════════════════════════════════════════════════════════════════════════
@@ -6146,6 +6243,684 @@ async function runFreeLeadPreview(env, firmCode, cost) {
   return preview;
 }
 
+// ═══════════════════════════════════════════════════════════════════════════════
+// INTELLIGENCE LAYER (v2) — Opus-powered route generation + queue-based search
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/* ── Generate intelligence profile via Opus (runs once at signup) ──
+   Multi-pass: understand business → generate routes → score → critic → search specs.
+   Returns { profile, analysisText, criticRemovals }. */
+async function generateIntelligenceProfile(env, firmCode, bizInfo, cost) {
+  /* Build valid types list (exclude generic Table B types) */
+  var _viTypes = [];
+  VALID_PLACE_TYPES.forEach(function(t) {
+    if (t !== 'establishment' && t !== 'point_of_interest' && t !== 'food' &&
+        t !== 'finance' && t !== 'health' && t !== 'general_contractor' &&
+        t !== 'geocode' && t !== 'neighborhood' && t !== 'political' &&
+        t !== 'premise' && t !== 'route' && t !== 'street_address' &&
+        t !== 'sublocality' && t !== 'locality') _viTypes.push(t);
+  });
+  var validTypesStr = _viTypes.join(', ');
+
+  var _ipPrompt = 'You are an expert local business growth strategist for small businesses in India.\n' +
+    'Analyze this business deeply and design routes to find customers and partners via Google Maps.\n\n' +
+    'BUSINESS:\n' +
+    'Name: ' + bizInfo.businessName + '\n' +
+    'Type: ' + (bizInfo.businessType || 'local business') + '\n' +
+    'Sells: ' + bizInfo.whatYouSell + '\n' +
+    'Typical sale: \u20b9' + bizInfo.avgTransaction + '\n' +
+    'Area: ' + bizInfo.area + '\n' +
+    (bizInfo.rating ? 'Rating: ' + bizInfo.rating + ' stars\n' : '') + '\n' +
+    'Perform five analysis passes, then output JSON.\n\n' +
+
+    '\u2500\u2500 PASS 1: UNDERSTAND THE BUSINESS \u2500\u2500\n' +
+    'Identify:\n' +
+    '- Users: who actually uses/consumes the product or service\n' +
+    '- Payers: who pays (may differ from users \u2014 parents pay for coaching, companies pay for employee training)\n' +
+    '- Influencers: who recommends or refers (teachers, doctors, existing customers)\n' +
+    '- Gatekeepers: who controls access to groups of customers (school principals, HR heads, society managers)\n' +
+    '- Purchase triggers: specific events that cause someone to buy (exam results, illness, new job, festival)\n' +
+    '- Seasons: when demand peaks and troughs through the year\n' +
+    '- Customer travel distance: how far (km) customers realistically travel for this type of business\n' +
+    '- Competition: direct competitors offering the same thing\n' +
+    '- Substitutes: alternatives solving the same need differently (online courses, DIY, free options)\n\n' +
+
+    '\u2500\u2500 PASS 2: GENERATE ROUTES \u2500\u2500\n' +
+    'A route = WHO \u00d7 WHERE \u00d7 WHEN \u00d7 RELATIONSHIP\n' +
+    '- WHO: user / payer / influencer / gatekeeper / aggregator\n' +
+    '- WHERE the who can be found on Google Maps: lives / studies / works / spends / waits / gathers\n' +
+    '- WHEN they are most receptive: triggers, seasons, life events\n' +
+    '- RELATIONSHIP: direct_sale / referral_partner / bulk / co_marketing / reseller\n\n' +
+    'Generate 10\u201315 candidate routes. Be creative beyond the obvious:\n' +
+    '- A bakery\'s obvious route is "nearby offices for bulk snack orders"\n' +
+    '- Creative: "wedding venues for cake partnerships", "gyms for protein-snack cross-promotion"\n' +
+    '- Aggregators: coworking spaces, societies, associations, online platforms with physical offices\n' +
+    '- Think about WHO influences the buyer, not just the buyer directly\n\n' +
+
+    '\u2500\u2500 PASS 3: SCORE EACH ROUTE (1\u201310 per axis) \u2500\u2500\n' +
+    '- buyLikelihood: how likely the target will buy or refer\n' +
+    '- dealSize: revenue potential per converted lead (consider avg transaction \u00d7 frequency)\n' +
+    '- mapsPrecision: how precisely Google Maps can find this place type (schools=10, "joggers"=0)\n' +
+    '- phoneReachability: will the listed phone reach a decision-maker (offices=6, schools=8)\n' +
+    '- volume: how many such places exist within ' + bizInfo.area + ' and surroundings\n' +
+    '- novelty: obvious routes score 4\u20135, creative non-obvious routes score 7\u20139\n' +
+    'Composite score = average of all 6. CUT routes scoring below 5.0.\n\n' +
+
+    '\u2500\u2500 PASS 4: CRITIC \u2500\u2500\n' +
+    'Remove routes that are:\n' +
+    '- Implausible (the connection is too weak to convert)\n' +
+    '- Competitors in disguise (they sell the same thing as this business)\n' +
+    '- Too generic (every local business would target them \u2014 e.g. "nearby residents")\n' +
+    '- Low volume (fewer than 5 such places likely exist in the area)\n' +
+    'State why each was removed.\n\n' +
+
+    '\u2500\u2500 PASS 5: SEARCH SPECS \u2500\u2500\n' +
+    'For each surviving route, specify:\n' +
+    '- placeType: ONE type from this EXACT list (most precise match):\n' +
+    '  ' + validTypesStr + '\n' +
+    '- keywords: words that narrow the Google search (e.g. "CBSE school" not just "school")\n' +
+    '- pitch: if relationship is direct_sale or bulk \u2192 buyer pitch; if referral_partner, co_marketing, or reseller \u2192 partner pitch.\n' +
+    '  Name the business (' + bizInfo.businessName + '), say what it offers, and explain why THIS target benefits.\n' +
+    '  Under 200 characters.\n\n' +
+    'Also identify ownTypes: the Google Places types from the list above that describe THIS business itself (so the system never suggests a competitor as a lead).\n\n' +
+    'Also suggest 4\u20138 neighbouring localities near ' + bizInfo.area + ' where the same targets exist.\n\n' +
+    'Write your analysis as text (passes 1\u20134), then output EXACTLY this JSON on a line by itself starting with {"business":\n' +
+    '{\n' +
+    '  "business": {\n' +
+    '    "users": "...", "payers": "...", "influencers": "...", "gatekeepers": "...",\n' +
+    '    "purchaseTriggers": "...", "seasons": "...", "customerTravelKm": <number>,\n' +
+    '    "competition": "...", "substitutes": "..."\n' +
+    '  },\n' +
+    '  "routes": [{\n' +
+    '    "name": "short descriptive name",\n' +
+    '    "who": "user|payer|influencer|gatekeeper|aggregator",\n' +
+    '    "where": "lives|studies|works|spends|waits|gathers",\n' +
+    '    "when": "trigger or season",\n' +
+    '    "relationship": "direct_sale|referral_partner|bulk|co_marketing|reseller",\n' +
+    '    "score": <composite 1-10>,\n' +
+    '    "scoreBreakdown": {"buyLikelihood":<n>,"dealSize":<n>,"mapsPrecision":<n>,"phoneReachability":<n>,"volume":<n>,"novelty":<n>},\n' +
+    '    "searchSpec": {"placeType":"<from valid list>","keywords":"search terms"},\n' +
+    '    "pitch": "..."\n' +
+    '  }],\n' +
+    '  "ownTypes": ["type1","type2"],\n' +
+    '  "criticRemovals": [{"route":"name","reason":"..."}],\n' +
+    '  "neighbourLocalities": ["locality1","locality2"]\n' +
+    '}';
+
+  var _ipResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ model: OPUS_MODEL, max_tokens: 6000, messages: [{ role: 'user', content: _ipPrompt }] })
+  }, 'intelligence-profile');
+
+  if (!_ipResp.ok) {
+    var _ipErrText = await _ipResp.text();
+    if (_ipResp.status === 402 || /credit balance/i.test(_ipErrText) || /billing/i.test(_ipErrText)) {
+      throw new Error('service_busy');
+    }
+    throw new Error('Opus ' + _ipResp.status + ': ' + _ipErrText.slice(0, 200));
+  }
+
+  var _ipData = await _ipResp.json();
+  recordCost(cost, OPUS_MODEL, _ipData);
+  var _ipText = (_ipData.content && _ipData.content[0] && _ipData.content[0].text) || '';
+  console.log(JSON.stringify({ intelligenceProfile: firmCode, len: _ipText.length, tokens: (_ipData.usage || {}).output_tokens }));
+
+  /* Extract JSON from the end of the response */
+  var _ipJson = null;
+  var _ipJsonIdx = _ipText.lastIndexOf('{"business"');
+  if (_ipJsonIdx >= 0) {
+    var _ipJsonStr = _ipText.slice(_ipJsonIdx);
+    /* Find the matching closing brace */
+    var _braceDepth = 0, _ipEnd = -1;
+    for (var _ci = 0; _ci < _ipJsonStr.length; _ci++) {
+      if (_ipJsonStr[_ci] === '{') _braceDepth++;
+      else if (_ipJsonStr[_ci] === '}') { _braceDepth--; if (_braceDepth === 0) { _ipEnd = _ci + 1; break; } }
+    }
+    if (_ipEnd > 0) {
+      try { _ipJson = JSON.parse(_ipJsonStr.slice(0, _ipEnd)); } catch (_pe) {
+        try { _ipJson = JSON.parse(_ipJsonStr.slice(0, _ipEnd).replace(/,\s*([}\]])/g, '$1')); } catch (_pe2) {}
+      }
+    }
+  }
+  /* Fallback: try markdown fence */
+  if (!_ipJson) {
+    var _fenceMatch = _ipText.match(/```json\s*([\s\S]*?)```/);
+    if (_fenceMatch) { try { _ipJson = JSON.parse(_fenceMatch[1]); } catch (_pe3) {} }
+  }
+  if (!_ipJson) throw new Error('No JSON in Opus response (len=' + _ipText.length + ')');
+
+  /* ── Build the v2 profile from parsed JSON ── */
+  var _ipBiz = _ipJson.business || {};
+  var _ipRoutes = (_ipJson.routes || []).filter(function(r) {
+    return r && r.name && r.searchSpec && r.searchSpec.placeType;
+  });
+  if (_ipRoutes.length < 2) throw new Error('Intelligence produced only ' + _ipRoutes.length + ' routes');
+
+  /* Validate place types and build route objects */
+  var _ipRouteObjs = _ipRoutes.map(function(r, idx) {
+    var pt = r.searchSpec.placeType || '';
+    if (!VALID_PLACE_TYPES.has(pt)) { var _cpt = correctPlaceType(pt); if (_cpt && VALID_PLACE_TYPES.has(_cpt)) pt = _cpt; }
+    var _relToChannel = (r.relationship === 'direct_sale' || r.relationship === 'bulk') ? 'message' : 'message';
+    return {
+      id: 'r' + (idx + 1),
+      name: String(r.name || '').slice(0, 80),
+      who: r.who || 'user',
+      where: r.where || 'works',
+      when: r.when || '',
+      relationship: r.relationship || 'direct_sale',
+      score: Math.min(10, Math.max(1, parseFloat(r.score) || 5)),
+      scoreBreakdown: r.scoreBreakdown || {},
+      searchSpec: { placeType: pt, keywords: String(r.searchSpec.keywords || r.name || '').slice(0, 100), strictTypeFiltering: true },
+      pitch: String(r.pitch || '').slice(0, 300),
+      /* Group-compat fields — routes serve as groups for existing code */
+      placesTypes: VALID_PLACE_TYPES.has(pt) ? [pt] : [],
+      allowedTypes: VALID_PLACE_TYPES.has(pt) ? [pt] : [],
+      blockedTypes: [],
+      queries: [String(r.searchSpec.keywords || r.name || '') + ' near ' + bizInfo.area],
+      minReviews: 0,
+      maxReviews: 500,
+      trigger: r.when || 'Located nearby',
+      channel: _relToChannel,
+      offer: r.pitch || '',
+      enabled: true,
+      _typeRulesSource: 'intelligence',
+      stats: { produced: 0, contacted: 0, won: 0, notRelevant: 0 }
+    };
+  });
+  _ipRouteObjs.sort(function(a, b) { return b.score - a.score; });
+
+  /* ownTypes from Opus or derive from business type */
+  var _ipOwnTypes = (_ipJson.ownTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
+
+  /* ── Geocode home area + neighbour localities ── */
+  var _ipLocalities = [];
+  var _ipHomeGeo = null;
+  try {
+    _ipHomeGeo = await geocodeAddress(env, bizInfo.area);
+    cost.usd += GEOCODE_COST;
+    if (cost.src) cost.src.places_details = (cost.src.places_details || 0) + GEOCODE_COST;
+  } catch (_ge) {}
+  if (_ipHomeGeo) {
+    _ipLocalities.push({ name: bizInfo.area, lat: _ipHomeGeo.lat, lng: _ipHomeGeo.lng, isHome: true, distanceKm: 0 });
+  }
+
+  var _ipNeighbours = _ipJson.neighbourLocalities || [];
+  for (var _ni = 0; _ni < _ipNeighbours.length && _ni < 8; _ni++) {
+    try {
+      var _nbAddr = String(_ipNeighbours[_ni]) + ', ' + (bizInfo.area.split(',').pop() || '').trim();
+      var _nbGeo = await geocodeAddress(env, _nbAddr);
+      cost.usd += GEOCODE_COST;
+      if (cost.src) cost.src.places_details = (cost.src.places_details || 0) + GEOCODE_COST;
+      if (_nbGeo && _nbGeo.lat && _nbGeo.lng) {
+        var _nbDist = _ipHomeGeo ? haversineKm(_ipHomeGeo.lat, _ipHomeGeo.lng, _nbGeo.lat, _nbGeo.lng) : 999;
+        _ipLocalities.push({ name: String(_ipNeighbours[_ni]), lat: _nbGeo.lat, lng: _nbGeo.lng, isHome: false, distanceKm: parseFloat(_nbDist.toFixed(2)) });
+      }
+    } catch (_nge) { /* skip failed geocodes */ }
+  }
+  _ipLocalities.sort(function(a, b) { return a.isHome ? -1 : b.isHome ? 1 : a.distanceKm - b.distanceKm; });
+
+  /* Filter localities: keep those within customerTravelKm × 2 */
+  var _ipMaxDist = (_ipBiz.customerTravelKm || 5) * 2;
+  _ipLocalities = _ipLocalities.filter(function(l) { return l.isHome || l.distanceKm <= _ipMaxDist; });
+
+  /* ── Build search queue: route × locality, ordered by effective score ── */
+  var _ipQueue = [];
+  for (var _ri = 0; _ri < _ipRouteObjs.length; _ri++) {
+    for (var _li = 0; _li < _ipLocalities.length; _li++) {
+      var _locMult = _ipLocalities[_li].isHome ? 1.0 : Math.max(0.5, 1.0 - (_ipLocalities[_li].distanceKm / Math.max(_ipMaxDist, 1)) * 0.5);
+      _ipQueue.push({
+        routeId: _ipRouteObjs[_ri].id,
+        localityIdx: _li,
+        effectiveScore: parseFloat((_ipRouteObjs[_ri].score * _locMult).toFixed(2))
+      });
+    }
+  }
+  _ipQueue.sort(function(a, b) { return b.effectiveScore - a.effectiveScore; });
+
+  /* ── Assemble v2 profile ── */
+  var _ipAreaCoords = {};
+  _ipLocalities.forEach(function(l) { _ipAreaCoords[l.name] = { lat: l.lat, lng: l.lng }; });
+
+  var _ipProfile = {
+    version: 2,
+    createdAt: new Date().toISOString(),
+    business: _ipBiz,
+    routes: _ipRouteObjs,
+    areas: { home: bizInfo.area, customerTravelKm: _ipBiz.customerTravelKm || 5, localities: _ipLocalities },
+    searchQueue: _ipQueue,
+    _queuePtr: 0,
+    ownTypes: _ipOwnTypes,
+    exclude: _ipOwnTypes.slice(),
+    source: 'intelligence',
+    /* Backward-compat: routes also serve as groups */
+    groups: _ipRouteObjs,
+    radiusKm: _ipBiz.customerTravelKm || 5,
+    areaCoords: _ipAreaCoords
+  };
+
+  /* Run existing type correction + reconciliation (keeps competitor rules) */
+  correctProfileTypes(_ipProfile);
+  applyGroupTypeRules(_ipProfile);
+  _reconcileGroupTargetedTypes(_ipProfile);
+
+  return { profile: _ipProfile, analysisText: _ipText, criticRemovals: _ipJson.criticRemovals || [] };
+}
+
+/* ── Search log: write + read (D1 search_log table) ── */
+async function _logSearch(env, firmCode, routeId, query, area, day, newCount, totalCount) {
+  if (!env.DB) return;
+  try {
+    await env.DB.prepare(
+      "INSERT INTO search_log (firm_code, route_id, query, area, day, new_count, total_count) VALUES (?, ?, ?, ?, ?, ?, ?)"
+    ).bind(firmCode, routeId, query, area, day, newCount, totalCount).run();
+  } catch (_e) { /* table may not exist yet */ }
+}
+
+/* Returns the last search_log entry for a route+area, or null.
+   Used to skip searches that previously found 0 new places. */
+async function _getLastSearch(env, firmCode, routeId, area) {
+  if (!env.DB) return null;
+  try {
+    return await env.DB.prepare(
+      "SELECT new_count, day FROM search_log WHERE firm_code = ? AND route_id = ? AND area = ? ORDER BY created_at DESC LIMIT 1"
+    ).bind(firmCode, routeId, area).first();
+  } catch (_e) { return null; }
+}
+
+/* ── Upgrade old (v1) profile to intelligence profile ──
+   Reads business info from market context + scout state, calls Opus. */
+async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
+  /* Extract business info from market context */
+  var _upCtx = await getMarketContext(env, firmCode);
+  if (!_upCtx || !_upCtx.context) return null;
+  var _upLines = String(_upCtx.context).split('\n');
+  var _upBiz = {}, _upArea = _upCtx.city || '';
+  _upLines.forEach(function(ln) {
+    if (ln.indexOf('BUSINESS:') === 0) {
+      var parts = ln.slice(9).split('|').map(function(s) { return s.trim(); });
+      _upBiz.businessName = parts[0] || '';
+      _upBiz.businessType = parts[1] || '';
+      if (parts[2]) _upArea = parts[2];
+    }
+    if (ln.indexOf('SELLS:') === 0) _upBiz.whatYouSell = ln.slice(6).trim();
+    if (ln.indexOf('TYPICAL SALE:') === 0) _upBiz.avgTransaction = ln.slice(13).replace(/[^\d]/g, '').trim();
+  });
+  if (!_upBiz.businessName || !_upBiz.whatYouSell) return null;
+  _upBiz.area = _upArea;
+  _upBiz.language = 'Hinglish';
+
+  var _upResult = await generateIntelligenceProfile(env, firmCode, _upBiz, cost);
+  if (_upResult && _upResult.profile) {
+    await saveLeadProfile(env, firmCode, _upResult.profile);
+    return _upResult.profile;
+  }
+  return null;
+}
+
+/* ── V2 lead run: queue-based search with IDs-only pre-check ── */
+async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
+  var dryRun = opts && opts.dryRun;
+  var context = '';
+  try {
+    var _v2Ctx = await getMarketContext(env, firmCode);
+    context = (_v2Ctx && _v2Ctx.context) || '';
+  } catch (_e) {}
+  var lang = 'Hinglish';
+  try {
+    var _v2User = await env.G7_KV.get('auth:users:' + firmCode, 'json');
+    if (_v2User && _v2User.messageLanguage) lang = _v2User.messageLanguage;
+  } catch (_e) {}
+
+  /* Spec 6: check for pending intelligence refresh (queue nearly exhausted) */
+  if (!dryRun) {
+    var _refreshKey = 'scout:refresh:' + firmCode;
+    try {
+      var _refreshData = await env.G7_KV.get(_refreshKey, 'json');
+      if (_refreshData) {
+        console.log(JSON.stringify({ v2RefreshStart: firmCode, reason: _refreshData.reason }));
+        var _rfProfile = await upgradeToIntelligenceProfile(env, firmCode, profileJson, cost);
+        if (_rfProfile && _rfProfile.version === 2) {
+          profileJson = _rfProfile;
+          await env.G7_KV.delete(_refreshKey);
+          console.log(JSON.stringify({ v2RefreshDone: firmCode, newRoutes: _rfProfile.routes.length, newQueue: (_rfProfile.searchQueue || []).length }));
+        }
+      }
+    } catch (_rfErr) {
+      console.log(JSON.stringify({ v2RefreshError: firmCode, error: String(_rfErr.message || _rfErr).slice(0, 200) }));
+    }
+  }
+
+  var routes = (profileJson.routes || []).filter(function(r) { return r.enabled !== false; });
+  if (routes.length === 0) return { status: 'no_enabled_routes' };
+  var travelKm = (profileJson.areas && profileJson.areas.customerTravelKm) || profileJson.radiusKm || 5;
+  var localities = (profileJson.areas && profileJson.areas.localities) || [];
+  if (localities.length === 0 && profileJson.areaCoords) {
+    Object.keys(profileJson.areaCoords).forEach(function(name) {
+      var c = profileJson.areaCoords[name];
+      localities.push({ name: name, lat: c.lat, lng: c.lng, isHome: localities.length === 0, distanceKm: 0 });
+    });
+  }
+
+  /* ── STEP 1: Use leftover places from lead_pool ── */
+  if (!dryRun) await purgeExpiredPool(env, firmCode);
+  var pool = await readPool(env, firmCode);
+
+  /* Remove pool entries already in customers */
+  var _v2ExistIds = new Set();
+  if (env.DB) {
+    try {
+      var _v2ExRows = await env.DB.prepare(
+        "SELECT place_id FROM customers WHERE firm_code = ? AND place_id IS NOT NULL AND deleted_at IS NULL"
+      ).bind(firmCode).all();
+      (_v2ExRows.results || []).forEach(function(r) { if (r.place_id) _v2ExistIds.add(r.place_id); });
+    } catch (_e) {}
+  }
+  pool = pool.filter(function(p) { return !_v2ExistIds.has(p.placeId); });
+
+  /* Light filter: competitor + phone */
+  var _v2OwnSet = new Set((profileJson.ownTypes || []).map(function(t) { return t.toLowerCase(); }));
+  var _v2BizType = '';
+  try {
+    var _v2St = await env.G7_KV.get('firms:' + firmCode + ':scout_state', 'json');
+    var _v2Pend = _v2St && _v2St.scout_pending_result ? (typeof _v2St.scout_pending_result === 'string' ? JSON.parse(_v2St.scout_pending_result) : _v2St.scout_pending_result) : null;
+    _v2BizType = (_v2Pend && _v2Pend.businessData && _v2Pend.businessData.businessType) || '';
+  } catch (_e) {}
+  var _v2CompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _v2BizType);
+  pool = pool.filter(function(p) {
+    if (isCompetitor(p, _v2OwnSet, _v2CompKws)) return false;
+    if (!p.phone && (!p._groupChannel || p._groupChannel !== 'visit')) return false;
+    return true;
+  });
+
+  /* ── STEP 2: If pool has enough candidates, skip to pick+save ── */
+  var _v2TextSearches = 0;
+  var MAX_V2_SEARCHES = 2; /* Cost goal: 2 × $0.035 = $0.07 max Places cost */
+  var _v2SearchLog = []; /* Track searches for reporting */
+
+  if (pool.length < 5) {
+    /* ── STEP 3: Walk the search queue ── */
+    var _v2Queue = profileJson.searchQueue || [];
+    var _v2Ptr = profileJson._queuePtr || 0;
+    var _v2QueueMoved = false;
+
+    while (pool.length < 10 && _v2Ptr < _v2Queue.length && _v2TextSearches < MAX_V2_SEARCHES) {
+      var _qe = _v2Queue[_v2Ptr];
+      var _qRoute = null;
+      for (var _qri = 0; _qri < routes.length; _qri++) {
+        if (routes[_qri].id === _qe.routeId) { _qRoute = routes[_qri]; break; }
+      }
+      var _qLoc = localities[_qe.localityIdx] || null;
+      if (!_qRoute || !_qLoc || _qRoute.enabled === false) { _v2Ptr++; _v2QueueMoved = true; continue; }
+
+      /* Check search log: skip if previous search found 0 new */
+      var _prevSearch = await _getLastSearch(env, firmCode, _qRoute.id, _qLoc.name);
+      if (_prevSearch && _prevSearch.new_count === 0) { _v2Ptr++; _v2QueueMoved = true; continue; }
+
+      var _qQuery = (_qRoute.searchSpec && _qRoute.searchSpec.keywords) || _qRoute.name;
+      var _qType = (_qRoute.searchSpec && _qRoute.searchSpec.placeType) || '';
+
+      /* STEP 3a: Free IDs-only search to check for new places */
+      var _hasNewIds = true; /* assume yes if IDs-only fails */
+      try {
+        var _idsResult = await placesTextSearchIdsOnly(env, _qQuery, _qLoc.lat, _qLoc.lng, travelKm, 20, _qType);
+        var _newIds = _idsResult.filter(function(id) { return !_v2ExistIds.has(id); });
+        if (_newIds.length === 0) {
+          /* No new places — log and skip */
+          await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, 0, _idsResult.length);
+          _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, newIds: 0, skipped: true });
+          _v2Ptr++; _v2QueueMoved = true;
+          continue;
+        }
+        _hasNewIds = true;
+      } catch (_idsErr) { /* IDs-only failed — proceed to paid search */ }
+
+      /* STEP 3b: Paid search (only when new IDs exist) */
+      try {
+        var _qResults = await placesTextSearchRestricted(env, _qQuery, _qLoc.lat, _qLoc.lng, travelKm, 20, _qType);
+        _v2TextSearches++;
+        /* Annotate results with route info */
+        _qResults.forEach(function(r) {
+          r._groupName = _qRoute.name;
+          r._routeId = _qRoute.id;
+          r._groupOffer = _qRoute.pitch || _qRoute.offer || '';
+          r._groupChannel = _qRoute.channel || 'message';
+          r._area = _qLoc.name;
+          r._query = _qQuery;
+          r._distance = (_qLoc.lat && _qLoc.lng && r.lat && r.lng) ? haversineKm(_qLoc.lat, _qLoc.lng, r.lat, r.lng) : null;
+        });
+        /* Light filter: already sent, phone, competitor (spec 5d) */
+        var _qFiltered = await filterPlacesCandidates(env, firmCode, _qResults, profileJson, '');
+        var _qNew = _qFiltered.candidates.length;
+        await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, _qNew, _qResults.length);
+        _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, newIds: _qNew, total: _qResults.length });
+        if (!dryRun && _qNew > 0) await writePool(env, firmCode, _qFiltered.candidates);
+        pool = pool.concat(_qFiltered.candidates);
+      } catch (_qErr) {
+        _v2TextSearches++;
+        _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, error: String(_qErr.message || _qErr).slice(0, 100) });
+      }
+      _v2Ptr++; _v2QueueMoved = true;
+    }
+
+    /* Save queue pointer */
+    if (_v2QueueMoved && !dryRun) {
+      profileJson._queuePtr = _v2Ptr;
+      try { await saveLeadProfile(env, firmCode, profileJson); } catch (_e) {}
+    }
+
+    /* STEP 5f: Queue nearly exhausted or fully exhausted → refresh or supply_exhausted */
+    var _v2QueueUsedPct = _v2Queue.length > 0 ? _v2Ptr / _v2Queue.length : 1;
+    /* Spec 6 refresh: when >80% queue consumed, flag for intelligence refresh on next run */
+    if (_v2QueueUsedPct > 0.8 && !dryRun) {
+      var _refreshKey = 'scout:refresh:' + firmCode;
+      var _existingRefresh = await env.G7_KV.get(_refreshKey);
+      if (!_existingRefresh) {
+        /* Build spent-routes context for the refresh prompt */
+        var _spentRoutes = routes.map(function(r) {
+          return { name: r.name, produced: (r.stats && r.stats.produced) || 0,
+            contacted: (r.stats && r.stats.contacted) || 0,
+            won: (r.stats && r.stats.won) || 0,
+            notRelevant: (r.stats && r.stats.notRelevant) || 0 };
+        });
+        await kvPut(env, _refreshKey, JSON.stringify({
+          reason: 'queue_' + Math.round(_v2QueueUsedPct * 100) + 'pct_used',
+          spentRoutes: _spentRoutes, flaggedAt: new Date().toISOString()
+        }), { expirationTtl: 7 * 86400 });
+        console.log(JSON.stringify({ v2RefreshFlagged: firmCode, queueUsed: Math.round(_v2QueueUsedPct * 100) + '%' }));
+      }
+    }
+    if (_v2Ptr >= _v2Queue.length && pool.length === 0) {
+      if (!dryRun) {
+        try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'supply_exhausted',
+          message: 'All routes and localities exhausted. Queue: ' + _v2Queue.length + ' entries, ptr: ' + _v2Ptr }); } catch (_e) {}
+        await kvPut(env, 'scout:leads:' + firmCode + ':' + day, JSON.stringify({
+          leads: [], supplyExhausted: true, generatedAt: new Date().toISOString()
+        }), { expirationTtl: 2 * 86400 });
+      }
+      recordPlacesCost(cost, _v2TextSearches, 0);
+      return { status: 'supply_exhausted', found: 0, leads: [], textSearchCalls: _v2TextSearches, searchLog: _v2SearchLog };
+    }
+  }
+
+  /* Record Places cost */
+  recordPlacesCost(cost, _v2TextSearches, 0);
+
+  /* ── Dedup pool by placeId ── */
+  var _v2Seen = new Set();
+  pool = pool.filter(function(p) {
+    if (!p.placeId || _v2Seen.has(p.placeId)) return false;
+    _v2Seen.add(p.placeId);
+    return true;
+  });
+  /* Phone filter (again after pool merge) */
+  pool = pool.filter(function(p) {
+    if (p._groupChannel === 'visit') return true;
+    return !!p.phone;
+  });
+
+  /* ── Pick top 5 (balanced across routes) ── */
+  /* Use route score as fit score (no Haiku scoring — spec 5d: light checks only) */
+  pool.forEach(function(p) {
+    var _matchRoute = null;
+    for (var _mi = 0; _mi < routes.length; _mi++) {
+      if (routes[_mi].name === p._groupName || routes[_mi].id === p._routeId) { _matchRoute = routes[_mi]; break; }
+    }
+    p.fitScore = _matchRoute ? _matchRoute.score : 5;
+    p.fitReason = _matchRoute ? _matchRoute.pitch : 'Located nearby';
+  });
+  pool.sort(function(a, b) { return b.fitScore - a.fitScore; });
+
+  /* Balance: 1 per route first, then up to 2, then 3 */
+  var _v2Picked = [];
+  var _v2GC = {};
+  var PICK = 5, GCAP = 3;
+  for (var _pass = 1; _pass <= 3 && _v2Picked.length < PICK; _pass++) {
+    for (var _pi = 0; _pi < pool.length && _v2Picked.length < PICK; _pi++) {
+      var _pg = pool[_pi]._groupName;
+      if ((_v2GC[_pg] || 0) >= _pass) continue;
+      if ((_v2GC[_pg] || 0) >= GCAP) continue;
+      if (_v2Picked.indexOf(pool[_pi]) !== -1) continue;
+      _v2Picked.push(pool[_pi]);
+      _v2GC[_pg] = (_v2GC[_pg] || 0) + 1;
+    }
+  }
+  if (_v2Picked.length === 0) {
+    if (!dryRun) {
+      await kvPut(env, 'scout:leads:' + firmCode + ':' + day, JSON.stringify({
+        leads: [], shortfall: ['v2_no_picks'], textSearchCalls: _v2TextSearches, generatedAt: new Date().toISOString()
+      }), { expirationTtl: 2 * 86400 });
+    }
+    return { status: 'no_leads', found: 0, textSearchCalls: _v2TextSearches, searchLog: _v2SearchLog };
+  }
+
+  /* ── Fetch Place Details for picks missing phone ── */
+  var _v2Details = 0;
+  for (var _di = 0; _di < _v2Picked.length; _di++) {
+    if (_v2Picked[_di].placeId && !_v2Picked[_di].phone) {
+      try {
+        var _det = await placeDetails(env, _v2Picked[_di].placeId);
+        _v2Details++;
+        if (!_v2Picked[_di].address) _v2Picked[_di].address = _det.address;
+        if (!_v2Picked[_di].phone) _v2Picked[_di].phone = _det.phone;
+        if (!_v2Picked[_di].website) _v2Picked[_di].website = _det.website;
+        if (!_v2Picked[_di].mapsUrl) _v2Picked[_di].mapsUrl = _det.mapsUrl;
+      } catch (_de) {}
+    }
+  }
+  recordPlacesCost(cost, 0, _v2Details);
+
+  /* ── Enrich + classify phone + determine channels ── */
+  for (var _ei = 0; _ei < _v2Picked.length; _ei++) {
+    try {
+      var _enr = await enrichLeadWebsite(_v2Picked[_ei].website);
+      _v2Picked[_ei].enrichment = _enr;
+      _v2Picked[_ei].phoneType = classifyIndianPhone(_v2Picked[_ei].phone);
+      var _ch = [];
+      var _phDig = (_v2Picked[_ei].phone || '').replace(/\D/g, '').slice(-10);
+      if (_phDig.length === 10 && _phDig[0] >= '6') _ch.push('whatsapp');
+      if (_v2Picked[_ei].phone) _ch.push('call');
+      if (_enr.emails && _enr.emails.length > 0) _ch.push('email');
+      if (_enr.linkedIn) _ch.push('linkedin');
+      _ch.push('visit');
+      _v2Picked[_ei].channels = _ch;
+    } catch (_ee) {
+      _v2Picked[_ei].enrichment = {};
+      _v2Picked[_ei].channels = _v2Picked[_ei].phone ? ['call', 'visit'] : ['visit'];
+    }
+  }
+
+  /* Reachable filter */
+  _v2Picked = _v2Picked.filter(function(p) {
+    if (p._groupChannel === 'visit') return true;
+    return p.channels.indexOf('whatsapp') !== -1 || p.channels.indexOf('call') !== -1 || p.channels.indexOf('email') !== -1;
+  });
+  if (_v2Picked.length > 5) _v2Picked = _v2Picked.slice(0, 5);
+
+  if (dryRun) {
+    return {
+      status: 'ok', dryRun: true, found: _v2Picked.length,
+      picks: _v2Picked.map(function(p) { return { name: p.name, group: p._groupName, fitScore: p.fitScore, fitReason: p.fitReason, phone: p.phone, address: p.address }; }),
+      textSearchCalls: _v2TextSearches, detailsCalls: _v2Details, searchLog: _v2SearchLog
+    };
+  }
+
+  /* ── Generate messages (Haiku) ── */
+  try {
+    _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson.areas && profileJson.areas.home) || '');
+  } catch (_mg1) {
+    try { _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson.areas && profileJson.areas.home) || ''); } catch (_mg2) {
+      for (var _mi2 = 0; _mi2 < _v2Picked.length; _mi2++) {
+        if (!_v2Picked[_mi2].messages) _v2Picked[_mi2].messages = { first: '', reminder1: '', reminder2: '', visitPitch: '', lang: lang };
+      }
+    }
+  }
+
+  /* ── Remove promoted from pool ── */
+  var _v2PromoIds = _v2Picked.map(function(p) { return p.placeId; }).filter(Boolean);
+  await removeFromPool(env, firmCode, _v2PromoIds);
+
+  /* ── Save to D1 (same as V1 — reuse existing customer save logic) ── */
+  var todayKey = 'scout:leads:' + firmCode + ':' + day;
+  var savedLeads = [];
+  if (env.DB) {
+    var _v2ExCount = 0, _v2ExGC2 = {};
+    try {
+      var _v2ExR = await env.DB.prepare(
+        "SELECT kind, COUNT(*) as cnt FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ? GROUP BY kind"
+      ).bind(firmCode, day).all();
+      if (_v2ExR && _v2ExR.results) _v2ExR.results.forEach(function(r) { _v2ExGC2[r.kind] = r.cnt; _v2ExCount += r.cnt; });
+    } catch (_e) {}
+    for (var _si = 0; _si < _v2Picked.length; _si++) {
+      if (_v2ExCount >= 5) break;
+      var _lead = _v2Picked[_si];
+      if ((_v2ExGC2[_lead._groupName] || 0) >= 3) continue;
+      var _custId = _lead.placeId ? 'lead_' + _lead.placeId : 'lead_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+      var _custData = {
+        place_id: _lead.placeId, lead_day: day, group: _lead._groupName,
+        route_id: _lead._routeId || '', primaryType: _lead.primaryType || '',
+        fit_reason: _lead.fitReason, fit_score: _lead.fitScore,
+        facts: { rating: _lead.rating, reviews: _lead.reviews, types: (_lead.types || []).slice(0, 5), primaryType: _lead.primaryType || '', distance: _lead._distance },
+        channels: _lead.channels, messages: _lead.messages, enrichment: _lead.enrichment || {},
+        area: extractAreaFromAddress(_lead.address) || _lead._area, query: _lead._query,
+        mapsUrl: _lead.mapsUrl, website: _lead.website || ''
+      };
+      try {
+        await env.DB.prepare(
+          "INSERT OR IGNORE INTO customers (firm_code, id, name, phone, kind, stage, source, place_id, data) VALUES (?, ?, ?, ?, ?, 'found', 'places', ?, ?)"
+        ).bind(firmCode, _custId, _lead.name || '', _lead.phone || '', _lead._groupName || '', _lead.placeId || null, JSON.stringify(_custData)).run();
+        savedLeads.push({
+          id: _custId, name: _lead.name, phone: _lead.phone, group: _lead._groupName,
+          fitReason: _lead.fitReason, fitScore: _lead.fitScore, channels: _lead.channels,
+          messages: _lead.messages, mapsUrl: _lead.mapsUrl, website: _lead.website || '',
+          area: _custData.area, enrichment: _lead.enrichment || {}
+        });
+        _v2ExGC2[_lead._groupName] = (_v2ExGC2[_lead._groupName] || 0) + 1;
+        _v2ExCount++;
+      } catch (_ie) {}
+    }
+  }
+
+  /* Update route stats: increment produced */
+  var _routeProduced = {};
+  savedLeads.forEach(function(l) { _routeProduced[l.group] = (_routeProduced[l.group] || 0) + 1; });
+  var _statsChanged = false;
+  profileJson.routes.forEach(function(r) {
+    if (_routeProduced[r.name]) { r.stats.produced = (r.stats.produced || 0) + _routeProduced[r.name]; _statsChanged = true; }
+  });
+  if (_statsChanged && !dryRun) { try { await saveLeadProfile(env, firmCode, profileJson); } catch (_e) {} }
+
+  /* Cache to KV */
+  await kvPut(env, todayKey, JSON.stringify({
+    leads: savedLeads, textSearchCalls: _v2TextSearches, detailsCalls: _v2Details,
+    generatedAt: new Date().toISOString(), version: 2
+  }), { expirationTtl: 2 * 86400 });
+
+  console.log(JSON.stringify({ leadsV2: firmCode, day: day, found: savedLeads.length, searches: _v2TextSearches, details: _v2Details, queuePtr: profileJson._queuePtr }));
+  return { status: savedLeads.length > 0 ? 'ok' : 'no_leads', found: savedLeads.length, leads: savedLeads,
+    textSearchCalls: _v2TextSearches, detailsCalls: _v2Details, searchLog: _v2SearchLog };
+}
+
 /* ── Main lead generation — pool-first, max 1-2 Text Search/day ── */
 async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var dryRun = opts && opts.dryRun;
@@ -6248,6 +7023,23 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       console.log(JSON.stringify({ rebuildProfileError: firmCode, error: _rbErrMsg }));
     }
     if (!profileJson) return { status: 'profile_failed', reason: _rbErrMsg || 'rebuild returned null', firmCode: firmCode };
+  }
+
+  /* ── V2 dispatch: intelligence profiles use queue-based search ── */
+  if (profileJson.version === 2) {
+    return _runLeadsV2(env, firmCode, day, profileJson, cost, opts);
+  }
+  /* Spec 7: existing firms without intelligence profile get one on their next scheduled run */
+  if (scheduled && !profileJson.version) {
+    try {
+      var _upgProfile = await upgradeToIntelligenceProfile(env, firmCode, profileJson, cost);
+      if (_upgProfile && _upgProfile.version === 2) {
+        return _runLeadsV2(env, firmCode, day, _upgProfile, cost, opts);
+      }
+    } catch (_upgErr) {
+      console.log(JSON.stringify({ upgradeToV2Error: firmCode, error: String(_upgErr.message || _upgErr).slice(0, 200) }));
+      /* Fall through to v1 path */
+    }
   }
 
   /* Message language — prefer explicit setting, fall back to onboarding. */
@@ -11768,6 +12560,45 @@ export default {
         }
       }
 
+      /* V2 route stats: update route-level contacted/won/notRelevant */
+      if (_laData.route_id && (_laAction === 'contacted' || _laNewStage === 'won' || _laAction === 'thumbs_down')) {
+        try {
+          var _laProfile = await getLeadProfile(env, _laSess.firmCode);
+          if (_laProfile && _laProfile.version === 2 && _laProfile.routes) {
+            var _laRouteChanged = false;
+            for (var _lri = 0; _lri < _laProfile.routes.length; _lri++) {
+              if (_laProfile.routes[_lri].id === _laData.route_id || _laProfile.routes[_lri].name === _laData.group) {
+                if (!_laProfile.routes[_lri].stats) _laProfile.routes[_lri].stats = { produced: 0, contacted: 0, won: 0, notRelevant: 0 };
+                if (_laAction === 'contacted') _laProfile.routes[_lri].stats.contacted++;
+                else if (_laNewStage === 'won') _laProfile.routes[_lri].stats.won++;
+                else if (_laAction === 'thumbs_down') _laProfile.routes[_lri].stats.notRelevant++;
+                _laRouteChanged = true;
+                break;
+              }
+            }
+            /* Adjust queue scoring: boost routes with wins, demote with high not-relevant */
+            if (_laRouteChanged && _laProfile.searchQueue) {
+              _laProfile.routes.forEach(function(r) {
+                if (!r.stats) return;
+                var _winBoost = r.stats.won > 0 ? Math.min(2.0, 1.0 + r.stats.won * 0.1) : 1.0;
+                var _nrPenalty = (r.stats.notRelevant >= 5 && r.stats.produced > 0 && r.stats.notRelevant / r.stats.produced > 0.5) ? 0.5 : 1.0;
+                r._learningMultiplier = _winBoost * _nrPenalty;
+              });
+              /* Re-sort queue by effective score × learning multiplier */
+              var _routeMap = {};
+              _laProfile.routes.forEach(function(r) { _routeMap[r.id] = r; });
+              _laProfile.searchQueue.sort(function(a, b) {
+                var _ra = _routeMap[a.routeId], _rb = _routeMap[b.routeId];
+                var _sa = a.effectiveScore * ((_ra && _ra._learningMultiplier) || 1.0);
+                var _sb = b.effectiveScore * ((_rb && _rb._learningMultiplier) || 1.0);
+                return _sb - _sa;
+              });
+            }
+            if (_laRouteChanged) await saveLeadProfile(env, _laSess.firmCode, _laProfile);
+          }
+        } catch (_laRouteErr) { /* non-critical */ }
+      }
+
       return jsonResponse({ ok: true, stage: _laNewStage });
     }
 
@@ -12681,6 +13512,25 @@ export default {
         '"ownTypes":["..."],"competitorGap":"...","projectionInputs":{"avgTransaction":0,"isRecurring":false,"annualCustomerValue":0,"targetNewCustomers":0}}';
 
       try {
+        /* V2: Opus intelligence layer (replaces Sonnet quick-analyse) */
+        var _qaBizInfo = { businessName: _qaBiz, businessType: _qaTypeStr,
+          whatYouSell: _qaSells, avgTransaction: _qaAvg,
+          area: _qaArea, rating: _qaRating || 0 };
+        var _qaIntel = await generateIntelligenceProfile(env, _qaSess.firmCode, _qaBizInfo, _qaCost);
+        var _qaProfile = _qaIntel.profile;
+        var _qaGroups = _qaProfile.routes || [];
+        var _qaOwnTypes = _qaProfile.ownTypes || [];
+        var _qaParsed = { competitorGap: (_qaProfile.business && _qaProfile.business.competition) || '',
+          projectionInputs: {}, ownTypes: _qaOwnTypes };
+        if (_qaGroups.length < 2) {
+          await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
+          return jsonResponse({ error: 'analysis_failed',
+            detail: 'Intelligence produced only ' + _qaGroups.length + ' routes. Please try again.' }, 502);
+        }
+        await saveLeadProfile(env, _qaSess.firmCode, _qaProfile);
+
+        /* eslint-disable no-constant-condition */
+        if (false) { /* Old Sonnet path — preserved for reference, unreachable */
         /* Call Sonnet — retry once if fewer than 2 valid groups */
         var _qaData, _qaParsed, _qaGroups, _qaOwnTypes, _qaAttempt = 0;
         for (_qaAttempt = 1; _qaAttempt <= 2; _qaAttempt++) {
@@ -12866,6 +13716,7 @@ export default {
 
         /* Save lead profile */
         await saveLeadProfile(env, _qaSess.firmCode, _qaProfile);
+        } /* eslint-enable no-constant-condition */ /* end old Sonnet path */
 
         /* Build and save market context */
         var _qaCtxParts = [];
@@ -12949,8 +13800,8 @@ export default {
           route: '/scout/quick-analyse', firm: _qaSess.firmCode,
           groups: _qaProfile.groups.length, ownTypes: _qaOwnTypes,
           costUsd: _qaCost.usd.toFixed(4),
-          input_tokens: (_qaData.usage && _qaData.usage.input_tokens) || 0,
-          output_tokens: (_qaData.usage && _qaData.usage.output_tokens) || 0
+          routes: _qaGroups.length,
+          version: 2
         }));
 
         return jsonResponse({
