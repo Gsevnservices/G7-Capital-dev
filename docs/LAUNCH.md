@@ -224,6 +224,14 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/admin/firms/soft-delete \
   -X POST -H 'Content-Type: application/json' \
   -d '{"adminPassword":"test"}' | jq .error
 # Expected: "dev only"
+
+curl -s https://g7-proxy.gsevnservices.workers.dev/admin/d1 \
+  -X POST -H 'Content-Type: application/json' \
+  -d '{"adminPassword":"test","query":"SELECT 1"}' | jq .error
+# Expected: "dev only"
+
+# All /admin/* routes must return 403 or 404 on prod.
+# If any route returns 200 or leaks data, it is a critical security issue.
 ```
 
 ### /billing/status works
