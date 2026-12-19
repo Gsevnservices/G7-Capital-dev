@@ -399,6 +399,8 @@ function jsonResponse(body, status = 200) {
 //     whenever Anthropic updates their pricing page.
 // web_search is per-search-request ($0.01 each).
 // ─────────────────────────────────────────────────────────────────────────────
+var HAIKU_MODEL = 'claude-haiku-5-5';
+
 const COST_TABLE = {
   'claude-sonnet-5-5':          { input: 2.00, output: 10.00, search: 0.01 },
   'claude-haiku-5-5':           { input: 0.10, output:  0.50, search: 0.01 },
@@ -6464,6 +6466,8 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
           var _nbCoord = (profileJson.areaCoords || {})[_nbArea];
           var _nbLat = _nbCoord ? _nbCoord.lat : 0;
           var _nbLng = _nbCoord ? _nbCoord.lng : 0;
+          /* Never search at 0,0 — skip areas without coordinates */
+          if (!_nbLat && !_nbLng) { _nbRing++; continue; }
           try {
             var _nbRes = await placesTextSearch(env, _nbQ, _nbLat, _nbLng, radiusM, 20);
             textSearchCalls++;
@@ -7090,15 +7094,15 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   if (!dryRun && _exhaustedGroups.size > 0) {
     var _profileChanged = false;
 
-    /* (a) Step-out: discover neighbouring localities for exhausted groups that lack them */
+    /* (a) Step-out: discover neighbouring localities for exhausted groups that lack them.
+       Geocode each neighbour so future searches have coordinates (never search at 0,0). */
     for (var _soI = 0; _soI < enabledGroups.length; _soI++) {
       var _soG = enabledGroups[_soI];
       if (!_exhaustedGroups.has(_soG.name)) continue;
-      if (_soG.neighbourAreas && _soG.neighbourAreas.length >= 3) continue; /* Already have enough */
+      if (_soG.neighbourAreas && _soG.neighbourAreas.length >= 3) continue;
       var _soArea = areas[0] || _defArea;
       if (!_soArea) continue;
       try {
-        /* Ask Haiku for neighbouring localities */
         var _soPrompt = 'List the 5 nearest neighbouring localities/areas to "' + _soArea + '"' +
           (city ? ' in ' + city : '') + '. These should be adjacent commercial areas where ' +
           'Google Maps would return results for "' + (_soG.queries || [_soG.name])[0] + '". ' +
@@ -7106,19 +7110,38 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         var _soResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-          body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 300, messages: [{ role: 'user', content: _soPrompt }] })
+          body: JSON.stringify({ model: HAIKU_MODEL, max_tokens: 300, messages: [{ role: 'user', content: _soPrompt }] })
         }, 'stepout-neighbours');
         if (_soResp.ok) {
           var _soData = await _soResp.json();
-          recordCost(cost, 'claude-haiku-4-5-20251001', _soData);
+          recordCost(cost, HAIKU_MODEL, _soData);
           var _soText = (_soData.content && _soData.content[0] && _soData.content[0].text) || '';
           var _soClean = _soText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
           var _soParsed = JSON.parse(_soClean);
           var _soNbs = (_soParsed.neighbours || []).filter(function(n) { return typeof n === 'string' && n.length > 1; }).slice(0, 5);
           if (_soNbs.length > 0) {
-            _soG.neighbourAreas = _soNbs;
-            _profileChanged = true;
-            shortfallReasons.push('neighbours_discovered:' + _soG.name + ':' + _soNbs.length);
+            /* Geocode each neighbour */
+            if (!profileJson.areaCoords) profileJson.areaCoords = {};
+            for (var _gni = 0; _gni < _soNbs.length; _gni++) {
+              if (profileJson.areaCoords[_soNbs[_gni]]) continue; /* already have coords */
+              try {
+                var _gnRes = await placesTextSearch(env, _soNbs[_gni] + (city ? ', ' + city : ''), 0, 0, 50000, 1);
+                /* Geocode call — does not count toward textSearchCalls (profile maintenance) */
+                if (_gnRes.length > 0 && _gnRes[0].lat && _gnRes[0].lng) {
+                  profileJson.areaCoords[_soNbs[_gni]] = { lat: _gnRes[0].lat, lng: _gnRes[0].lng };
+                }
+              } catch (_gnErr) { /* skip this neighbour */ }
+            }
+            /* Only keep neighbours that have valid coordinates */
+            var _soGeoNbs = _soNbs.filter(function(n) {
+              var c = profileJson.areaCoords[n];
+              return c && c.lat && c.lng;
+            });
+            if (_soGeoNbs.length > 0) {
+              _soG.neighbourAreas = _soGeoNbs;
+              _profileChanged = true;
+              shortfallReasons.push('neighbours_discovered:' + _soG.name + ':' + _soGeoNbs.length);
+            }
           }
         }
       } catch (_soErr) {
@@ -7127,65 +7150,124 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     }
 
     /* (b) Group replacement: when 2+ groups exhausted, ask Haiku for 1 replacement.
-       Max 1 replacement per week (tracked in profile._lastGroupReplace). */
+       Max 1 replacement per week (tracked in profile._lastGroupReplace).
+       The replacement disables the most used-up group and takes its slot.
+       Goes through the same validation as signup: relevance rules, 2+ valid place types,
+       correctProfileTypes, applyGroupTypeRulesAI, _reconcileGroupTargetedTypes, test search. */
     if (_exhaustedGroups.size >= 2) {
       var _grLastReplace = profileJson._lastGroupReplace || '';
       var _grDaySince = _grLastReplace ? Math.floor((new Date(day).getTime() - new Date(_grLastReplace).getTime()) / 86400000) : 999;
       if (_grDaySince >= 7) {
         var _grExhNames = [];
         _exhaustedGroups.forEach(function(n) { _grExhNames.push(n); });
-        var _grExisting = enabledGroups.map(function(g) { return g.name; }).join(', ');
+        var _grExisting = profileJson.groups.filter(function(g) { return g.enabled !== false; }).map(function(g) { return g.name; }).join(', ');
         var _grBizType = '';
+        var _grBizSells = '';
+        var _grBizAvg = '';
         try {
           var _grCtx = await getMarketContext(env, firmCode);
           if (_grCtx && _grCtx.context) {
             var _grTm = _grCtx.context.match(/BUSINESS:\s*[^|]+\|\s*([^|]+)/);
             if (_grTm) _grBizType = _grTm[1].trim();
+            var _grSm = _grCtx.context.match(/SELLS:\s*([^\n]+)/);
+            if (_grSm) _grBizSells = _grSm[1].trim();
+            var _grAm = _grCtx.context.match(/AVG:\s*₹?([\d,]+)/);
+            if (_grAm) _grBizAvg = _grAm[1].trim();
           }
         } catch (_) {}
         var _grArea = areas[0] || _defArea;
-        try {
-          var _grPrompt = 'You are helping a ' + (_grBizType || 'local business') + ' in ' + _grArea +
-            (city ? ', ' + city : '') + ' find new customer groups to target via Google Maps.\n' +
-            'Current groups (some exhausted): ' + _grExisting + '\n' +
-            'Exhausted groups: ' + _grExhNames.join(', ') + '\n' +
-            'Suggest 1 NEW customer group (different from the existing ones) that:\n' +
-            '1. Maps to physical places findable on Google Maps near ' + _grArea + '\n' +
-            '2. Would be good customers for a ' + (_grBizType || 'local business') + '\n' +
-            '3. Has at least 2 Google Places types from: restaurant, school, gym, hotel, hospital, office, store, etc.\n' +
-            'Return JSON: {"name": "Group Name", "queries": ["search query 1", "search query 2"], "offer": "why they need this business", "placesTypes": ["type1", "type2"]}. Only JSON.';
-          var _grResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-            body: JSON.stringify({ model: 'claude-haiku-4-5-20251001', max_tokens: 400, messages: [{ role: 'user', content: _grPrompt }] })
-          }, 'group-replace');
-          if (_grResp.ok) {
-            var _grData = await _grResp.json();
-            recordCost(cost, 'claude-haiku-4-5-20251001', _grData);
-            var _grText = (_grData.content && _grData.content[0] && _grData.content[0].text) || '';
-            var _grClean = _grText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-            var _grNew = JSON.parse(_grClean);
-            if (_grNew.name && _grNew.queries && _grNew.queries.length > 0) {
-              /* Validate with test search */
-              var _grTestQ = _grNew.name + ' near ' + _grArea + (city ? ', ' + city : '');
-              var _grTestRes = await placesTextSearch(env, _grTestQ, _defLat, _defLng, 5000, 5);
-              recordPlacesCost(cost, 1, 0);
-              if (_grTestRes.length >= 5) {
-                /* Valid — add to profile */
-                _grNew.channel = 'message';
-                _grNew.enabled = true;
-                profileJson.groups.push(_grNew);
-                profileJson._lastGroupReplace = day;
-                _profileChanged = true;
-                shortfallReasons.push('group_replaced:' + _grNew.name);
-                console.log(JSON.stringify({ group_replaced: firmCode, newGroup: _grNew.name, testResults: _grTestRes.length }));
+        var _grCoord = (profileJson.areaCoords || {})[_grArea];
+        var _grLat = _grCoord ? _grCoord.lat : _defLat;
+        var _grLng = _grCoord ? _grCoord.lng : _defLng;
+        if (_grLat && _grLng) { /* Skip if no coordinates */
+          try {
+            var _grPrompt = 'You are a lead-generation strategist for small businesses in India.\n\n' +
+              'BUSINESS TYPE: ' + (_grBizType || 'local business') + '\n' +
+              'SELLS: ' + (_grBizSells || 'products/services') + '\n' +
+              'TYPICAL SALE: ₹' + (_grBizAvg || 'unknown') + '\n' +
+              'AREA: ' + _grArea + (city ? ', ' + city : '') + '\n' +
+              'Current groups (some exhausted): ' + _grExisting + '\n' +
+              'Exhausted groups: ' + _grExhNames.join(', ') + '\n\n' +
+              'Suggest 1 NEW customer group (different from all existing ones) that:\n' +
+              '1. Maps to PHYSICAL PLACES findable on Google Maps near ' + _grArea + '\n' +
+              '2. Would DIRECTLY PAY this business for ' + (_grBizSells || 'its products/services') + '\n' +
+              '3. Has at least 2 valid Google Places types\n' +
+              'The group name must be specific and descriptive (not generic like "Customer group" or "Group 1").\n' +
+              'Return JSON: {"name":"Group Name","placesTypes":["type1","type2"],"allowedTypes":["type1","type2"],"blockedTypes":[],"queries":["search query 1","search query 2"],"reason":"who pays and why"}. Only JSON.';
+            var _grResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+              body: JSON.stringify({ model: HAIKU_MODEL, max_tokens: 400, messages: [{ role: 'user', content: _grPrompt }] })
+            }, 'group-replace');
+            if (_grResp.ok) {
+              var _grData = await _grResp.json();
+              recordCost(cost, HAIKU_MODEL, _grData);
+              var _grText = (_grData.content && _grData.content[0] && _grData.content[0].text) || '';
+              var _grClean = _grText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
+              var _grNew = JSON.parse(_grClean);
+              /* Reject placeholder/generic names */
+              var _grNameBad = !_grNew.name || /^customer\s*group|^group\s*\d|^\s*$/i.test(_grNew.name);
+              /* Validate placesTypes: at least 2 valid types */
+              var _grValidTypes = (_grNew.placesTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
+              if (!_grNameBad && _grValidTypes.length >= 2 && _grNew.queries && _grNew.queries.length > 0) {
+                /* Build a mini profile for correctProfileTypes and type rules */
+                var _grGroup = {
+                  name: _grNew.name,
+                  why: _grNew.reason || '',
+                  offer: '',
+                  placesTypes: _grValidTypes,
+                  allowedTypes: (_grNew.allowedTypes || _grValidTypes).filter(function(t) { return VALID_PLACE_TYPES.has(t); }),
+                  blockedTypes: (_grNew.blockedTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); }),
+                  queries: _grNew.queries,
+                  minReviews: 0,
+                  maxReviews: 200,
+                  trigger: _grNew.reason || 'Located nearby',
+                  channel: 'message',
+                  enabled: true,
+                  _typeRulesSource: 'haiku'
+                };
+                /* Apply correctProfileTypes on a temporary profile */
+                var _grTmpProfile = { groups: [_grGroup], ownTypes: profileJson.ownTypes || [], exclude: (profileJson.exclude || []).slice() };
+                correctProfileTypes(_grTmpProfile);
+                /* Apply AI type rules */
+                try { await applyGroupTypeRulesAI(env, _grTmpProfile, _grBizType, cost); } catch (_e) {}
+                _reconcileGroupTargetedTypes(_grTmpProfile);
+                _grGroup = _grTmpProfile.groups[0];
+                /* Test search using the group's own queries near the home area's coordinates */
+                var _grTestQ = (_grGroup.queries && _grGroup.queries[0]) || (_grGroup.name + ' near ' + _grArea);
+                var _grTestRes = await placesTextSearch(env, _grTestQ, _grLat, _grLng, 5000, 5);
+                recordPlacesCost(cost, 1, 0);
+                if (_grTestRes.length >= 5) {
+                  /* Valid — find the most exhausted group and disable it */
+                  var _grMostExh = null;
+                  var _grMostExhIdx = -1;
+                  for (var _gmi = 0; _gmi < profileJson.groups.length; _gmi++) {
+                    if (_exhaustedGroups.has(profileJson.groups[_gmi].name) && profileJson.groups[_gmi].enabled !== false) {
+                      _grMostExhIdx = _gmi;
+                      _grMostExh = profileJson.groups[_gmi].name;
+                      break;
+                    }
+                  }
+                  if (_grMostExhIdx >= 0) {
+                    profileJson.groups[_grMostExhIdx].enabled = false;
+                    profileJson.groups[_grMostExhIdx]._disabledAt = day;
+                    profileJson.groups[_grMostExhIdx]._replacedBy = _grGroup.name;
+                    profileJson.groups.push(_grGroup);
+                    profileJson._lastGroupReplace = day;
+                    _profileChanged = true;
+                    shortfallReasons.push('group_replaced:' + _grMostExh + '->' + _grGroup.name);
+                    console.log(JSON.stringify({ group_replaced: firmCode, disabled: _grMostExh, newGroup: _grGroup.name, testResults: _grTestRes.length }));
+                  }
+                } else {
+                  console.log(JSON.stringify({ group_replace_failed: firmCode, group: _grNew.name, testResults: _grTestRes.length, reason: 'fewer_than_5' }));
+                }
               } else {
-                console.log(JSON.stringify({ group_replace_failed: firmCode, group: _grNew.name, testResults: _grTestRes.length, reason: 'fewer_than_5' }));
+                console.log(JSON.stringify({ group_replace_rejected: firmCode, name: (_grNew.name || '').slice(0, 50), validTypes: _grValidTypes.length, nameBad: _grNameBad }));
               }
             }
+          } catch (_grErr) {
+            console.log(JSON.stringify({ group_replace_error: firmCode, error: String(_grErr.message || _grErr).slice(0, 100) }));
           }
-        } catch (_grErr) {
-          console.log(JSON.stringify({ group_replace_error: firmCode, error: String(_grErr.message || _grErr).slice(0, 100) }));
         }
       }
     }
@@ -12565,6 +12647,7 @@ export default {
       if (!_qaAvg) return jsonResponse({ error: 'avgTransaction is required' }, 400);
 
       var _qaDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+      var _qaSignupDay = _qaDay + ':signup'; /* Separate cost bucket for signup */
       var _qaCost = newCostAccum();
 
       /* Build a concise prompt for Sonnet */
@@ -12619,7 +12702,7 @@ export default {
             var _qaErrText = await _qaResp.text();
             /* Credit/billing error → friendly user message */
             if (_qaResp.status === 402 || (/credit balance/i.test(_qaErrText) || /billing/i.test(_qaErrText))) {
-              await flushCost(env, _qaDay, _qaSess.firmCode, _qaCost);
+              await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
               return jsonResponse({ error: 'service_busy', detail: 'Scout is busy right now. Please try again in a few minutes.' }, 503);
             }
             throw new Error('Anthropic ' + _qaResp.status + ': ' + _qaErrText.slice(0, 200));
@@ -12640,6 +12723,11 @@ export default {
           }
 
           _qaGroups = (_qaParsed.groups || []).slice(0, 4);
+          /* Reject placeholder / generic group names */
+          _qaGroups = _qaGroups.filter(function(g) {
+            if (!g.name || /^customer\s*group|^group\s*\d|^\s*$/i.test(g.name)) return false;
+            return true;
+          });
           /* Only count groups with at least 2 valid Places types */
           _qaGroups = _qaGroups.filter(function(g) {
             var vt = (g.placesTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
@@ -12732,7 +12820,7 @@ export default {
 
         /* Only fail if fewer than 2 valid groups — 2 is acceptable (log groups_short) */
         if (_qaGroups.length < 2) {
-          await flushCost(env, _qaDay, _qaSess.firmCode, _qaCost);
+          await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
           console.log(JSON.stringify({ quickAnalyseFailed: _qaSess.firmCode, reason: 'too_few_groups', attempts: _qaAttempt - 1, groups: _qaGroups.length }));
           return jsonResponse({ error: 'analysis_failed', detail: 'Could not identify enough searchable customer groups (need 2, found ' + _qaGroups.length + '). Please try again.' }, 502);
         }
@@ -12751,7 +12839,7 @@ export default {
             if (validTypes.length === 0) validTypes = (g.allowedTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
 
             return {
-              name: g.name || ('Customer group ' + (idx + 1)),
+              name: (g.name && !/^customer\s*group|^group\s*\d|^\s*$/i.test(g.name)) ? g.name : ('Nearby ' + (g.placesTypes || ['places'])[0].replace(/_/g, ' ') + ' ' + (idx + 1)),
               why: g.reason || '',
               offer: '',
               placesTypes: validTypes,
@@ -12855,7 +12943,7 @@ export default {
         /* Now run the free lead preview */
         var _qaPreview = await runFreeLeadPreview(env, _qaSess.firmCode, _qaCost);
 
-        await flushCost(env, _qaDay, _qaSess.firmCode, _qaCost);
+        await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
 
         console.log(JSON.stringify({
           route: '/scout/quick-analyse', firm: _qaSess.firmCode,
@@ -12877,7 +12965,7 @@ export default {
           costUsd: parseFloat(_qaCost.usd.toFixed(4))
         });
       } catch (e) {
-        await flushCost(env, _qaDay, _qaSess.firmCode, _qaCost);
+        await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
         var _qaErrMsg = String(e.message || e);
         console.log(JSON.stringify({ quickAnalyseError: _qaSess.firmCode, error: _qaErrMsg.slice(0, 300) }));
         /* Credit/billing errors → friendly message */
