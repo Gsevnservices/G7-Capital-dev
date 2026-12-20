@@ -403,7 +403,7 @@ var HAIKU_MODEL = 'claude-haiku-5-5';
 var OPUS_MODEL = 'claude-opus-5-5';
 
 const COST_TABLE = {
-  'claude-opus-5-5':            { input: 15.00, output: 75.00, search: 0.01 },
+  'claude-opus-5-5':            { input: 4.00, output: 20.00, search: 0.01 },
   'claude-sonnet-5-5':          { input: 2.00, output: 10.00, search: 0.01 },
   'claude-haiku-5-5':           { input: 0.10, output:  0.50, search: 0.01 },
   'claude-haiku-4-5-20251001':  { input: 1.00, output:  5.00, search: 0.01 }
@@ -6057,52 +6057,42 @@ async function runFreeLeadPreview(env, firmCode, cost) {
 
   var N = results.length;
 
-  /* Get details + generate message for top 1 lead.
-     Prefer a candidate whose phone normalises to an Indian mobile (10 digits
-     starting with 6-9) so the WhatsApp link is reachable. Try up to 3
-     candidates; fall back to whatever we got. */
+  /* Get details + generate message for top 1 lead only.
+     Text Search already returns phone. Call Place Details ONLY if phone is missing
+     so the WhatsApp link is reachable. */
   var unlockedLead = null;
   if (results.length > 0) {
-    var _fpPickedIdx = -1;
+    /* Pick the first result that has a mobile phone; fall back to first result */
+    var _fpPickedIdx = 0;
+    for (var _fpScan = 0; _fpScan < Math.min(results.length, 5); _fpScan++) {
+      var _fpScanNorm = waPhone(results[_fpScan].phone || '');
+      if (_fpScanNorm.length === 12 && /^91[6-9]/.test(_fpScanNorm)) { _fpPickedIdx = _fpScan; break; }
+    }
     var _fpPickedDetails = null;
-    var _fpPickedNorm = '';
-    var _fpFirstDetails = null;
-    var _fpFirstIdx = 0;
-    var _fpTrials = Math.min(results.length, 3);
-    for (var _fpTi = 0; _fpTi < _fpTrials; _fpTi++) {
+    var _fpPickedNorm = waPhone(results[_fpPickedIdx].phone || '');
+    /* Only call Place Details if phone is missing from Text Search */
+    if (!results[_fpPickedIdx].phone) {
       try {
-        var _fpDet = await placeDetails(env, results[_fpTi].placeId);
+        _fpPickedDetails = await placeDetails(env, results[_fpPickedIdx].placeId);
         recordPlacesCost(cost, 0, 1);
-        if (_fpTi === 0) { _fpFirstDetails = _fpDet; _fpFirstIdx = 0; }
-        var _fpNorm = waPhone(_fpDet.phone || '');
-        /* Indian mobile: 12 digits starting with 91 + (6-9) */
-        if (_fpNorm.length === 12 && /^91[6-9]/.test(_fpNorm)) {
-          _fpPickedIdx = _fpTi;
-          _fpPickedDetails = _fpDet;
-          _fpPickedNorm = _fpNorm;
-          break;
-        }
+        _fpPickedNorm = waPhone(_fpPickedDetails.phone || '');
       } catch (_fpE) {}
     }
-    /* Fallback: use first candidate regardless of phone type */
-    if (_fpPickedIdx === -1 && _fpFirstDetails) {
-      _fpPickedIdx = _fpFirstIdx;
-      _fpPickedDetails = _fpFirstDetails;
-      _fpPickedNorm = waPhone(_fpPickedDetails.phone || '');
-    }
-    if (_fpPickedDetails) {
+    {
       var top = results[_fpPickedIdx];
-      var details = _fpPickedDetails;
+      /* Merge: Text Search data first, Place Details overrides if available */
+      var details = _fpPickedDetails || {};
       try {
         /* Determine reachable channel — mobile gets WhatsApp, else Call */
-        var phone = details.phone || '';
-        var phoneNorm = _fpPickedNorm;
+        var phone = details.phone || top.phone || '';
+        var phoneNorm = _fpPickedNorm || waPhone(phone);
         var isMobile = phoneNorm.length === 12 && /^91[6-9]/.test(phoneNorm);
         var channels = {};
         if (isMobile) channels.whatsapp = true;
         if (phone) channels.call = true;
-        if (!phone && details.website) channels.email = true;
-        if (!phone && !details.website) channels.visit = true;
+        var _fpWebsite = details.website || top.website || '';
+        if (!phone && _fpWebsite) channels.email = true;
+        if (!phone && !_fpWebsite) channels.visit = true;
 
         /* Build lead object for message generation */
         var leadObj = {
@@ -6131,9 +6121,9 @@ async function runFreeLeadPreview(env, firmCode, cost) {
           group: group.name,
           fitReason: leadObj.fitReason,
           messages: leadObj.messages || {},
-          address: details.address || '',
-          mapsUrl: details.mapsUrl || '',
-          website: details.website || '',
+          address: details.address || top.address || '',
+          mapsUrl: details.mapsUrl || top.mapsUrl || '',
+          website: _fpWebsite,
           rating: top.rating,
           reviews: top.reviews,
           distance: parseFloat((top.distance || 0).toFixed(1)),
@@ -6145,49 +6135,12 @@ async function runFreeLeadPreview(env, firmCode, cost) {
     }
   }
 
-  /* Blurred rows: interleave results from multiple groups for variety */
+  /* Blurred rows: from the single search only (no additional group searches at signup) */
   var blurredRows = [];
-  var _bGroupResults = [];
-  /* Group 0 results (excluding picked lead) */
-  var _bG0 = results.filter(function(r, i) { return i !== (_fpPickedIdx >= 0 ? _fpPickedIdx : 0); }).slice(0, 7);
-  _bGroupResults.push({ name: group.name, items: _bG0 });
-  /* Search additional groups */
-  for (var _bGi = 1; _bGi < Math.min(enabledGroups.length, 3); _bGi++) {
-    var _bGrp = enabledGroups[_bGi];
-    var _bQ = (_bGrp.queries || [_bGrp.name + ' near ' + city])[0];
-    try {
-      var _bRes = await placesTextSearch(env, _bQ, firmLat, firmLng, radiusM, 7);
-      recordPlacesCost(cost, 1, 0);
-      _bRes = _bRes.filter(function(r) { return r.status !== 'CLOSED_PERMANENTLY'; });
-      _bRes = _bRes.filter(function(r) { return !isCompetitor(r, _fpOwnSet, _fpCompKws); });
-      if (firmLat && firmLng) {
-        _bRes.forEach(function(r) { r.distance = haversineKm(firmLat, firmLng, r.lat, r.lng); });
-      } else {
-        _bRes.forEach(function(r) { r.distance = 0; });
-      }
-      _bRes.sort(function(a, b) { return (b.rating - a.rating) || (a.distance - b.distance); });
-      _bGroupResults.push({ name: _bGrp.name, items: _bRes });
-    } catch (e) {
-      /* Skip this group on search failure */
-    }
-  }
-  /* Round-robin interleave up to 10 blurred rows */
-  var _bIdx = _bGroupResults.map(function() { return 0; });
-  while (blurredRows.length < 10) {
-    var _bAdded = false;
-    for (var _bRi = 0; _bRi < _bGroupResults.length && blurredRows.length < 10; _bRi++) {
-      var _bGr = _bGroupResults[_bRi];
-      if (_bIdx[_bRi] < _bGr.items.length) {
-        blurredRows.push({
-          group: _bGr.name,
-          distance: parseFloat((_bGr.items[_bIdx[_bRi]].distance || 0).toFixed(1))
-        });
-        _bIdx[_bRi]++;
-        _bAdded = true;
-      }
-    }
-    if (!_bAdded) break;
-  }
+  var _bG0 = results.filter(function(r, i) { return i !== _fpPickedIdx; }).slice(0, 10);
+  _bG0.forEach(function(r) {
+    blurredRows.push({ group: group.name, distance: parseFloat((r.distance || 0).toFixed(1)) });
+  });
 
   /* Top 3 group names from profile */
   var topGroups = enabledGroups.slice(0, 3).map(function(g) { return g.name; });
@@ -6250,7 +6203,7 @@ async function runFreeLeadPreview(env, firmCode, cost) {
 /* ── Generate intelligence profile via Opus (runs once at signup) ──
    Multi-pass: understand business → generate routes → score → critic → search specs.
    Returns { profile, analysisText, criticRemovals }. */
-async function generateIntelligenceProfile(env, firmCode, bizInfo, cost) {
+async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRoutes) {
   /* Build valid types list (exclude generic Table B types) */
   var _viTypes = [];
   VALID_PLACE_TYPES.forEach(function(t) {
@@ -6262,16 +6215,68 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost) {
   });
   var validTypesStr = _viTypes.join(', ');
 
-  var _ipPrompt = 'You are an expert local business growth strategist for small businesses in India.\n' +
-    'Analyze this business deeply and design routes to find customers and partners via Google Maps.\n\n' +
-    'BUSINESS:\n' +
+  /* ── Helper: extract JSON from Opus text ── */
+  function _extractJson(text, startMarker) {
+    var idx = text.lastIndexOf(startMarker);
+    if (idx >= 0) {
+      var str = text.slice(idx);
+      var depth = 0, end = -1;
+      for (var i = 0; i < str.length; i++) {
+        if (str[i] === '{') depth++;
+        else if (str[i] === '}') { depth--; if (depth === 0) { end = i + 1; break; } }
+      }
+      if (end > 0) {
+        try { return JSON.parse(str.slice(0, end)); } catch (_e) {
+          try { return JSON.parse(str.slice(0, end).replace(/,\s*([}\]])/g, '$1')); } catch (_e2) {}
+        }
+      }
+    }
+    var fence = text.match(/```json\s*([\s\S]*?)```/);
+    if (fence) { try { return JSON.parse(fence[1]); } catch (_e3) {} }
+    return null;
+  }
+
+  /* ── Helper: call Opus with retry on cut-off JSON ── */
+  async function _callOpus(env2, prompt, tag, cost2, maxTok) {
+    for (var attempt = 1; attempt <= 2; attempt++) {
+      var resp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': env2.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+        body: JSON.stringify({ model: OPUS_MODEL, max_tokens: maxTok, messages: [{ role: 'user', content: prompt }] })
+      }, tag + (attempt > 1 ? '-retry' : ''));
+      if (!resp.ok) {
+        var errText = await resp.text();
+        if (resp.status === 402 || /credit balance/i.test(errText) || /billing/i.test(errText)) throw new Error('service_busy');
+        throw new Error('Opus ' + resp.status + ': ' + errText.slice(0, 200));
+      }
+      var data = await resp.json();
+      recordCost(cost2, OPUS_MODEL, data);
+      var text = (data.content && data.content[0] && data.content[0].text) || '';
+      var stopReason = data.stop_reason || (data.content && data.content[0] && data.content[0].stop_reason) || '';
+      console.log(JSON.stringify({ opusCall: tag, attempt: attempt, len: text.length, outputTokens: (data.usage || {}).output_tokens, stopReason: stopReason }));
+      if (stopReason === 'max_tokens' && attempt === 1) {
+        /* JSON likely cut off — retry with higher max_tokens */
+        maxTok = Math.min(maxTok + 4000, 16000);
+        continue;
+      }
+      return text;
+    }
+    return ''; /* should not reach here */
+  }
+
+  var _bizHeader = 'BUSINESS:\n' +
     'Name: ' + bizInfo.businessName + '\n' +
     'Type: ' + (bizInfo.businessType || 'local business') + '\n' +
     'Sells: ' + bizInfo.whatYouSell + '\n' +
     'Typical sale: \u20b9' + bizInfo.avgTransaction + '\n' +
     'Area: ' + bizInfo.area + '\n' +
-    (bizInfo.rating ? 'Rating: ' + bizInfo.rating + ' stars\n' : '') + '\n' +
-    'Perform five analysis passes, then output JSON.\n\n' +
+    (bizInfo.rating ? 'Rating: ' + bizInfo.rating + ' stars\n' : '');
+
+  /* ═══ CALL 1: Understand + Generate + Score (Passes 1–3) ═══ */
+  var _ip1Prompt = 'You are an expert local business growth strategist for small businesses in India.\n' +
+    'Analyze this business and generate scored routes to find customers and partners via Google Maps.\n\n' +
+    _bizHeader + '\n' +
+    'Perform three analysis passes, then output JSON.\n\n' +
 
     '\u2500\u2500 PASS 1: UNDERSTAND THE BUSINESS \u2500\u2500\n' +
     'Identify:\n' +
@@ -6304,27 +6309,22 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost) {
     '- phoneReachability: will the listed phone reach a decision-maker (offices=6, schools=8)\n' +
     '- volume: how many such places exist within ' + bizInfo.area + ' and surroundings\n' +
     '- novelty: obvious routes score 4\u20135, creative non-obvious routes score 7\u20139\n' +
-    'Composite score = average of all 6. CUT routes scoring below 5.0.\n\n' +
+    'Composite score = average of all 6.\n\n' +
 
-    '\u2500\u2500 PASS 4: CRITIC \u2500\u2500\n' +
-    'Remove routes that are:\n' +
-    '- Implausible (the connection is too weak to convert)\n' +
-    '- Competitors in disguise (they sell the same thing as this business)\n' +
-    '- Too generic (every local business would target them \u2014 e.g. "nearby residents")\n' +
-    '- Low volume (fewer than 5 such places likely exist in the area)\n' +
-    'State why each was removed.\n\n' +
+    /* If this is a refresh, include spent routes context */
+    (spentRoutes && spentRoutes.length > 0 ?
+      '\u2500\u2500 CONTEXT: PREVIOUS ROUTES (SPENT) \u2500\u2500\n' +
+      'The system has already exhausted these routes. Generate NEW routes that do NOT repeat them.\n' +
+      'Per-route results:\n' +
+      spentRoutes.map(function(r) {
+        return '- ' + r.name + ': produced=' + (r.produced || 0) + ', contacted=' + (r.contacted || 0) +
+          ', won=' + (r.won || 0) + ', not_relevant=' + (r.notRelevant || 0);
+      }).join('\n') + '\n' +
+      'Routes with high won rate worked well \u2014 generate similar ones.\n' +
+      'Routes with high not_relevant rate were poor \u2014 avoid similar ones.\n\n'
+    : '') +
 
-    '\u2500\u2500 PASS 5: SEARCH SPECS \u2500\u2500\n' +
-    'For each surviving route, specify:\n' +
-    '- placeType: ONE type from this EXACT list (most precise match):\n' +
-    '  ' + validTypesStr + '\n' +
-    '- keywords: words that narrow the Google search (e.g. "CBSE school" not just "school")\n' +
-    '- pitch: if relationship is direct_sale or bulk \u2192 buyer pitch; if referral_partner, co_marketing, or reseller \u2192 partner pitch.\n' +
-    '  Name the business (' + bizInfo.businessName + '), say what it offers, and explain why THIS target benefits.\n' +
-    '  Under 200 characters.\n\n' +
-    'Also identify ownTypes: the Google Places types from the list above that describe THIS business itself (so the system never suggests a competitor as a lead).\n\n' +
-    'Also suggest 4\u20138 neighbouring localities near ' + bizInfo.area + ' where the same targets exist.\n\n' +
-    'Write your analysis as text (passes 1\u20134), then output EXACTLY this JSON on a line by itself starting with {"business":\n' +
+    'Write your analysis as text (passes 1\u20133), then output EXACTLY this JSON on a line by itself starting with {"business":\n' +
     '{\n' +
     '  "business": {\n' +
     '    "users": "...", "payers": "...", "influencers": "...", "gatekeepers": "...",\n' +
@@ -6338,57 +6338,77 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost) {
     '    "when": "trigger or season",\n' +
     '    "relationship": "direct_sale|referral_partner|bulk|co_marketing|reseller",\n' +
     '    "score": <composite 1-10>,\n' +
+    '    "scoreBreakdown": {"buyLikelihood":<n>,"dealSize":<n>,"mapsPrecision":<n>,"phoneReachability":<n>,"volume":<n>,"novelty":<n>}\n' +
+    '  }],\n' +
+    '  "competitorGap": "one sentence: what competitors near ' + bizInfo.area + ' are weaker at, or empty string",\n' +
+    '  "projectionInputs": {"avgTransaction":' + (parseInt(bizInfo.avgTransaction) || 0) + ',"isRecurring":<bool>,"annualCustomerValue":<number estimate>,"targetNewCustomers":<realistic 12-month number>},\n' +
+    '  "neighbourLocalities": ["locality1","locality2"]\n' +
+    '}';
+
+  var _ip1Text = await _callOpus(env, _ip1Prompt, 'intel-pass1-3', cost, 8000);
+  var _ip1Json = _extractJson(_ip1Text, '{"business"');
+  if (!_ip1Json) throw new Error('No JSON in Opus pass-1-3 response (len=' + _ip1Text.length + ')');
+
+  var _ipBizObj = _ip1Json.business || {};
+  var _ipCandidateRoutes = _ip1Json.routes || [];
+  if (_ipCandidateRoutes.length < 2) throw new Error('Pass 1-3 produced only ' + _ipCandidateRoutes.length + ' routes');
+
+  /* ═══ CALL 2: Critic + Search Specs (Passes 4–5) ═══ */
+  var _routesSummary = _ipCandidateRoutes.map(function(r, i) {
+    return (i + 1) + '. ' + r.name + ' (who:' + r.who + ', where:' + r.where + ', rel:' + r.relationship + ', score:' + r.score + ')';
+  }).join('\n');
+
+  var _ip2Prompt = 'You are an expert local business growth strategist acting as a CRITIC.\n\n' +
+    _bizHeader + '\n' +
+    'A first-pass analysis generated these candidate routes:\n' + _routesSummary + '\n\n' +
+    '\u2500\u2500 PASS 4: CRITIC \u2500\u2500\n' +
+    'Challenge every route. Remove routes that are:\n' +
+    '- Implausible (the connection is too weak to convert)\n' +
+    '- Competitors in disguise (they sell the same thing as this business)\n' +
+    '- Too generic (every local business would target them \u2014 e.g. "nearby residents")\n' +
+    '- Low mapsPrecision (the Google Maps place type won\'t find them reliably)\n' +
+    '- Low volume (fewer than 5 such places likely exist in the area)\n' +
+    '- Score below 5.0\n' +
+    'State why each was removed.\n\n' +
+
+    '\u2500\u2500 PASS 5: SEARCH SPECS \u2500\u2500\n' +
+    'For each SURVIVING route, specify:\n' +
+    '- placeType: ONE type from this EXACT list (most precise match):\n' +
+    '  ' + validTypesStr + '\n' +
+    '- keywords: words that narrow the Google search (e.g. "CBSE school" not just "school")\n' +
+    '- pitch: if relationship is direct_sale or bulk \u2192 buyer pitch; if referral_partner, co_marketing, or reseller \u2192 partner pitch.\n' +
+    '  Name the business (' + bizInfo.businessName + '), say what it offers, and explain why THIS target benefits.\n' +
+    '  Under 200 characters.\n\n' +
+    'Also identify ownTypes: the Google Places types from the list above that describe THIS business itself.\n\n' +
+    'Write your reasoning, then output EXACTLY this JSON on a line by itself starting with {"survivingRoutes":\n' +
+    '{\n' +
+    '  "survivingRoutes": [{\n' +
+    '    "name": "exact name from candidate list",\n' +
+    '    "who": "...", "where": "...", "when": "...", "relationship": "...",\n' +
+    '    "score": <composite 1-10>,\n' +
     '    "scoreBreakdown": {"buyLikelihood":<n>,"dealSize":<n>,"mapsPrecision":<n>,"phoneReachability":<n>,"volume":<n>,"novelty":<n>},\n' +
     '    "searchSpec": {"placeType":"<from valid list>","keywords":"search terms"},\n' +
     '    "pitch": "..."\n' +
     '  }],\n' +
     '  "ownTypes": ["type1","type2"],\n' +
-    '  "criticRemovals": [{"route":"name","reason":"..."}],\n' +
-    '  "neighbourLocalities": ["locality1","locality2"]\n' +
+    '  "criticRemovals": [{"route":"name","reason":"..."}]\n' +
     '}';
 
-  var _ipResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-    body: JSON.stringify({ model: OPUS_MODEL, max_tokens: 6000, messages: [{ role: 'user', content: _ipPrompt }] })
-  }, 'intelligence-profile');
+  var _ip2Text = await _callOpus(env, _ip2Prompt, 'intel-critic', cost, 8000);
+  var _ip2Json = _extractJson(_ip2Text, '{"survivingRoutes"');
+  if (!_ip2Json) throw new Error('No JSON in Opus critic response (len=' + _ip2Text.length + ')');
 
-  if (!_ipResp.ok) {
-    var _ipErrText = await _ipResp.text();
-    if (_ipResp.status === 402 || /credit balance/i.test(_ipErrText) || /billing/i.test(_ipErrText)) {
-      throw new Error('service_busy');
-    }
-    throw new Error('Opus ' + _ipResp.status + ': ' + _ipErrText.slice(0, 200));
-  }
-
-  var _ipData = await _ipResp.json();
-  recordCost(cost, OPUS_MODEL, _ipData);
-  var _ipText = (_ipData.content && _ipData.content[0] && _ipData.content[0].text) || '';
-  console.log(JSON.stringify({ intelligenceProfile: firmCode, len: _ipText.length, tokens: (_ipData.usage || {}).output_tokens }));
-
-  /* Extract JSON from the end of the response */
-  var _ipJson = null;
-  var _ipJsonIdx = _ipText.lastIndexOf('{"business"');
-  if (_ipJsonIdx >= 0) {
-    var _ipJsonStr = _ipText.slice(_ipJsonIdx);
-    /* Find the matching closing brace */
-    var _braceDepth = 0, _ipEnd = -1;
-    for (var _ci = 0; _ci < _ipJsonStr.length; _ci++) {
-      if (_ipJsonStr[_ci] === '{') _braceDepth++;
-      else if (_ipJsonStr[_ci] === '}') { _braceDepth--; if (_braceDepth === 0) { _ipEnd = _ci + 1; break; } }
-    }
-    if (_ipEnd > 0) {
-      try { _ipJson = JSON.parse(_ipJsonStr.slice(0, _ipEnd)); } catch (_pe) {
-        try { _ipJson = JSON.parse(_ipJsonStr.slice(0, _ipEnd).replace(/,\s*([}\]])/g, '$1')); } catch (_pe2) {}
-      }
-    }
-  }
-  /* Fallback: try markdown fence */
-  if (!_ipJson) {
-    var _fenceMatch = _ipText.match(/```json\s*([\s\S]*?)```/);
-    if (_fenceMatch) { try { _ipJson = JSON.parse(_fenceMatch[1]); } catch (_pe3) {} }
-  }
-  if (!_ipJson) throw new Error('No JSON in Opus response (len=' + _ipText.length + ')');
+  /* Merge: use surviving routes from critic, business + extras from pass 1-3 */
+  var _ipJson = {
+    business: _ipBizObj,
+    routes: _ip2Json.survivingRoutes || [],
+    ownTypes: _ip2Json.ownTypes || [],
+    criticRemovals: _ip2Json.criticRemovals || [],
+    competitorGap: _ip1Json.competitorGap || '',
+    projectionInputs: _ip1Json.projectionInputs || {},
+    neighbourLocalities: _ip1Json.neighbourLocalities || []
+  };
+  var _ipText = _ip1Text + '\n\n--- CRITIC ---\n\n' + _ip2Text;
 
   /* ── Build the v2 profile from parsed JSON ── */
   var _ipBiz = _ipJson.business || {};
@@ -6413,6 +6433,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost) {
       scoreBreakdown: r.scoreBreakdown || {},
       searchSpec: { placeType: pt, keywords: String(r.searchSpec.keywords || r.name || '').slice(0, 100), strictTypeFiltering: true },
       pitch: String(r.pitch || '').slice(0, 300),
+      why: String(r.pitch || r.name || '').slice(0, 200),
       /* Group-compat fields — routes serve as groups for existing code */
       placesTypes: VALID_PLACE_TYPES.has(pt) ? [pt] : [],
       allowedTypes: VALID_PLACE_TYPES.has(pt) ? [pt] : [],
@@ -6482,12 +6503,17 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost) {
   var _ipAreaCoords = {};
   _ipLocalities.forEach(function(l) { _ipAreaCoords[l.name] = { lat: l.lat, lng: l.lng }; });
 
+  /* Flat areas array for backward compat (runGroupSearch, v1 readers) */
+  var _ipAreasFlat = _ipLocalities.map(function(l) { return l.name; });
+  if (_ipAreasFlat.length === 0) _ipAreasFlat = [bizInfo.area];
+
   var _ipProfile = {
     version: 2,
     createdAt: new Date().toISOString(),
     business: _ipBiz,
     routes: _ipRouteObjs,
-    areas: { home: bizInfo.area, customerTravelKm: _ipBiz.customerTravelKm || 5, localities: _ipLocalities },
+    _areas: { home: bizInfo.area, customerTravelKm: _ipBiz.customerTravelKm || 5, localities: _ipLocalities },
+    areas: _ipAreasFlat,
     searchQueue: _ipQueue,
     _queuePtr: 0,
     ownTypes: _ipOwnTypes,
@@ -6504,7 +6530,8 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost) {
   applyGroupTypeRules(_ipProfile);
   _reconcileGroupTargetedTypes(_ipProfile);
 
-  return { profile: _ipProfile, analysisText: _ipText, criticRemovals: _ipJson.criticRemovals || [] };
+  return { profile: _ipProfile, analysisText: _ipText, criticRemovals: _ipJson.criticRemovals || [],
+    competitorGap: _ipJson.competitorGap || '', projectionInputs: _ipJson.projectionInputs || {} };
 }
 
 /* ── Search log: write + read (D1 search_log table) ── */
@@ -6550,7 +6577,18 @@ async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
   _upBiz.area = _upArea;
   _upBiz.language = 'Hinglish';
 
-  var _upResult = await generateIntelligenceProfile(env, firmCode, _upBiz, cost);
+  /* Extract spent route stats from old profile for refresh context */
+  var _upSpent = [];
+  if (oldProfile && oldProfile.routes) {
+    oldProfile.routes.forEach(function(r) {
+      if (r.stats) _upSpent.push({ name: r.name, produced: r.stats.produced || 0,
+        contacted: r.stats.contacted || 0, won: r.stats.won || 0, notRelevant: r.stats.notRelevant || 0 });
+    });
+  } else if (oldProfile && oldProfile.groups) {
+    oldProfile.groups.forEach(function(g) { _upSpent.push({ name: g.name, produced: 0, contacted: 0, won: 0, notRelevant: 0 }); });
+  }
+
+  var _upResult = await generateIntelligenceProfile(env, firmCode, _upBiz, cost, _upSpent);
   if (_upResult && _upResult.profile) {
     await saveLeadProfile(env, firmCode, _upResult.profile);
     return _upResult.profile;
@@ -6593,8 +6631,8 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
 
   var routes = (profileJson.routes || []).filter(function(r) { return r.enabled !== false; });
   if (routes.length === 0) return { status: 'no_enabled_routes' };
-  var travelKm = (profileJson.areas && profileJson.areas.customerTravelKm) || profileJson.radiusKm || 5;
-  var localities = (profileJson.areas && profileJson.areas.localities) || [];
+  var travelKm = (profileJson._areas && profileJson._areas.customerTravelKm) || profileJson.radiusKm || 5;
+  var localities = (profileJson._areas && profileJson._areas.localities) || [];
   if (localities.length === 0 && profileJson.areaCoords) {
     Object.keys(profileJson.areaCoords).forEach(function(name) {
       var c = profileJson.areaCoords[name];
@@ -6847,9 +6885,9 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
 
   /* ── Generate messages (Haiku) ── */
   try {
-    _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson.areas && profileJson.areas.home) || '');
+    _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson._areas && profileJson._areas.home) || (profileJson.areas && profileJson.areas[0]) || '');
   } catch (_mg1) {
-    try { _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson.areas && profileJson.areas.home) || ''); } catch (_mg2) {
+    try { _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson._areas && profileJson._areas.home) || (profileJson.areas && profileJson.areas[0]) || ''); } catch (_mg2) {
       for (var _mi2 = 0; _mi2 < _v2Picked.length; _mi2++) {
         if (!_v2Picked[_mi2].messages) _v2Picked[_mi2].messages = { first: '', reminder1: '', reminder2: '', visitPitch: '', lang: lang };
       }
@@ -13483,34 +13521,6 @@ export default {
 
       /* Build a concise prompt for Sonnet */
       var _qaTypeStr = _qaBizType || (_qaPlaceTypes.length > 0 ? _qaPlaceTypes.join(', ') : 'local business');
-      var _qaPrompt = 'You are a lead-generation strategist for small businesses in India.\n\n' +
-        'BUSINESS: ' + _qaBiz + '\n' +
-        'TYPE: ' + _qaTypeStr + '\n' +
-        'SELLS: ' + _qaSells + '\n' +
-        'TYPICAL SALE: ₹' + _qaAvg + '\n' +
-        'AREA: ' + _qaArea + '\n' +
-        'RATING: ' + (_qaRating > 0 ? _qaRating + ' stars' : 'unknown') + '\n\n' +
-        'Generate a lead profile as JSON. The profile tells a local lead-finding engine WHO to search for near this business.\n' +
-        'The engine uses Google Places text search. Each group you create becomes a Places search query. Groups that map to abstract concepts (like "aspirants" or "students") return zero results because they are not physical places on Google Maps.\n\n' +
-        'Rules:\n' +
-        '- At least 3 groups (you may output 4 if the business has that many distinct customer segments). Each group must be a type of PLACE that would DIRECTLY PAY this business for its service or product.\n' +
-        '- Each group MUST have 2-3 placesTypes from the valid list below. Groups with only 1 type often dry up after a single search. Pick at least 2 related types per group.\n' +
-        '- Ask yourself: "Can I find [this group] by searching for a Google Maps place type near ' + _qaArea + '?" If the answer is no, do NOT include that group.\n' +
-        '- For services (clinics, gyms, coaching): groups are PLACES where target customers gather. For coaching centres: schools (school, primary_school, secondary_school), colleges (university), libraries and study centres (library, community_center), hostels and PG accommodation (hostel, lodging, guest_house), residential societies (apartment_building, apartment_complex, housing_complex). NOT "aspirants" or "students" — those are people, not places.\n' +
-        '- For B2B services (CA firms, lawyers): groups are businesses that need the service (retail stores need GST filing, clinics need compliance).\n' +
-        '- WRONG groups: salons for a dental clinic (salon staff don\'t especially need dental work), parks for a gym (park visitors don\'t convert to members), wedding venues for a CA firm (venues already have accountants), "aspirants" for coaching (not a place type).\n' +
-        '- RIGHT groups: corporate offices for a clinic (employees need dental care and can be reached via office channels), schools and colleges for a coaching centre (students and parents are the buyers), retail stores for a CA firm (store owners need tax filing), hostels for coaching (students living away from home need coaching).\n' +
-        '- Never include realtors, insurance agents, brokers, or commission-based intermediaries unless the business explicitly sells TO them.\n' +
-        '- Each group: name (short, human-readable), placesTypes (2-3 valid Google Places types from this list ONLY: apartment_building, apartment_complex, housing_complex, condominium_complex, gym, fitness_center, yoga_studio, wellness_center, spa, hotel, lodging, hostel, guest_house, school, primary_school, secondary_school, university, library, preschool, hospital, medical_clinic, dental_clinic, dentist, doctor, pharmacy, beauty_salon, hair_salon, nail_salon, barber_shop, coworking_space, corporate_office, business_center, store, clothing_store, supermarket, grocery_store, department_store, electronics_store, furniture_store, hardware_store, shopping_mall, restaurant, cafe, coffee_shop, bakery, bar, fast_food_restaurant, community_center, event_venue, church, hindu_temple, mosque, park, accounting, lawyer, insurance_agency, real_estate_agency, veterinary_care, pet_store, florist), reason (1 line: WHO pays and WHY they need this service)\n' +
-        '- allowedTypes: same as placesTypes (the types this group IS)\n' +
-        '- blockedTypes: types that should be EXCLUDED from search results for this group (competitors, irrelevant)\n' +
-        '- ownTypes: the Google Places types that describe THIS business (so the firm is never shown as its own lead)\n' +
-        '- competitorGap: one thing competitors near this area are weaker at, or empty string if unknown\n' +
-        '- projectionInputs: { avgTransaction (number), isRecurring (bool), annualCustomerValue (number, estimate from typical purchase frequency), targetNewCustomers (number, realistic 12-month target) }\n\n' +
-        'Output ONLY valid JSON, no markdown fences, no other text:\n' +
-        '{"groups":[{"name":"...","placesTypes":["...","..."],"allowedTypes":["...","..."],"blockedTypes":["..."],"reason":"..."}],' +
-        '"ownTypes":["..."],"competitorGap":"...","projectionInputs":{"avgTransaction":0,"isRecurring":false,"annualCustomerValue":0,"targetNewCustomers":0}}';
-
       try {
         /* V2: Opus intelligence layer (replaces Sonnet quick-analyse) */
         var _qaBizInfo = { businessName: _qaBiz, businessType: _qaTypeStr,
@@ -13520,203 +13530,14 @@ export default {
         var _qaProfile = _qaIntel.profile;
         var _qaGroups = _qaProfile.routes || [];
         var _qaOwnTypes = _qaProfile.ownTypes || [];
-        var _qaParsed = { competitorGap: (_qaProfile.business && _qaProfile.business.competition) || '',
-          projectionInputs: {}, ownTypes: _qaOwnTypes };
+        var _qaParsed = { competitorGap: _qaIntel.competitorGap || '',
+          projectionInputs: _qaIntel.projectionInputs || {}, ownTypes: _qaOwnTypes };
         if (_qaGroups.length < 2) {
           await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
           return jsonResponse({ error: 'analysis_failed',
             detail: 'Intelligence produced only ' + _qaGroups.length + ' routes. Please try again.' }, 502);
         }
         await saveLeadProfile(env, _qaSess.firmCode, _qaProfile);
-
-        /* eslint-disable no-constant-condition */
-        if (false) { /* Old Sonnet path — preserved for reference, unreachable */
-        /* Call Sonnet — retry once if fewer than 2 valid groups */
-        var _qaData, _qaParsed, _qaGroups, _qaOwnTypes, _qaAttempt = 0;
-        for (_qaAttempt = 1; _qaAttempt <= 2; _qaAttempt++) {
-          var _qaResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
-            method: 'POST',
-            headers: {
-              'Content-Type': 'application/json',
-              'x-api-key': env.ANTHROPIC_API_KEY,
-              'anthropic-version': '2023-06-01'
-            },
-            body: JSON.stringify({
-              model: 'claude-sonnet-5-5',
-              max_tokens: 1500,
-              messages: [{ role: 'user', content: _qaPrompt }]
-            })
-          }, 'quick-analyse');
-
-          if (!_qaResp.ok) {
-            var _qaErrText = await _qaResp.text();
-            /* Credit/billing error → friendly user message */
-            if (_qaResp.status === 402 || (/credit balance/i.test(_qaErrText) || /billing/i.test(_qaErrText))) {
-              await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
-              return jsonResponse({ error: 'service_busy', detail: 'Scout is busy right now. Please try again in a few minutes.' }, 503);
-            }
-            throw new Error('Anthropic ' + _qaResp.status + ': ' + _qaErrText.slice(0, 200));
-          }
-
-          _qaData = await _qaResp.json();
-          recordCost(_qaCost, 'claude-sonnet-5-5', _qaData);
-          var _qaText = (_qaData.content && _qaData.content[0] && _qaData.content[0].text) || '';
-          console.log(JSON.stringify({ quickAnalyseRaw: _qaSess.firmCode, attempt: _qaAttempt, len: _qaText.length }));
-          var _qaClean = _qaText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-          try {
-            _qaParsed = JSON.parse(_qaClean);
-          } catch (_qaParseErr) {
-            console.log(JSON.stringify({ quickAnalyseParseError: _qaSess.firmCode, attempt: _qaAttempt, error: String(_qaParseErr.message || _qaParseErr).slice(0, 200), rawHead: _qaClean.slice(0, 200) }));
-            _qaGroups = [];
-            if (_qaAttempt < 2) continue;
-            break;
-          }
-
-          _qaGroups = (_qaParsed.groups || []).slice(0, 4);
-          /* Reject placeholder / generic group names */
-          _qaGroups = _qaGroups.filter(function(g) {
-            if (!g.name || /^customer\s*group|^group\s*\d|^\s*$/i.test(g.name)) return false;
-            return true;
-          });
-          /* Only count groups with at least 2 valid Places types */
-          _qaGroups = _qaGroups.filter(function(g) {
-            var vt = (g.placesTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
-            if (vt.length < 2) {
-              var at = (g.allowedTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
-              vt = vt.concat(at.filter(function(t) { return vt.indexOf(t) === -1; }));
-            }
-            return vt.length >= 2;
-          });
-          console.log(JSON.stringify({ quickAnalyseParse: _qaSess.firmCode, attempt: _qaAttempt, groupCount: _qaGroups.length, groupNames: _qaGroups.map(function(g) { return g.name; }) }));
-
-          if (_qaGroups.length >= 3) break; /* need at least 3 groups */
-        }
-
-        /* Test-search validation: drop groups that return < 5 places */
-        if (_qaGroups.length >= 2) {
-          var _qaValidGroups = [];
-          var _qaFailedGroupNames = [];
-          for (var _qi = 0; _qi < _qaGroups.length; _qi++) {
-            var _qg = _qaGroups[_qi];
-            var _qgQuery = _qg.name + ' near ' + _qaArea;
-            try {
-              var _qgRes = await placesTextSearch(env, _qgQuery, 0, 0, 5000, 5);
-              recordPlacesCost(_qaCost, 1, 0);
-              if (_qgRes.length >= 5) {
-                _qaValidGroups.push(_qg);
-              } else {
-                _qaFailedGroupNames.push(_qg.name + ' (' + _qgRes.length + ' places)');
-                console.log(JSON.stringify({ quickAnalyseGroupDrop: _qaSess.firmCode, group: _qg.name, placesFound: _qgRes.length, reason: 'fewer_than_5_places' }));
-              }
-            } catch (_qgErr) {
-              console.log(JSON.stringify({ quickAnalyseGroupTestErr: _qaSess.firmCode, group: _qg.name, error: String(_qgErr.message || _qgErr).slice(0, 100) }));
-              /* Keep the group if test search fails (don't penalise for API errors) */
-              _qaValidGroups.push(_qg);
-            }
-          }
-
-          /* If <3 passed test-search but we had failed groups, retry model once asking for replacements */
-          if (_qaValidGroups.length < 3 && _qaFailedGroupNames.length > 0) {
-            var _qaRetryPrompt = _qaPrompt + '\n\nIMPORTANT: The following groups failed because Google Places returned too few results near ' + _qaArea + ': ' + _qaFailedGroupNames.join(', ') + '. Replace them with groups that map to PHYSICAL places (schools, offices, residential buildings, hotels, etc) that exist in large numbers in Indian cities. Keep the ' + _qaValidGroups.length + ' working groups and add ' + (3 - _qaValidGroups.length) + ' new replacement groups.';
-            try {
-              var _qaRetryResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-                body: JSON.stringify({ model: 'claude-sonnet-5-5', max_tokens: 1500, messages: [{ role: 'user', content: _qaRetryPrompt }] })
-              }, 'quick-analyse-retry');
-              if (_qaRetryResp.ok) {
-                var _qaRetryData = await _qaRetryResp.json();
-                recordCost(_qaCost, 'claude-sonnet-5-5', _qaRetryData);
-                var _qaRetryText = (_qaRetryData.content && _qaRetryData.content[0] && _qaRetryData.content[0].text) || '';
-                var _qaRetryClean = _qaRetryText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
-                try {
-                  var _qaRetryParsed = JSON.parse(_qaRetryClean);
-                  var _qaRetryGroups = (_qaRetryParsed.groups || []).filter(function(g) {
-                    var vt = (g.placesTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
-                    return vt.length >= 2;
-                  });
-                  /* Test-search the new replacement groups */
-                  for (var _qri = 0; _qri < _qaRetryGroups.length && _qaValidGroups.length < 4; _qri++) {
-                    var _qrg = _qaRetryGroups[_qri];
-                    /* Skip if we already have this group */
-                    var _qrDup = false;
-                    for (var _qrd = 0; _qrd < _qaValidGroups.length; _qrd++) {
-                      if (_qaValidGroups[_qrd].name === _qrg.name) { _qrDup = true; break; }
-                    }
-                    if (_qrDup) continue;
-                    var _qrgQuery = _qrg.name + ' near ' + _qaArea;
-                    try {
-                      var _qrgRes = await placesTextSearch(env, _qrgQuery, 0, 0, 5000, 5);
-                      recordPlacesCost(_qaCost, 1, 0);
-                      if (_qrgRes.length >= 5) {
-                        _qaValidGroups.push(_qrg);
-                        console.log(JSON.stringify({ quickAnalyseGroupReplacement: _qaSess.firmCode, group: _qrg.name, placesFound: _qrgRes.length }));
-                      }
-                    } catch (_e) { _qaValidGroups.push(_qrg); /* keep on API error */ }
-                  }
-                  /* Also update ownTypes and projectionInputs from retry if present */
-                  if (_qaRetryParsed.ownTypes) _qaParsed.ownTypes = _qaRetryParsed.ownTypes;
-                  if (_qaRetryParsed.projectionInputs) _qaParsed.projectionInputs = _qaRetryParsed.projectionInputs;
-                } catch (_e) { console.log(JSON.stringify({ quickAnalyseRetryParseErr: _qaSess.firmCode, error: String(_e.message || _e).slice(0, 100) })); }
-              }
-            } catch (_e) { console.log(JSON.stringify({ quickAnalyseRetryErr: _qaSess.firmCode, error: String(_e.message || _e).slice(0, 100) })); }
-          }
-
-          _qaGroups = _qaValidGroups;
-          if (_qaGroups.length >= 2 && _qaGroups.length < 3) {
-            console.log(JSON.stringify({ quickAnalyseGroupsShort: _qaSess.firmCode, groups: _qaGroups.length, groupNames: _qaGroups.map(function(g) { return g.name; }) }));
-          }
-        }
-
-        /* Only fail if fewer than 2 valid groups — 2 is acceptable (log groups_short) */
-        if (_qaGroups.length < 2) {
-          await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
-          console.log(JSON.stringify({ quickAnalyseFailed: _qaSess.firmCode, reason: 'too_few_groups', attempts: _qaAttempt - 1, groups: _qaGroups.length }));
-          return jsonResponse({ error: 'analysis_failed', detail: 'Could not identify enough searchable customer groups (need 2, found ' + _qaGroups.length + '). Please try again.' }, 502);
-        }
-
-        _qaOwnTypes = (_qaParsed.ownTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
-
-        /* If Sonnet didn't return ownTypes, derive from place listing types */
-        if (_qaOwnTypes.length === 0 && _qaPlaceTypes.length > 0) {
-          _qaOwnTypes = _qaPlaceTypes.filter(function(t) { return VALID_PLACE_TYPES.has(t); });
-        }
-
-        var _qaProfile = {
-          groups: _qaGroups.map(function(g, idx) {
-            /* Validate placesTypes against VALID_PLACE_TYPES */
-            var validTypes = (g.placesTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
-            if (validTypes.length === 0) validTypes = (g.allowedTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
-
-            return {
-              name: (g.name && !/^customer\s*group|^group\s*\d|^\s*$/i.test(g.name)) ? g.name : ('Nearby ' + (g.placesTypes || ['places'])[0].replace(/_/g, ' ') + ' ' + (idx + 1)),
-              why: g.reason || '',
-              offer: '',
-              placesTypes: validTypes,
-              allowedTypes: (g.allowedTypes || validTypes).filter(function(t) { return VALID_PLACE_TYPES.has(t); }),
-              blockedTypes: (g.blockedTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); }),
-              queries: [g.name + ' near ' + _qaArea],
-              minReviews: 0,
-              maxReviews: 200,
-              trigger: g.reason || 'Located nearby',
-              channel: 'message',
-              enabled: true,
-              _typeRulesSource: 'haiku'
-            };
-          }),
-          ownTypes: _qaOwnTypes,
-          areas: _qaArea ? [_qaArea] : [],
-          radiusKm: 5,
-          exclude: _qaOwnTypes.slice(),
-          source: 'quick'
-        };
-
-        /* Merge ownTypes into each group's blockedTypes */
-        applyGroupTypeRules(_qaProfile);
-
-        /* Save lead profile */
-        await saveLeadProfile(env, _qaSess.firmCode, _qaProfile);
-        } /* eslint-enable no-constant-condition */ /* end old Sonnet path */
 
         /* Build and save market context */
         var _qaCtxParts = [];
