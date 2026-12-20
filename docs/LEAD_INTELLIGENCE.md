@@ -88,10 +88,10 @@ When >80% of search queue is consumed:
 
 | Item | Cost |
 |------|------|
-| Opus 5.5 intelligence call (~2K input, ~4K output tokens) | ~$0.33 |
+| Opus 5.5 intelligence calls ×2 (~2K in, ~4K out each, $4/$20 per M) | ~$0.18 |
 | Geocoding (1 home + ~6 neighbours) | ~$0.035 |
-| Free lead preview (1–2 Text Search + Details) | ~$0.10 |
-| **Total** | **~$0.47** |
+| Free lead preview (1 Text Search + 0–1 Details) | ~$0.045 |
+| **Total** | **~$0.26** |
 
 ### Per Day (Existing Firm)
 
@@ -99,11 +99,11 @@ When >80% of search queue is consumed:
 |------|------|
 | Free IDs-only Text Search (pre-checks) | $0 |
 | Paid Text Search (max 2/day) | $0.07 |
-| Place Details (max 5 picks) | $0.05 |
+| Place Details (only picks missing phone) | $0.05 |
 | Haiku messages (5 leads) | ~$0.01 |
 | **Total** | **~$0.13** |
 
-Refresh day (every few weeks): add ~$0.33 Opus call.
+Refresh day (every few weeks): add ~$0.18 for two Opus calls.
 
 ## Key Files
 
@@ -120,6 +120,6 @@ Refresh day (every few weeks): add ~$0.33 Opus call.
 ## Model Constants
 
 ```javascript
-var OPUS_MODEL = 'claude-opus-5-5';   // $15/M input, $75/M output
+var OPUS_MODEL = 'claude-opus-5-5';   // $4/M input, $20/M output
 var HAIKU_MODEL = 'claude-haiku-5-5'; // $0.10/M input, $0.50/M output
 ```
