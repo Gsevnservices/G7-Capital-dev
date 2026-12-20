@@ -405,8 +405,7 @@ var OPUS_MODEL = 'claude-opus-5-5';
 const COST_TABLE = {
   'claude-opus-5-5':            { input: 4.00, output: 20.00, search: 0.01 },
   'claude-sonnet-5-5':          { input: 2.00, output: 10.00, search: 0.01 },
-  'claude-haiku-5-5':           { input: 0.10, output:  0.50, search: 0.01 },
-  'claude-haiku-4-5-20251001':  { input: 1.00, output:  5.00, search: 0.01 }
+  'claude-haiku-5-5':           { input: 0.10, output:  0.50, search: 0.01 }
 };
 var GEOCODE_COST = 0.005; /* Google Geocoding API: $5 per 1000 = $0.005 each */
 
@@ -6236,13 +6235,18 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     return null;
   }
 
-  /* ── Helper: call Opus with retry on cut-off JSON ── */
+  /* ── Helper: call Opus 5.5 with retry on cut-off JSON ──
+     Opus 5.5 always runs with adaptive thinking; max_tokens covers
+     thinking + text. We use effort:"low" to minimise thinking overhead
+     and extract the text block by type (thinking blocks come first). */
   async function _callOpus(env2, prompt, tag, cost2, maxTok) {
     for (var attempt = 1; attempt <= 2; attempt++) {
       var resp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-api-key': env2.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
-        body: JSON.stringify({ model: OPUS_MODEL, max_tokens: maxTok, messages: [{ role: 'user', content: prompt }] })
+        body: JSON.stringify({ model: OPUS_MODEL, max_tokens: maxTok,
+          output_config: { effort: 'low' },
+          messages: [{ role: 'user', content: prompt }] })
       }, tag + (attempt > 1 ? '-retry' : ''));
       if (!resp.ok) {
         var errText = await resp.text();
@@ -6251,12 +6255,18 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
       }
       var data = await resp.json();
       recordCost(cost2, OPUS_MODEL, data);
-      var text = (data.content && data.content[0] && data.content[0].text) || '';
-      var stopReason = data.stop_reason || (data.content && data.content[0] && data.content[0].stop_reason) || '';
+      /* Extract text block by type — thinking blocks precede text blocks */
+      var text = '';
+      if (data.content) {
+        for (var ci = 0; ci < data.content.length; ci++) {
+          if (data.content[ci].type === 'text') { text = data.content[ci].text || ''; break; }
+        }
+      }
+      var stopReason = data.stop_reason || '';
       console.log(JSON.stringify({ opusCall: tag, attempt: attempt, len: text.length, outputTokens: (data.usage || {}).output_tokens, stopReason: stopReason }));
       if (stopReason === 'max_tokens' && attempt === 1) {
         /* JSON likely cut off — retry with higher max_tokens */
-        maxTok = Math.min(maxTok + 4000, 16000);
+        maxTok = Math.min(maxTok + 16000, 64000);
         continue;
       }
       return text;
@@ -6345,7 +6355,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     '  "neighbourLocalities": ["locality1","locality2"]\n' +
     '}';
 
-  var _ip1Text = await _callOpus(env, _ip1Prompt, 'intel-pass1-3', cost, 8000);
+  var _ip1Text = await _callOpus(env, _ip1Prompt, 'intel-pass1-3', cost, 16000);
   var _ip1Json = _extractJson(_ip1Text, '{"business"');
   if (!_ip1Json) throw new Error('No JSON in Opus pass-1-3 response (len=' + _ip1Text.length + ')');
 
@@ -6394,7 +6404,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     '  "criticRemovals": [{"route":"name","reason":"..."}]\n' +
     '}';
 
-  var _ip2Text = await _callOpus(env, _ip2Prompt, 'intel-critic', cost, 8000);
+  var _ip2Text = await _callOpus(env, _ip2Prompt, 'intel-critic', cost, 16000);
   var _ip2Json = _extractJson(_ip2Text, '{"survivingRoutes"');
   if (!_ip2Json) throw new Error('No JSON in Opus critic response (len=' + _ip2Text.length + ')');
 

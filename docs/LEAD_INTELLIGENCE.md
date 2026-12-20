@@ -9,12 +9,9 @@ The v2 lead intelligence system replaces the single-pass Sonnet profile generati
 ### Signup Flow
 
 1. User submits business info via `/scout/quick-analyse`
-2. `generateIntelligenceProfile()` calls Opus 5.5 with a 5-pass prompt:
-   - **Pass 1 — Understand**: users, payers, influencers, gatekeepers, triggers, seasons, travel distance, competition, substitutes
-   - **Pass 2 — Generate routes**: WHO × WHERE × WHEN × RELATIONSHIP (10–15 candidates)
-   - **Pass 3 — Score**: 6 axes (buyLikelihood, dealSize, mapsPrecision, phoneReachability, volume, novelty), composite cutoff 5.0
-   - **Pass 4 — Critic**: removes implausible, competitor, generic, low-volume routes
-   - **Pass 5 — Search specs**: precise Google place type, keywords, buyer/partner pitch
+2. `generateIntelligenceProfile()` makes two Opus 5.5 calls:
+   - **Call 1 — Generate** (passes 1–3): understand business → generate 10–15 candidate routes → score each on 6 axes (buyLikelihood, dealSize, mapsPrecision, phoneReachability, volume, novelty), composite cutoff 5.0
+   - **Call 2 — Critic** (passes 4–5): separate Opus call challenges each route, removes implausible/competitor/generic/low-volume, then produces search specs (place type, keywords, buyer/partner pitch) for survivors
 3. Home area + up to 8 neighbour localities geocoded via Google Geocoding API
 4. Search queue built: route × locality, sorted by effective score (route score × distance multiplier)
 5. Profile saved with `version: 2`, backward-compatible `groups` field for existing code
@@ -99,9 +96,11 @@ When >80% of search queue is consumed:
 |------|------|
 | Free IDs-only Text Search (pre-checks) | $0 |
 | Paid Text Search (max 2/day) | $0.07 |
-| Place Details (only picks missing phone) | $0.05 |
-| Haiku messages (5 leads) | ~$0.01 |
-| **Total** | **~$0.13** |
+| Place Details (0–1/day, phone comes from Text Search) | ~$0.01 |
+| Haiku lead messages (5 leads) | ~$0.001 |
+| Haiku news picker | ~$0.001 |
+| Sonnet Scout's Move | ~$0.03 |
+| **Total** | **~$0.11** |
 
 Refresh day (every few weeks): add ~$0.18 for two Opus calls.
 
