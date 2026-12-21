@@ -424,7 +424,7 @@ const LEAD_WHERE_SRC = "source = 'places' AND " + LEAD_WHERE;
 function newCostAccum() {
   return { calls: 0, usd: 0, web_search_requests: 0, input_tokens: 0, output_tokens: 0, log: [],
     /* per-source breakdown (USD) */
-    src: { haiku: 0, sonnet: 0, places_text: 0, places_details: 0 } };
+    src: { haiku: 0, sonnet: 0, opus: 0, places_text: 0, places_details: 0 } };
 }
 
 /* Record one Anthropic call's usage into the given accumulator. */
@@ -444,6 +444,7 @@ function recordCost(cost, model, data) {
   /* Bucket into per-source breakdown */
   if (cost.src) {
     if (/haiku/i.test(model)) cost.src.haiku += callUsd;
+    else if (/opus/i.test(model)) cost.src.opus += callUsd;
     else cost.src.sonnet += callUsd;
   }
   if (cost.log) cost.log.push({ model: model, input: inp, output: out, search: srch, usd: callUsd });
@@ -455,17 +456,17 @@ function recordCost(cost, model, data) {
 async function flushCost(env, day, firmCode, cost) {
   if (!cost || cost.usd <= 0) return 0;
   var amt = cost.usd;
-  var src = cost.src || { haiku: 0, sonnet: 0, places_text: 0, places_details: 0 };
+  var src = cost.src || { haiku: 0, sonnet: 0, opus: 0, places_text: 0, places_details: 0 };
   if (env.DB) {
     try {
       /* Atomic D1 upsert — no read-then-write race */
       await env.DB.prepare(
-        "INSERT INTO cost_daily (firm_code, day, usd, haiku, sonnet, places_text, places_details, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(firm_code, day) DO UPDATE SET usd = usd + excluded.usd, haiku = haiku + excluded.haiku, sonnet = sonnet + excluded.sonnet, places_text = places_text + excluded.places_text, places_details = places_details + excluded.places_details, updated_at = excluded.updated_at"
-      ).bind(firmCode, day, amt, src.haiku || 0, src.sonnet || 0, src.places_text || 0, src.places_details || 0).run();
+        "INSERT INTO cost_daily (firm_code, day, usd, haiku, sonnet, opus, places_text, places_details, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(firm_code, day) DO UPDATE SET usd = usd + excluded.usd, haiku = haiku + excluded.haiku, sonnet = sonnet + excluded.sonnet, opus = opus + excluded.opus, places_text = places_text + excluded.places_text, places_details = places_details + excluded.places_details, updated_at = excluded.updated_at"
+      ).bind(firmCode, day, amt, src.haiku || 0, src.sonnet || 0, src.opus || 0, src.places_text || 0, src.places_details || 0).run();
       /* Also update the 'total' row */
       await env.DB.prepare(
-        "INSERT INTO cost_daily (firm_code, day, usd, haiku, sonnet, places_text, places_details, updated_at) VALUES ('total', ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(firm_code, day) DO UPDATE SET usd = usd + excluded.usd, haiku = haiku + excluded.haiku, sonnet = sonnet + excluded.sonnet, places_text = places_text + excluded.places_text, places_details = places_details + excluded.places_details, updated_at = excluded.updated_at"
-      ).bind(day, amt, src.haiku || 0, src.sonnet || 0, src.places_text || 0, src.places_details || 0).run();
+        "INSERT INTO cost_daily (firm_code, day, usd, haiku, sonnet, opus, places_text, places_details, updated_at) VALUES ('total', ?, ?, ?, ?, ?, ?, ?, strftime('%Y-%m-%dT%H:%M:%fZ','now')) ON CONFLICT(firm_code, day) DO UPDATE SET usd = usd + excluded.usd, haiku = haiku + excluded.haiku, sonnet = sonnet + excluded.sonnet, opus = opus + excluded.opus, places_text = places_text + excluded.places_text, places_details = places_details + excluded.places_details, updated_at = excluded.updated_at"
+      ).bind(day, amt, src.haiku || 0, src.sonnet || 0, src.opus || 0, src.places_text || 0, src.places_details || 0).run();
       return amt;
     } catch (e) { /* fall through to KV */ }
   }
@@ -475,10 +476,11 @@ async function flushCost(env, day, firmCode, cost) {
   var prev = parseFloat(await env.G7_KV.get(firmKey) || '0');
   var prevTotal = parseFloat(await env.G7_KV.get(totalKey) || '0');
   var breakdownKey = 'cost:' + day + ':' + firmCode + ':src';
-  var prevSrc = (await env.G7_KV.get(breakdownKey, 'json')) || { haiku: 0, sonnet: 0, places_text: 0, places_details: 0 };
+  var prevSrc = (await env.G7_KV.get(breakdownKey, 'json')) || { haiku: 0, sonnet: 0, opus: 0, places_text: 0, places_details: 0 };
   var mergedSrc = {
     haiku: (prevSrc.haiku || 0) + src.haiku,
     sonnet: (prevSrc.sonnet || 0) + src.sonnet,
+    opus: (prevSrc.opus || 0) + (src.opus || 0),
     places_text: (prevSrc.places_text || 0) + src.places_text,
     places_details: (prevSrc.places_details || 0) + src.places_details
   };
@@ -1439,21 +1441,57 @@ async function getSetupState(env, firmCode) {
   return result;
 }
 
+/* Strip locality/city names from a keyword string.
+   areaParts: array of words from the business area (pre-split). */
+var _INDIAN_CITY_RE = /\b(Delhi|Mumbai|Bangalore|Bengaluru|Hyderabad|Chennai|Kolkata|Pune|Jaipur|Kota|NCR|Noida|Gurgaon|Gurugram)\b/gi;
+function stripLocalityFromKeywords(kw, areaParts) {
+  var cleaned = kw;
+  if (areaParts && areaParts.length) {
+    areaParts.forEach(function(part) {
+      cleaned = cleaned.replace(new RegExp('\\b' + part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '\\b', 'gi'), '');
+    });
+  }
+  cleaned = cleaned.replace(_INDIAN_CITY_RE, '');
+  return cleaned.replace(/\s{2,}/g, ' ').replace(/^[\s,]+|[\s,]+$/g, '');
+}
+
+/* Sanitise keywords on every route of a loaded profile (idempotent). */
+function sanitiseProfileKeywords(profile) {
+  if (!profile || !profile.routes || !profile.routes.length) return;
+  var area = (profile._areas && profile._areas.home) || '';
+  var parts = area.split(/[,\s]+/).filter(function(w) { return w.length > 2; });
+  if (!parts.length) return;
+  profile.routes.forEach(function(rt) {
+    if (rt.searchSpec && rt.searchSpec.keywords) {
+      rt.searchSpec.keywords = stripLocalityFromKeywords(rt.searchSpec.keywords, parts);
+    }
+    if (rt.queries && rt.queries.length) {
+      rt.queries = rt.queries.map(function(q) { return stripLocalityFromKeywords(q, parts); });
+    }
+  });
+}
+
 /* Read lead profile from D1. Falls back to KV scout:leadprofile:{firmCode}
-   on first read and migrates. */
+   on first read and migrates. Sanitises keywords on load. */
 async function getLeadProfile(env, firmCode) {
+  var profile = null;
   if (!env.DB) {
-    return await env.G7_KV.get('scout:leadprofile:' + firmCode, 'json');
+    profile = await env.G7_KV.get('scout:leadprofile:' + firmCode, 'json');
+  } else {
+    /* Try D1 first */
+    profile = await getFirmSetting(env, firmCode, 'leadprofile');
+    if (!profile) {
+      /* Fall back to KV and migrate */
+      var kvVal = await env.G7_KV.get('scout:leadprofile:' + firmCode, 'json');
+      if (kvVal) {
+        try { await saveFirmSetting(env, firmCode, 'leadprofile', kvVal); } catch (e) {}
+        profile = kvVal;
+      }
+    }
   }
-  /* Try D1 first */
-  var d1Val = await getFirmSetting(env, firmCode, 'leadprofile');
-  if (d1Val) return d1Val;
-  /* Fall back to KV and migrate */
-  var kvVal = await env.G7_KV.get('scout:leadprofile:' + firmCode, 'json');
-  if (kvVal) {
-    try { await saveFirmSetting(env, firmCode, 'leadprofile', kvVal); } catch (e) {}
-  }
-  return kvVal;
+  /* Strip locality names from keywords on every load */
+  if (profile) sanitiseProfileKeywords(profile);
+  return profile;
 }
 
 /* Save lead profile to both D1 and KV (dual-write during transition). */
@@ -6245,7 +6283,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'x-api-key': env2.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
         body: JSON.stringify({ model: OPUS_MODEL, max_tokens: maxTok,
-          output_config: { effort: 'low' },
+          output_config: { effort: 'high' },
           messages: [{ role: 'user', content: prompt }] })
       }, tag + (attempt > 1 ? '-retry' : ''));
       if (!resp.ok) {
@@ -6300,17 +6338,18 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     '- Competition: direct competitors offering the same thing\n' +
     '- Substitutes: alternatives solving the same need differently (online courses, DIY, free options)\n\n' +
 
-    '\u2500\u2500 PASS 2: GENERATE ROUTES \u2500\u2500\n' +
+    '\u2500\u2500 PASS 2: GENERATE ROUTES (aim for 15) \u2500\u2500\n' +
     'A route = WHO \u00d7 WHERE \u00d7 WHEN \u00d7 RELATIONSHIP\n' +
     '- WHO: user / payer / influencer / gatekeeper / aggregator\n' +
     '- WHERE the who can be found on Google Maps: lives / studies / works / spends / waits / gathers\n' +
     '- WHEN they are most receptive: triggers, seasons, life events\n' +
     '- RELATIONSHIP: direct_sale / referral_partner / bulk / co_marketing / reseller\n\n' +
-    'Generate 10\u201315 candidate routes. Be creative beyond the obvious:\n' +
+    'MANDATORY: for EVERY influencer, gatekeeper and purchase trigger from Pass 1 that maps to a physical place findable on Google Maps, create a candidate route. Do not skip any.\n' +
+    'Then add creative routes beyond the obvious:\n' +
     '- A bakery\'s obvious route is "nearby offices for bulk snack orders"\n' +
     '- Creative: "wedding venues for cake partnerships", "gyms for protein-snack cross-promotion"\n' +
     '- Aggregators: coworking spaces, societies, associations, online platforms with physical offices\n' +
-    '- Think about WHO influences the buyer, not just the buyer directly\n\n' +
+    'Aim for at least 15 candidates. Fewer than 12 is a failure.\n\n' +
 
     '\u2500\u2500 PASS 3: SCORE EACH ROUTE (1\u201310 per axis) \u2500\u2500\n' +
     '- buyLikelihood: how likely the target will buy or refer\n' +
@@ -6319,7 +6358,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     '- phoneReachability: will the listed phone reach a decision-maker (offices=6, schools=8)\n' +
     '- volume: how many such places exist within ' + bizInfo.area + ' and surroundings\n' +
     '- novelty: obvious routes score 4\u20135, creative non-obvious routes score 7\u20139\n' +
-    'Composite score = average of all 6.\n\n' +
+    'Composite score = weighted average: (buyLikelihood + dealSize + mapsPrecision + phoneReachability + volume + novelty\u00d72) / 7.\n\n' +
 
     /* If this is a refresh, include spent routes context */
     (spentRoutes && spentRoutes.length > 0 ?
@@ -6372,20 +6411,21 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     _bizHeader + '\n' +
     'A first-pass analysis generated these candidate routes:\n' + _routesSummary + '\n\n' +
     '\u2500\u2500 PASS 4: CRITIC \u2500\u2500\n' +
-    'Challenge every route. Remove routes that are:\n' +
+    'Challenge every route. Remove routes ONLY if they clearly fail one of these tests:\n' +
     '- Implausible (the connection is too weak to convert)\n' +
     '- Competitors in disguise (they sell the same thing as this business)\n' +
     '- Too generic (every local business would target them \u2014 e.g. "nearby residents")\n' +
     '- Low mapsPrecision (the Google Maps place type won\'t find them reliably)\n' +
     '- Low volume (fewer than 5 such places likely exist in the area)\n' +
     '- Score below 5.0\n' +
-    'State why each was removed.\n\n' +
+    'State why each was removed.\n' +
+    'RULE: you must keep at least 8 routes. If you would remove more than that, keep the borderline ones and explain your reservations in the pitch instead.\n\n' +
 
     '\u2500\u2500 PASS 5: SEARCH SPECS \u2500\u2500\n' +
     'For each SURVIVING route, specify:\n' +
     '- placeType: ONE type from this EXACT list (most precise match):\n' +
     '  ' + validTypesStr + '\n' +
-    '- keywords: words that narrow the Google search (e.g. "CBSE school" not just "school")\n' +
+    '- keywords: words that narrow the Google search (e.g. "CBSE school" not just "school"). NEVER include a locality or area name (no "Lajpat Nagar", no city names) — the area comes from the location restriction, not the keywords.\n' +
     '- pitch: if relationship is direct_sale or bulk \u2192 buyer pitch; if referral_partner, co_marketing, or reseller \u2192 partner pitch.\n' +
     '  Name the business (' + bizInfo.businessName + '), say what it offers, and explain why THIS target benefits.\n' +
     '  Under 200 characters.\n\n' +
@@ -6427,11 +6467,23 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
   });
   if (_ipRoutes.length < 2) throw new Error('Intelligence produced only ' + _ipRoutes.length + ' routes');
 
+  /* Strip locality/city names from keywords — use shared function */
+  var _ipAreaParts = (bizInfo.area || '').split(/[,\s]+/).filter(function(w) { return w.length > 2; });
+
   /* Validate place types and build route objects */
   var _ipRouteObjs = _ipRoutes.map(function(r, idx) {
     var pt = r.searchSpec.placeType || '';
-    if (!VALID_PLACE_TYPES.has(pt)) { var _cpt = correctPlaceType(pt); if (_cpt && VALID_PLACE_TYPES.has(_cpt)) pt = _cpt; }
+    var _ptValid = VALID_PLACE_TYPES.has(pt);
+    var _ptAction = 'valid';
+    if (!_ptValid) {
+      var _cpt = correctPlaceType(pt);
+      if (_cpt && VALID_PLACE_TYPES.has(_cpt)) { pt = _cpt; _ptAction = 'mapped:' + r.searchSpec.placeType + '->' + _cpt; }
+      else { _ptAction = 'keyword_only:' + (r.searchSpec.placeType || 'none'); pt = ''; }
+    }
+    if (_ptAction !== 'valid') console.log(JSON.stringify({ placeTypeFix: _ptAction, route: r.name }));
+    var _strictType = pt !== '';
     var _relToChannel = (r.relationship === 'direct_sale' || r.relationship === 'bulk') ? 'message' : 'message';
+    var _cleanKw = stripLocalityFromKeywords(String(r.searchSpec.keywords || r.name || ''), _ipAreaParts);
     return {
       id: 'r' + (idx + 1),
       name: String(r.name || '').slice(0, 80),
@@ -6439,16 +6491,22 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
       where: r.where || 'works',
       when: r.when || '',
       relationship: r.relationship || 'direct_sale',
-      score: Math.min(10, Math.max(1, parseFloat(r.score) || 5)),
+      score: (function() {
+        var sb = r.scoreBreakdown || {};
+        var bl = parseFloat(sb.buyLikelihood) || 5, ds = parseFloat(sb.dealSize) || 5;
+        var mp = parseFloat(sb.mapsPrecision) || 5, pr = parseFloat(sb.phoneReachability) || 5;
+        var vol = parseFloat(sb.volume) || 5, nov = parseFloat(sb.novelty) || 5;
+        return Math.min(10, Math.max(1, parseFloat(((bl + ds + mp + pr + vol + nov * 2) / 7).toFixed(1))));
+      })(),
       scoreBreakdown: r.scoreBreakdown || {},
-      searchSpec: { placeType: pt, keywords: String(r.searchSpec.keywords || r.name || '').slice(0, 100), strictTypeFiltering: true },
+      searchSpec: { placeType: pt, keywords: _cleanKw.slice(0, 100), strictTypeFiltering: _strictType },
       pitch: String(r.pitch || '').slice(0, 300),
       why: String(r.pitch || r.name || '').slice(0, 200),
       /* Group-compat fields — routes serve as groups for existing code */
-      placesTypes: VALID_PLACE_TYPES.has(pt) ? [pt] : [],
-      allowedTypes: VALID_PLACE_TYPES.has(pt) ? [pt] : [],
+      placesTypes: pt ? [pt] : [],
+      allowedTypes: pt ? [pt] : [],
       blockedTypes: [],
-      queries: [String(r.searchSpec.keywords || r.name || '') + ' near ' + bizInfo.area],
+      queries: [_cleanKw + ' near ' + bizInfo.area],
       minReviews: 0,
       maxReviews: 500,
       trigger: r.when || 'Located nearby',
@@ -6529,6 +6587,12 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     ownTypes: _ipOwnTypes,
     exclude: _ipOwnTypes.slice(),
     source: 'intelligence',
+    /* Call 1 candidates (pre-critic) and critic removals — for diagnostics */
+    _candidates: _ipCandidateRoutes.map(function(r) {
+      return { name: r.name, who: r.who, where: r.where, relationship: r.relationship,
+        score: r.score, scoreBreakdown: r.scoreBreakdown || {} };
+    }),
+    _criticRemovals: (_ipJson.criticRemovals || []).slice(0, 20),
     /* Backward-compat: routes also serve as groups */
     groups: _ipRouteObjs,
     radiusKm: _ipBiz.customerTravelKm || 5,
