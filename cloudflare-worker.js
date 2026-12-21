@@ -400,6 +400,7 @@ function jsonResponse(body, status = 200) {
 // web_search is per-search-request ($0.01 each).
 // ─────────────────────────────────────────────────────────────────────────────
 var HAIKU_MODEL = 'claude-haiku-5-5';
+var SONNET_MODEL = 'claude-sonnet-5-5';
 var OPUS_MODEL = 'claude-opus-5-5';
 
 const COST_TABLE = {
@@ -5151,8 +5152,18 @@ function humanizePrimaryType(raw) {
    2. Its name contains a keyword derived from ownTypes or businessType
    Used by free preview, daily lead pool filter, and filterPlacesCandidates. */
 var _COMPETITOR_KEYWORDS_CACHE = {};
-function _buildCompetitorKeywords(ownTypes, businessType) {
-  /* Map Google Places types → common name fragments */
+function _buildCompetitorKeywords(ownTypes, businessType, profileCompetitorKeywords) {
+  /* V2 profiles carry Opus-derived competitor keywords — use those if available.
+     These are the firm's own product/exam keywords (e.g. "NEET", "medical entrance")
+     that identify a direct competitor by name. Much more precise than the type-based
+     approach which blocks route targets (e.g. "coaching" blocks coaching centres
+     that are actually customers). */
+  if (profileCompetitorKeywords && profileCompetitorKeywords.length > 0) {
+    var kws = new Set();
+    profileCompetitorKeywords.forEach(function(k) { kws.add(String(k).toLowerCase().trim()); });
+    return kws;
+  }
+  /* Fallback for v1 profiles: type-based keyword mapping */
   var TYPE_KEYWORDS = {
     bakery: ['bakery', 'bakers', 'cake shop', 'cake house', 'cakery', 'patisserie'],
     cafe: ['cafe', 'café', 'coffee'],
@@ -5175,10 +5186,8 @@ function _buildCompetitorKeywords(ownTypes, businessType) {
     supermarket: ['supermarket', 'mart']
   };
   var kws = new Set();
-  /* Coaching-specific competitor keywords: other coaching/tuition centres
-     but NOT schools, colleges, hostels — those are customers. */
   if (/coaching|tuition|tutor|test.?prep|entrance|competitive.?exam/i.test(businessType || '')) {
-    ['coaching', 'tuition', 'tutorial', 'test prep', 'neet coaching', 'iit coaching', 'upsc coaching'].forEach(function(k) { kws.add(k); });
+    ['coaching', 'tuition', 'tutorial', 'test prep'].forEach(function(k) { kws.add(k); });
     return kws;
   }
   (ownTypes || []).forEach(function(t) {
@@ -5186,7 +5195,6 @@ function _buildCompetitorKeywords(ownTypes, businessType) {
     kws.add(tl.replace(/_/g, ' '));
     if (TYPE_KEYWORDS[tl]) TYPE_KEYWORDS[tl].forEach(function(k) { kws.add(k); });
   });
-  /* Also add keywords from businessType string (e.g. "bakery", "gym") */
   if (businessType) {
     var btl = businessType.toLowerCase().replace(/_/g, ' ');
     kws.add(btl);
@@ -5274,7 +5282,7 @@ async function filterPlacesCandidates(env, firmCode, candidates, profile, ownCat
     var _fcPend = _fcState && _fcState.scout_pending_result ? (typeof _fcState.scout_pending_result === 'string' ? JSON.parse(_fcState.scout_pending_result) : _fcState.scout_pending_result) : null;
     _fcBizType = (_fcPend && _fcPend.businessData && _fcPend.businessData.businessType) || (_fcState && _fcState.businessData && _fcState.businessData.businessType) || '';
   } catch (_) {}
-  var _fcCompKws = _buildCompetitorKeywords(profile.ownTypes || [], _fcBizType);
+  var _fcCompKws = _buildCompetitorKeywords(profile.ownTypes || [], _fcBizType, profile.competitorKeywords);
 
   /* Track name frequency for chain detection */
   var nameCounts = {};
@@ -6065,7 +6073,7 @@ async function runFreeLeadPreview(env, firmCode, cost) {
     var _fpPend = _fpCtxObj.scout_pending_result ? (typeof _fpCtxObj.scout_pending_result === 'string' ? JSON.parse(_fpCtxObj.scout_pending_result) : _fpCtxObj.scout_pending_result) : null;
     _fpBizType = (_fpPend && _fpPend.businessData && _fpPend.businessData.businessType) || (_fpCtxObj.businessData && _fpCtxObj.businessData.businessType) || '';
   } catch (_) {}
-  var _fpCompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _fpBizType);
+  var _fpCompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _fpBizType, profileJson.competitorKeywords);
 
   /* 1 text search */
   var results = [];
@@ -6234,6 +6242,142 @@ async function runFreeLeadPreview(env, firmCode, cost) {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════
+// FREE SIGNUP PREVIEW — single Sonnet call for lightweight v2 profile
+// ═══════════════════════════════════════════════════════════════════════════════
+
+/* Generate a lightweight v2-compatible profile using a single Sonnet call.
+   Produces enough for the headline count and one free lead.
+   The full Opus intelligence profile replaces this when payment activates. */
+async function generateSonnetPreviewProfile(env, firmCode, bizInfo, cost) {
+  var validTypesStr = [];
+  VALID_PLACE_TYPES.forEach(function(t) {
+    if (t !== 'establishment' && t !== 'point_of_interest' && t !== 'food' &&
+        t !== 'health' && t !== 'store' && t !== 'general_contractor') validTypesStr.push(t);
+  });
+  validTypesStr = validTypesStr.join(', ');
+
+  var _spBizHeader = 'BUSINESS: ' + bizInfo.businessName + '\n' +
+    'TYPE: ' + (bizInfo.businessType || 'local business') + '\n' +
+    'SELLS: ' + (bizInfo.whatYouSell || '') + '\n' +
+    'TYPICAL TRANSACTION: ₹' + (bizInfo.avgTransaction || '0') + '\n' +
+    'AREA: ' + (bizInfo.area || '') + '\n';
+
+  var _spPrompt = 'You are an expert local business growth strategist for small businesses in India.\n' +
+    'Generate 4-6 search routes to find customers and partners via Google Maps for this business.\n\n' +
+    _spBizHeader + '\n' +
+    'For each route, specify:\n' +
+    '- name: short descriptive name of the target\n' +
+    '- who: user|payer|influencer|gatekeeper|aggregator\n' +
+    '- placeType: ONE type from: ' + validTypesStr + '\n' +
+    '- keywords: search terms (NEVER include locality or city names)\n' +
+    '- pitch: under 200 chars, name the business, explain the value proposition\n\n' +
+    'Also identify:\n' +
+    '- ownTypes: Google Places types that describe THIS business itself\n' +
+    '- ownProductKeywords: 2-5 words that identify a DIRECT competitor by name (e.g. for NEET coaching: ["NEET","medical entrance","PMT"])\n' +
+    '- customerTravelKm: how far customers typically travel\n\n' +
+    'Output ONLY this JSON on a line by itself starting with {"routes":\n' +
+    '{\n' +
+    '  "routes": [{"name":"...","who":"...","placeType":"...","keywords":"...","pitch":"..."}],\n' +
+    '  "ownTypes": ["type1"],\n' +
+    '  "ownProductKeywords": ["keyword1"],\n' +
+    '  "customerTravelKm": <number>\n' +
+    '}';
+
+  var _spResp = await anthropicFetch(ANTHROPIC_ENDPOINT, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
+    body: JSON.stringify({ model: SONNET_MODEL, max_tokens: 2000, messages: [{ role: 'user', content: _spPrompt }] })
+  }, 'sonnet-preview');
+  if (!_spResp.ok) throw new Error('Sonnet preview ' + _spResp.status);
+  var _spData = await _spResp.json();
+  recordCost(cost, SONNET_MODEL, _spData);
+
+  var _spText = (_spData.content || []).filter(function(b) { return b.type === 'text'; }).map(function(b) { return b.text; }).join('');
+  var _spJson;
+  try {
+    var j1 = _spText.indexOf('{"routes"'), j2 = _spText.lastIndexOf('}');
+    if (j1 !== -1 && j2 > j1) _spJson = JSON.parse(_spText.slice(j1, j2 + 1));
+  } catch (e) { throw new Error('Sonnet preview JSON parse failed'); }
+  if (!_spJson || !_spJson.routes || _spJson.routes.length < 2) throw new Error('Sonnet preview produced < 2 routes');
+
+  /* Build area parts for locality stripping */
+  var _spAreaParts = (bizInfo.area || '').split(/[,\s]+/).filter(function(w) { return w.length > 2; });
+
+  /* Build v2-compatible route objects */
+  var _spRouteObjs = _spJson.routes.slice(0, 8).map(function(r, idx) {
+    var pt = String(r.placeType || '').toLowerCase().replace(/\s/g, '_');
+    var strictType = true;
+    if (!VALID_PLACE_TYPES.has(pt)) {
+      var cpt = correctPlaceType(pt);
+      if (cpt && VALID_PLACE_TYPES.has(cpt)) { pt = cpt; }
+      else { pt = ''; strictType = false; }
+    }
+    var cleanKw = stripLocalityFromKeywords(String(r.keywords || r.name || ''), _spAreaParts);
+    return {
+      id: 'r' + (idx + 1),
+      name: String(r.name || '').slice(0, 80),
+      who: String(r.who || 'influencer'),
+      where: 'works',
+      when: '',
+      relationship: 'referral_partner',
+      score: 6,
+      scoreBreakdown: {},
+      searchSpec: { placeType: pt, keywords: cleanKw, strictTypeFiltering: strictType },
+      pitch: String(r.pitch || '').slice(0, 200),
+      placesTypes: pt ? [pt] : [],
+      allowedTypes: pt ? [pt] : [],
+      blockedTypes: [],
+      queries: [cleanKw],
+      minReviews: 0, maxReviews: 200,
+      trigger: '', channel: 'message',
+      offer: String(r.pitch || '').slice(0, 200),
+      enabled: true,
+      _typeRulesSource: 'sonnet_preview',
+      stats: { produced: 0, contacted: 0, won: 0, notRelevant: 0 }
+    };
+  });
+
+  /* Geocode home area */
+  var _spHomeGeo = await geocodeAddress(env, bizInfo.area, cost);
+  var _spLocalities = [];
+  if (_spHomeGeo) _spLocalities.push({ name: bizInfo.area, lat: _spHomeGeo.lat, lng: _spHomeGeo.lng, isHome: true, distanceKm: 0 });
+
+  /* Build search queue */
+  var _spQueue = [];
+  for (var ri = 0; ri < _spRouteObjs.length; ri++) {
+    _spQueue.push({ routeId: _spRouteObjs[ri].id, localityIdx: 0, effectiveScore: _spRouteObjs[ri].score });
+  }
+
+  var _spOwnTypes = (_spJson.ownTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
+  var _spAreaCoords = {};
+  _spLocalities.forEach(function(l) { _spAreaCoords[l.name] = { lat: l.lat, lng: l.lng }; });
+
+  var _spProfile = {
+    version: 2,
+    source: 'sonnet_preview',
+    createdAt: new Date().toISOString(),
+    business: { customerTravelKm: _spJson.customerTravelKm || 5 },
+    routes: _spRouteObjs,
+    _areas: { home: bizInfo.area, customerTravelKm: _spJson.customerTravelKm || 5, localities: _spLocalities },
+    areas: _spLocalities.map(function(l) { return l.name; }),
+    searchQueue: _spQueue,
+    _queuePtr: 0,
+    ownTypes: _spOwnTypes,
+    competitorKeywords: (_spJson.ownProductKeywords || []).map(function(k) { return String(k).toLowerCase().trim(); }).filter(Boolean),
+    exclude: _spOwnTypes.slice(),
+    groups: _spRouteObjs,
+    radiusKm: _spJson.customerTravelKm || 5,
+    areaCoords: _spAreaCoords
+  };
+
+  correctProfileTypes(_spProfile);
+  applyGroupTypeRules(_spProfile);
+  _reconcileGroupTargetedTypes(_spProfile);
+
+  return { profile: _spProfile, projectionInputs: {} };
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════
 // INTELLIGENCE LAYER (v2) — Opus-powered route generation + queue-based search
 // ═══════════════════════════════════════════════════════════════════════════════
 
@@ -6389,6 +6533,8 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     '    "score": <composite 1-10>,\n' +
     '    "scoreBreakdown": {"buyLikelihood":<n>,"dealSize":<n>,"mapsPrecision":<n>,"phoneReachability":<n>,"volume":<n>,"novelty":<n>}\n' +
     '  }],\n' +
+    '  "ownProductKeywords": ["keyword1","keyword2"],\n' +
+    '  "_ownProductKeywordsNote": "2-5 words/phrases that identify a DIRECT competitor by name. For a NEET coaching centre: [NEET,medical entrance,PMT]. For a bakery: [bakery,cake,pastry]. These are used to block competitors in search results — only include words that would appear in a direct competitor\'s business name, NOT in a customer or partner name.",\n' +
     '  "competitorGap": "one sentence: what competitors near ' + bizInfo.area + ' are weaker at, or empty string",\n' +
     '  "projectionInputs": {"avgTransaction":' + (parseInt(bizInfo.avgTransaction) || 0) + ',"isRecurring":<bool>,"annualCustomerValue":<number estimate>,"targetNewCustomers":<realistic 12-month number>},\n' +
     '  "neighbourLocalities": ["locality1","locality2"]\n' +
@@ -6419,7 +6565,8 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     '- Low volume (fewer than 5 such places likely exist in the area)\n' +
     '- Score below 5.0\n' +
     'State why each was removed.\n' +
-    'RULE: you must keep at least 8 routes. If you would remove more than that, keep the borderline ones and explain your reservations in the pitch instead.\n\n' +
+    'RULE: you must keep at least 8 routes. If you would remove more than that, keep the borderline ones and explain your reservations in the pitch instead.\n' +
+    'RULE: check your removals and keeps are consistent — the same reasoning must apply to similar routes. If you remove one route for a reason, any route with the same flaw must also be removed or the reason must not apply.\n\n' +
 
     '\u2500\u2500 PASS 5: SEARCH SPECS \u2500\u2500\n' +
     'For each SURVIVING route, specify:\n' +
@@ -6455,6 +6602,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     ownTypes: _ip2Json.ownTypes || [],
     criticRemovals: _ip2Json.criticRemovals || [],
     competitorGap: _ip1Json.competitorGap || '',
+    ownProductKeywords: _ip1Json.ownProductKeywords || [],
     projectionInputs: _ip1Json.projectionInputs || {},
     neighbourLocalities: _ip1Json.neighbourLocalities || []
   };
@@ -6585,6 +6733,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     searchQueue: _ipQueue,
     _queuePtr: 0,
     ownTypes: _ipOwnTypes,
+    competitorKeywords: (_ipJson.ownProductKeywords || []).map(function(k) { return String(k).toLowerCase().trim(); }).filter(Boolean),
     exclude: _ipOwnTypes.slice(),
     source: 'intelligence',
     /* Call 1 candidates (pre-critic) and critic removals — for diagnostics */
@@ -6738,7 +6887,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     var _v2Pend = _v2St && _v2St.scout_pending_result ? (typeof _v2St.scout_pending_result === 'string' ? JSON.parse(_v2St.scout_pending_result) : _v2St.scout_pending_result) : null;
     _v2BizType = (_v2Pend && _v2Pend.businessData && _v2Pend.businessData.businessType) || '';
   } catch (_e) {}
-  var _v2CompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _v2BizType);
+  var _v2CompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _v2BizType, profileJson.competitorKeywords);
   pool = pool.filter(function(p) {
     if (isCompetitor(p, _v2OwnSet, _v2CompKws)) return false;
     if (!p.phone && (!p._groupChannel || p._groupChannel !== 'visit')) return false;
@@ -7228,7 +7377,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     var _pbPend = _pbState && _pbState.scout_pending_result ? (typeof _pbState.scout_pending_result === 'string' ? JSON.parse(_pbState.scout_pending_result) : _pbState.scout_pending_result) : null;
     _poolBizType = (_pbPend && _pbPend.businessData && _pbPend.businessData.businessType) || (_pbState && _pbState.businessData && _pbState.businessData.businessType) || '';
   } catch (_) {}
-  var _poolCompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _poolBizType);
+  var _poolCompKws = _buildCompetitorKeywords(profileJson.ownTypes || [], _poolBizType, profileJson.competitorKeywords);
   var _poolDrops = [];
   pool = pool.filter(function(p) {
     var pt = (p.primaryType || '').toLowerCase();
@@ -13069,7 +13218,9 @@ export default {
       var _glFirm = _glBody.firmCode;
       if (!_glFirm) return jsonResponse({ error: 'firmCode required' }, 400);
 
-      var _glDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+      var _glDay = (_glBody.day && /^\d{4}-\d{2}-\d{2}$/.test(String(_glBody.day)))
+        ? String(_glBody.day)
+        : new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
       var _glCost = newCostAccum();
 
       /* Generate profile if needed */
@@ -13082,9 +13233,11 @@ export default {
         await saveLeadProfile(env, _glFirm, _glProfile);
       }
 
-      /* Force regenerate today's leads */
+      /* Force regenerate leads for the target day */
       var _glTodayKey = 'scout:leads:' + _glFirm + ':' + _glDay;
       await env.G7_KV.delete(_glTodayKey);
+      /* Clear lead_runs dedupe for this day */
+      if (env.DB) { try { await env.DB.prepare("DELETE FROM lead_runs WHERE firm_code = ? AND day = ?").bind(_glFirm, _glDay).run(); } catch(_) {} }
 
       var _glResult = await runLeadsForFirm(env, _glFirm, _glDay, _glCost);
       await flushCost(env, _glDay, _glFirm, _glCost);
@@ -13564,13 +13717,12 @@ export default {
       var _qaSess = await validateSession(request, env);
       if (!_qaSess) return jsonResponse({ error: 'unauthorized' }, 401);
 
-      /* Once per firm — check if already done */
+      /* Once per firm — check if already done (allow re-run if previous was sonnet_preview and now paid) */
       var _qaExisting = await getLeadProfile(env, _qaSess.firmCode);
-      if (_qaExisting) return jsonResponse({ error: 'already_done', message: 'Quick analysis already completed.' }, 409);
-
-      /* Free firms only */
-      var _qaActive = await isBillingActive(env, _qaSess.firmCode);
-      if (_qaActive) return jsonResponse({ error: 'paid_firm', message: 'Use the full onboarding instead.' }, 400);
+      var _qaIsPaid = await isBillingActive(env, _qaSess.firmCode);
+      if (_qaExisting && !(_qaExisting.source === 'sonnet_preview' && _qaIsPaid)) {
+        return jsonResponse({ error: 'already_done', message: 'Quick analysis already completed.' }, 409);
+      }
 
       var _qaBody;
       try { _qaBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
@@ -13596,11 +13748,16 @@ export default {
       /* Build a concise prompt for Sonnet */
       var _qaTypeStr = _qaBizType || (_qaPlaceTypes.length > 0 ? _qaPlaceTypes.join(', ') : 'local business');
       try {
-        /* V2: Opus intelligence layer (replaces Sonnet quick-analyse) */
+        /* Paid firms get full Opus intelligence; free firms get a single Sonnet preview. */
         var _qaBizInfo = { businessName: _qaBiz, businessType: _qaTypeStr,
           whatYouSell: _qaSells, avgTransaction: _qaAvg,
           area: _qaArea, rating: _qaRating || 0 };
-        var _qaIntel = await generateIntelligenceProfile(env, _qaSess.firmCode, _qaBizInfo, _qaCost);
+        var _qaIntel;
+        if (_qaIsPaid) {
+          _qaIntel = await generateIntelligenceProfile(env, _qaSess.firmCode, _qaBizInfo, _qaCost);
+        } else {
+          _qaIntel = await generateSonnetPreviewProfile(env, _qaSess.firmCode, _qaBizInfo, _qaCost);
+        }
         var _qaProfile = _qaIntel.profile;
         var _qaGroups = _qaProfile.routes || [];
         var _qaOwnTypes = _qaProfile.ownTypes || [];
@@ -15019,6 +15176,17 @@ export default {
       /* Auto-enable morning email using the signup email */
       try { await saveFirmSetting(env, _bvSess.firmCode, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
 
+      /* Upgrade Sonnet preview profile to full Opus intelligence (if needed) */
+      try {
+        var _bvProfile = await getLeadProfile(env, _bvSess.firmCode);
+        if (_bvProfile && _bvProfile.source === 'sonnet_preview') {
+          var _bvActCost = newCostAccum();
+          var _bvDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+          await upgradeToIntelligenceProfile(env, _bvSess.firmCode, _bvProfile, _bvActCost);
+          await flushCost(env, _bvDay + ':activation', _bvSess.firmCode, _bvActCost);
+        }
+      } catch (_bvUpErr) { console.log(JSON.stringify({ opusUpgradeError: _bvSess.firmCode, error: String(_bvUpErr.message || _bvUpErr).slice(0, 200) })); }
+
       /* Send payment received email */
       var _bvUser = await env.G7_KV.get('auth:users:' + _bvSess.firmCode, 'json') || {};
       if (_bvUser.recoveryEmail) {
@@ -15132,6 +15300,17 @@ export default {
         await upsertBilling(env, _bwFirm, _bwUpd);
         /* Auto-enable morning email on first activation */
         try { await saveFirmSetting(env, _bwFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
+        /* Upgrade Sonnet preview profile to full Opus intelligence (if needed) */
+        try {
+          var _bwProfile = await getLeadProfile(env, _bwFirm);
+          if (_bwProfile && _bwProfile.source === 'sonnet_preview') {
+            var _bwActivCost = newCostAccum();
+            var _bwDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+            var _bwUpgraded = await upgradeToIntelligenceProfile(env, _bwFirm, _bwProfile, _bwActivCost);
+            await flushCost(env, _bwDay + ':activation', _bwFirm, _bwActivCost);
+            if (_bwUpgraded) console.log(JSON.stringify({ opusUpgrade: _bwFirm, routes: (_bwUpgraded.routes || []).length, costUsd: _bwActivCost.usd.toFixed(4) }));
+          }
+        } catch (_bwUpErr) { console.log(JSON.stringify({ opusUpgradeError: _bwFirm, error: String(_bwUpErr.message || _bwUpErr).slice(0, 200) })); }
         /* Send payment-received email (dedupe: once per firm+payment) */
         var _bwPayId = (_bwEntity && _bwEntity.id) || 'sub';
         var _bwPaidDedup = 'email:paid:' + _bwFirm + ':' + _bwPayId;
@@ -15158,6 +15337,17 @@ export default {
           await upsertBilling(env, _bwFirm, _bwYUpd);
           /* Auto-enable morning email on first activation */
           try { await saveFirmSetting(env, _bwFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
+          /* Upgrade Sonnet preview profile to full Opus intelligence (if needed) */
+          try {
+            var _bwYProf = await getLeadProfile(env, _bwFirm);
+            if (_bwYProf && _bwYProf.source === 'sonnet_preview') {
+              var _bwYActCost = newCostAccum();
+              var _bwYDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+              var _bwYUpgraded = await upgradeToIntelligenceProfile(env, _bwFirm, _bwYProf, _bwYActCost);
+              await flushCost(env, _bwYDay + ':activation', _bwFirm, _bwYActCost);
+              if (_bwYUpgraded) console.log(JSON.stringify({ opusUpgrade: _bwFirm, routes: (_bwYUpgraded.routes || []).length, costUsd: _bwYActCost.usd.toFixed(4) }));
+            }
+          } catch (_bwYUpErr) { console.log(JSON.stringify({ opusUpgradeError: _bwFirm, error: String(_bwYUpErr.message || _bwYUpErr).slice(0, 200) })); }
           /* Send payment-received email for yearly (dedupe) */
           var _bwYPayId = (_bwEntity && _bwEntity.id) || 'order';
           var _bwYPaidDedup = 'email:paid:' + _bwFirm + ':' + _bwYPayId;
@@ -15443,6 +15633,20 @@ export default {
       /* Auto-enable morning email */
       try { await saveFirmSetting(env, _twbFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
 
+      /* Upgrade Sonnet preview profile to full Opus intelligence (if needed) */
+      var _twbOpusUpgraded = false;
+      var _twbOpusCost = 0;
+      try {
+        var _twbProfile = await getLeadProfile(env, _twbFirm);
+        if (_twbProfile && _twbProfile.source === 'sonnet_preview') {
+          var _twbActCost = newCostAccum();
+          var _twbDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+          var _twbUpgraded = await upgradeToIntelligenceProfile(env, _twbFirm, _twbProfile, _twbActCost);
+          await flushCost(env, _twbDay + ':activation', _twbFirm, _twbActCost);
+          if (_twbUpgraded) { _twbOpusUpgraded = true; _twbOpusCost = parseFloat(_twbActCost.usd.toFixed(4)); }
+        }
+      } catch (_twbUpErr) { console.log(JSON.stringify({ opusUpgradeError: _twbFirm, error: String(_twbUpErr.message || _twbUpErr).slice(0, 200) })); }
+
       /* Send payment-received email (same as real webhook) */
       var _twbEmailId = '';
       var _twbUser = await env.G7_KV.get('auth:users:' + _twbFirm, 'json') || {};
@@ -15455,7 +15659,7 @@ export default {
         _twbEmailId = (_twbRes && _twbRes.id) || '';
       }
 
-      return jsonResponse({ ok: true, event: _twbEvent, firm: _twbFirm, plan: _twbPlan, status: 'active', periodEnd: _twbEnd, emailId: _twbEmailId, isQuickPath: !!(await env.G7_KV.get('firms:' + _twbFirm + ':scout_state', 'json') || {}).businessData?.quickPath });
+      return jsonResponse({ ok: true, event: _twbEvent, firm: _twbFirm, plan: _twbPlan, status: 'active', periodEnd: _twbEnd, emailId: _twbEmailId, opusUpgraded: _twbOpusUpgraded, opusCostUsd: _twbOpusCost, isQuickPath: !!(await env.G7_KV.get('firms:' + _twbFirm + ':scout_state', 'json') || {}).businessData?.quickPath });
     }
 
     // ── POST /admin/d1 — dev-only: read-only D1 query for diagnostics ──
