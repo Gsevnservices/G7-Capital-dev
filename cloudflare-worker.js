@@ -6894,18 +6894,71 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     return true;
   });
 
-  /* ── STEP 2: If pool has enough candidates, skip to pick+save ── */
+  /* ── STEP 2: Pick from pool, then search to fill to 5 ── */
   var _v2TextSearches = 0;
   var MAX_V2_SEARCHES = 2; /* Cost goal: 2 × $0.035 = $0.07 max Places cost */
   var _v2SearchLog = []; /* Track searches for reporting */
+  var _v2Queue = profileJson.searchQueue || [];
+  var _v2Ptr = profileJson._queuePtr || 0;
+  var _v2QueueMoved = false;
+  var PICK = 5, GCAP = 3;
 
-  if (pool.length < 5) {
-    /* ── STEP 3: Walk the search queue ── */
-    var _v2Queue = profileJson.searchQueue || [];
-    var _v2Ptr = profileJson._queuePtr || 0;
-    var _v2QueueMoved = false;
+  /* Helper: dedup + phone-filter + score + balanced pick from pool */
+  function _pickFromPool(srcPool, existingPicked, existingGC) {
+    /* Dedup by placeId */
+    var seen = new Set();
+    existingPicked.forEach(function(p) { if (p.placeId) seen.add(p.placeId); });
+    var clean = srcPool.filter(function(p) {
+      if (!p.placeId || seen.has(p.placeId)) return false;
+      seen.add(p.placeId);
+      return true;
+    });
+    /* Phone filter */
+    clean = clean.filter(function(p) {
+      if (p._groupChannel === 'visit') return true;
+      return !!p.phone;
+    });
+    /* Score by route */
+    clean.forEach(function(p) {
+      var mr = null;
+      for (var mi = 0; mi < routes.length; mi++) {
+        if (routes[mi].name === p._groupName || routes[mi].id === p._routeId) { mr = routes[mi]; break; }
+      }
+      p.fitScore = mr ? mr.score : 5;
+      p.fitReason = mr ? mr.pitch : 'Located nearby';
+    });
+    clean.sort(function(a, b) { return b.fitScore - a.fitScore; });
+    /* Balanced pick: 1 per route, then 2, then 3 — respecting existing counts */
+    var gc = {};
+    Object.keys(existingGC).forEach(function(k) { gc[k] = existingGC[k]; });
+    var picked = [];
+    for (var pass = 1; pass <= 3 && (existingPicked.length + picked.length) < PICK; pass++) {
+      for (var pi = 0; pi < clean.length && (existingPicked.length + picked.length) < PICK; pi++) {
+        var pg = clean[pi]._groupName;
+        if ((gc[pg] || 0) >= pass) continue;
+        if ((gc[pg] || 0) >= GCAP) continue;
+        if (picked.indexOf(clean[pi]) !== -1) continue;
+        picked.push(clean[pi]);
+        gc[pg] = (gc[pg] || 0) + 1;
+      }
+    }
+    return { picked: picked, gc: gc };
+  }
 
-    while (pool.length < 10 && _v2Ptr < _v2Queue.length && _v2TextSearches < MAX_V2_SEARCHES) {
+  /* First pass: pick from pool leftovers */
+  var _v2PickResult = _pickFromPool(pool, [], {});
+  var _v2Picked = _v2PickResult.picked;
+  var _v2GC = _v2PickResult.gc;
+
+  /* ── Fill loop: if picked < 5, search for routes not yet capped ── */
+  while (_v2Picked.length < PICK && _v2Ptr < _v2Queue.length && _v2TextSearches < MAX_V2_SEARCHES) {
+    /* Find uncapped route IDs */
+    var _cappedRoutes = new Set();
+    Object.keys(_v2GC).forEach(function(rn) { if (_v2GC[rn] >= GCAP) _cappedRoutes.add(rn); });
+
+    /* Walk queue to find an entry for an uncapped route */
+    var _foundEntry = false;
+    while (_v2Ptr < _v2Queue.length) {
       var _qe = _v2Queue[_v2Ptr];
       var _qRoute = null;
       for (var _qri = 0; _qri < routes.length; _qri++) {
@@ -6914,6 +6967,9 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
       var _qLoc = localities[_qe.localityIdx] || null;
       if (!_qRoute || !_qLoc || _qRoute.enabled === false) { _v2Ptr++; _v2QueueMoved = true; continue; }
 
+      /* Skip if this route is already capped today */
+      if (_cappedRoutes.has(_qRoute.name)) { _v2Ptr++; _v2QueueMoved = true; continue; }
+
       /* Check search log: skip if previous search found 0 new */
       var _prevSearch = await _getLastSearch(env, firmCode, _qRoute.id, _qLoc.name);
       if (_prevSearch && _prevSearch.new_count === 0) { _v2Ptr++; _v2QueueMoved = true; continue; }
@@ -6921,26 +6977,22 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
       var _qQuery = (_qRoute.searchSpec && _qRoute.searchSpec.keywords) || _qRoute.name;
       var _qType = (_qRoute.searchSpec && _qRoute.searchSpec.placeType) || '';
 
-      /* STEP 3a: Free IDs-only search to check for new places */
-      var _hasNewIds = true; /* assume yes if IDs-only fails */
+      /* Free IDs-only search to check for new places */
       try {
         var _idsResult = await placesTextSearchIdsOnly(env, _qQuery, _qLoc.lat, _qLoc.lng, travelKm, 20, _qType);
         var _newIds = _idsResult.filter(function(id) { return !_v2ExistIds.has(id); });
         if (_newIds.length === 0) {
-          /* No new places — log and skip */
           await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, 0, _idsResult.length);
           _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, newIds: 0, skipped: true });
           _v2Ptr++; _v2QueueMoved = true;
           continue;
         }
-        _hasNewIds = true;
       } catch (_idsErr) { /* IDs-only failed — proceed to paid search */ }
 
-      /* STEP 3b: Paid search (only when new IDs exist) */
+      /* Paid search */
       try {
         var _qResults = await placesTextSearchRestricted(env, _qQuery, _qLoc.lat, _qLoc.lng, travelKm, 20, _qType);
         _v2TextSearches++;
-        /* Annotate results with route info */
         _qResults.forEach(function(r) {
           r._groupName = _qRoute.name;
           r._routeId = _qRoute.id;
@@ -6950,7 +7002,6 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
           r._query = _qQuery;
           r._distance = (_qLoc.lat && _qLoc.lng && r.lat && r.lng) ? haversineKm(_qLoc.lat, _qLoc.lng, r.lat, r.lng) : null;
         });
-        /* Light filter: already sent, phone, competitor (spec 5d) */
         var _qFiltered = await filterPlacesCandidates(env, firmCode, _qResults, profileJson, '');
         var _qNew = _qFiltered.candidates.length;
         await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, _qNew, _qResults.length);
@@ -6962,90 +7013,58 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, error: String(_qErr.message || _qErr).slice(0, 100) });
       }
       _v2Ptr++; _v2QueueMoved = true;
+      _foundEntry = true;
+      break; /* Back to outer loop to re-pick */
     }
 
-    /* Save queue pointer */
-    if (_v2QueueMoved && !dryRun) {
-      profileJson._queuePtr = _v2Ptr;
-      try { await saveLeadProfile(env, firmCode, profileJson); } catch (_e) {}
-    }
+    if (!_foundEntry) break; /* No more uncapped entries in queue */
 
-    /* STEP 5f: Queue nearly exhausted or fully exhausted → refresh or supply_exhausted */
-    var _v2QueueUsedPct = _v2Queue.length > 0 ? _v2Ptr / _v2Queue.length : 1;
-    /* Spec 6 refresh: when >80% queue consumed, flag for intelligence refresh on next run */
-    if (_v2QueueUsedPct > 0.8 && !dryRun) {
-      var _refreshKey = 'scout:refresh:' + firmCode;
-      var _existingRefresh = await env.G7_KV.get(_refreshKey);
-      if (!_existingRefresh) {
-        /* Build spent-routes context for the refresh prompt */
-        var _spentRoutes = routes.map(function(r) {
-          return { name: r.name, produced: (r.stats && r.stats.produced) || 0,
-            contacted: (r.stats && r.stats.contacted) || 0,
-            won: (r.stats && r.stats.won) || 0,
-            notRelevant: (r.stats && r.stats.notRelevant) || 0 };
-        });
-        await kvPut(env, _refreshKey, JSON.stringify({
-          reason: 'queue_' + Math.round(_v2QueueUsedPct * 100) + 'pct_used',
-          spentRoutes: _spentRoutes, flaggedAt: new Date().toISOString()
-        }), { expirationTtl: 7 * 86400 });
-        console.log(JSON.stringify({ v2RefreshFlagged: firmCode, queueUsed: Math.round(_v2QueueUsedPct * 100) + '%' }));
-      }
+    /* Re-pick from expanded pool */
+    _v2PickResult = _pickFromPool(pool, _v2Picked, _v2GC);
+    _v2Picked = _v2Picked.concat(_v2PickResult.picked);
+    _v2GC = _v2PickResult.gc;
+  }
+
+  /* Save queue pointer */
+  if (_v2QueueMoved && !dryRun) {
+    profileJson._queuePtr = _v2Ptr;
+    try { await saveLeadProfile(env, firmCode, profileJson); } catch (_e) {}
+  }
+
+  /* Queue nearly exhausted or fully exhausted → refresh or supply_exhausted */
+  var _v2QueueUsedPct = _v2Queue.length > 0 ? _v2Ptr / _v2Queue.length : 1;
+  if (_v2QueueUsedPct > 0.8 && !dryRun) {
+    var _refreshKey = 'scout:refresh:' + firmCode;
+    var _existingRefresh = await env.G7_KV.get(_refreshKey);
+    if (!_existingRefresh) {
+      var _spentRoutes = routes.map(function(r) {
+        return { name: r.name, produced: (r.stats && r.stats.produced) || 0,
+          contacted: (r.stats && r.stats.contacted) || 0,
+          won: (r.stats && r.stats.won) || 0,
+          notRelevant: (r.stats && r.stats.notRelevant) || 0 };
+      });
+      await kvPut(env, _refreshKey, JSON.stringify({
+        reason: 'queue_' + Math.round(_v2QueueUsedPct * 100) + 'pct_used',
+        spentRoutes: _spentRoutes, flaggedAt: new Date().toISOString()
+      }), { expirationTtl: 7 * 86400 });
+      console.log(JSON.stringify({ v2RefreshFlagged: firmCode, queueUsed: Math.round(_v2QueueUsedPct * 100) + '%' }));
     }
-    if (_v2Ptr >= _v2Queue.length && pool.length === 0) {
-      if (!dryRun) {
-        try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'supply_exhausted',
-          message: 'All routes and localities exhausted. Queue: ' + _v2Queue.length + ' entries, ptr: ' + _v2Ptr }); } catch (_e) {}
-        await kvPut(env, 'scout:leads:' + firmCode + ':' + day, JSON.stringify({
-          leads: [], supplyExhausted: true, generatedAt: new Date().toISOString()
-        }), { expirationTtl: 2 * 86400 });
-      }
-      recordPlacesCost(cost, _v2TextSearches, 0);
-      return { status: 'supply_exhausted', found: 0, leads: [], textSearchCalls: _v2TextSearches, searchLog: _v2SearchLog };
+  }
+  if (_v2Ptr >= _v2Queue.length && _v2Picked.length === 0) {
+    if (!dryRun) {
+      try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'supply_exhausted',
+        message: 'All routes and localities exhausted. Queue: ' + _v2Queue.length + ' entries, ptr: ' + _v2Ptr }); } catch (_e) {}
+      await kvPut(env, 'scout:leads:' + firmCode + ':' + day, JSON.stringify({
+        leads: [], supplyExhausted: true, generatedAt: new Date().toISOString()
+      }), { expirationTtl: 2 * 86400 });
     }
+    recordPlacesCost(cost, _v2TextSearches, 0);
+    return { status: 'supply_exhausted', found: 0, leads: [], textSearchCalls: _v2TextSearches, searchLog: _v2SearchLog };
   }
 
   /* Record Places cost */
   recordPlacesCost(cost, _v2TextSearches, 0);
 
-  /* ── Dedup pool by placeId ── */
-  var _v2Seen = new Set();
-  pool = pool.filter(function(p) {
-    if (!p.placeId || _v2Seen.has(p.placeId)) return false;
-    _v2Seen.add(p.placeId);
-    return true;
-  });
-  /* Phone filter (again after pool merge) */
-  pool = pool.filter(function(p) {
-    if (p._groupChannel === 'visit') return true;
-    return !!p.phone;
-  });
-
-  /* ── Pick top 5 (balanced across routes) ── */
-  /* Use route score as fit score (no Haiku scoring — spec 5d: light checks only) */
-  pool.forEach(function(p) {
-    var _matchRoute = null;
-    for (var _mi = 0; _mi < routes.length; _mi++) {
-      if (routes[_mi].name === p._groupName || routes[_mi].id === p._routeId) { _matchRoute = routes[_mi]; break; }
-    }
-    p.fitScore = _matchRoute ? _matchRoute.score : 5;
-    p.fitReason = _matchRoute ? _matchRoute.pitch : 'Located nearby';
-  });
-  pool.sort(function(a, b) { return b.fitScore - a.fitScore; });
-
-  /* Balance: 1 per route first, then up to 2, then 3 */
-  var _v2Picked = [];
-  var _v2GC = {};
-  var PICK = 5, GCAP = 3;
-  for (var _pass = 1; _pass <= 3 && _v2Picked.length < PICK; _pass++) {
-    for (var _pi = 0; _pi < pool.length && _v2Picked.length < PICK; _pi++) {
-      var _pg = pool[_pi]._groupName;
-      if ((_v2GC[_pg] || 0) >= _pass) continue;
-      if ((_v2GC[_pg] || 0) >= GCAP) continue;
-      if (_v2Picked.indexOf(pool[_pi]) !== -1) continue;
-      _v2Picked.push(pool[_pi]);
-      _v2GC[_pg] = (_v2GC[_pg] || 0) + 1;
-    }
-  }
   if (_v2Picked.length === 0) {
     if (!dryRun) {
       await kvPut(env, 'scout:leads:' + firmCode + ':' + day, JSON.stringify({
