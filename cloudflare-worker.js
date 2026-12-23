@@ -6863,6 +6863,14 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     });
   }
 
+  /* Home coordinates — used for distance filtering */
+  var _homeLoc = null;
+  for (var _hi = 0; _hi < localities.length; _hi++) {
+    if (localities[_hi].isHome) { _homeLoc = localities[_hi]; break; }
+  }
+  if (!_homeLoc && localities.length > 0) _homeLoc = localities[0];
+  var _distDropLog = []; /* Track candidates dropped for distance */
+
   /* ── STEP 1: Use leftover places from lead_pool ── */
   if (!dryRun) await purgeExpiredPool(env, firmCode);
   var pool = await readPool(env, firmCode);
@@ -6903,7 +6911,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   var _v2QueueMoved = false;
   var PICK = 5, GCAP = 3;
 
-  /* Helper: dedup + phone-filter + score + balanced pick from pool */
+  /* Helper: dedup + distance-filter + phone-filter + score + balanced pick from pool */
   function _pickFromPool(srcPool, existingPicked, existingGC) {
     /* Dedup by placeId */
     var seen = new Set();
@@ -6913,6 +6921,19 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
       seen.add(p.placeId);
       return true;
     });
+    /* Distance filter: drop candidates farther than travelKm from home */
+    if (_homeLoc && _homeLoc.lat && _homeLoc.lng) {
+      clean = clean.filter(function(p) {
+        if (!p.lat || !p.lng) return true; /* keep if no coords — can't measure */
+        var d = haversineKm(_homeLoc.lat, _homeLoc.lng, p.lat, p.lng);
+        p._distFromHome = Math.round(d * 10) / 10;
+        if (d > travelKm) {
+          _distDropLog.push({ name: (p.name || '').slice(0, 40), dist: p._distFromHome, limit: travelKm, route: p._groupName || '' });
+          return false;
+        }
+        return true;
+      });
+    }
     /* Phone filter */
     clean = clean.filter(function(p) {
       if (p._groupChannel === 'visit') return true;
@@ -6977,9 +6998,16 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
       var _qQuery = (_qRoute.searchSpec && _qRoute.searchSpec.keywords) || _qRoute.name;
       var _qType = (_qRoute.searchSpec && _qRoute.searchSpec.placeType) || '';
 
+      /* Compute search radius: full for home, reduced for neighbours */
+      var _qSearchRadius = travelKm;
+      if (_homeLoc && _homeLoc.lat && _homeLoc.lng && _qLoc.lat && _qLoc.lng && !_qLoc.isHome) {
+        var _locDist = haversineKm(_homeLoc.lat, _homeLoc.lng, _qLoc.lat, _qLoc.lng);
+        _qSearchRadius = Math.max(1, travelKm - _locDist);
+      }
+
       /* Free IDs-only search to check for new places */
       try {
-        var _idsResult = await placesTextSearchIdsOnly(env, _qQuery, _qLoc.lat, _qLoc.lng, travelKm, 20, _qType);
+        var _idsResult = await placesTextSearchIdsOnly(env, _qQuery, _qLoc.lat, _qLoc.lng, _qSearchRadius, 20, _qType);
         var _newIds = _idsResult.filter(function(id) { return !_v2ExistIds.has(id); });
         if (_newIds.length === 0) {
           await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, 0, _idsResult.length);
@@ -6991,7 +7019,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
 
       /* Paid search */
       try {
-        var _qResults = await placesTextSearchRestricted(env, _qQuery, _qLoc.lat, _qLoc.lng, travelKm, 20, _qType);
+        var _qResults = await placesTextSearchRestricted(env, _qQuery, _qLoc.lat, _qLoc.lng, _qSearchRadius, 20, _qType);
         _v2TextSearches++;
         _qResults.forEach(function(r) {
           r._groupName = _qRoute.name;
@@ -7160,7 +7188,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         place_id: _lead.placeId, lead_day: day, group: _lead._groupName,
         route_id: _lead._routeId || '', primaryType: _lead.primaryType || '',
         fit_reason: _lead.fitReason, fit_score: _lead.fitScore,
-        facts: { rating: _lead.rating, reviews: _lead.reviews, types: (_lead.types || []).slice(0, 5), primaryType: _lead.primaryType || '', distance: _lead._distance },
+        facts: { rating: _lead.rating, reviews: _lead.reviews, types: (_lead.types || []).slice(0, 5), primaryType: _lead.primaryType || '', distance: _lead._distance, distFromHome: _lead._distFromHome || null },
         channels: _lead.channels, messages: _lead.messages, enrichment: _lead.enrichment || {},
         area: extractAreaFromAddress(_lead.address) || _lead._area, query: _lead._query,
         mapsUrl: _lead.mapsUrl, website: _lead.website || ''
@@ -7196,9 +7224,10 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     generatedAt: new Date().toISOString(), version: 2
   }), { expirationTtl: 2 * 86400 });
 
+  if (_distDropLog.length > 0) console.log(JSON.stringify({ distDrops: firmCode, day: day, dropped: _distDropLog.length, examples: _distDropLog.slice(0, 5) }));
   console.log(JSON.stringify({ leadsV2: firmCode, day: day, found: savedLeads.length, searches: _v2TextSearches, details: _v2Details, queuePtr: profileJson._queuePtr }));
   return { status: savedLeads.length > 0 ? 'ok' : 'no_leads', found: savedLeads.length, leads: savedLeads,
-    textSearchCalls: _v2TextSearches, detailsCalls: _v2Details, searchLog: _v2SearchLog };
+    textSearchCalls: _v2TextSearches, detailsCalls: _v2Details, searchLog: _v2SearchLog, distanceDrops: _distDropLog.length };
 }
 
 /* ── Main lead generation — pool-first, max 1-2 Text Search/day ── */
@@ -10530,7 +10559,15 @@ export default {
       var simFirms = await _collectActiveFirms(env, 'scout:leadprofile:');
       simReport.totalFirms = simFirms.length;
 
-      /* If force, clear dedupe keys for target firms */
+      /* Optional firms filter (dev only) */
+      if (Array.isArray(body.firms) && body.firms.length > 0) {
+        var _simFirmSet = new Set(body.firms.map(function(f) { return String(f).toUpperCase().trim(); }));
+        simFirms = simFirms.filter(function(f) { return _simFirmSet.has(f.firmCode); });
+        simReport.firmsFilter = body.firms;
+        simReport.matchedFirms = simFirms.length;
+      }
+
+      /* If force, clear dedupe keys for target firms (filtered set) */
       if (simForce) {
         var _forcePrep = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
         var _forceSend = simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
@@ -10550,17 +10587,18 @@ export default {
       }
 
       /* ── Queue mode: enqueue jobs and return immediately ── */
+      var _hasFirmsFilter = Array.isArray(body.firms) && body.firms.length > 0;
       if (simUseQueue && env.CRON_QUEUE) {
         var _simEnq = { prepare: 0, send: 0 };
         if (simPhase === 'prepare' || simPhase === 'both') {
-          var _sqPrep = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
+          var _sqPrep = _hasFirmsFilter ? simFirms : simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
           for (var _sqi = 0; _sqi < _sqPrep.length; _sqi++) {
             await env.CRON_QUEUE.send({ type: 'prepare', firmCode: _sqPrep[_sqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqPrep[_sqi].emailTime });
             _simEnq.prepare++;
           }
         }
         if (simPhase === 'send' || simPhase === 'both') {
-          var _sqSend = simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
+          var _sqSend = _hasFirmsFilter ? simFirms.filter(function(f) { return f.emailOn; }) : simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
           for (var _ssqi = 0; _ssqi < _sqSend.length; _ssqi++) {
             await env.CRON_QUEUE.send({ type: 'send', firmCode: _sqSend[_ssqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqSend[_ssqi].emailTime });
             _simEnq.send++;
@@ -10574,7 +10612,7 @@ export default {
 
       /* ── Inline mode: process firms directly (original behavior) ── */
       if (simPhase === 'prepare' || simPhase === 'both') {
-        var toPrepare = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
+        var toPrepare = _hasFirmsFilter ? simFirms : simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
         for (var spi = 0; spi < toPrepare.length; spi++) {
           if (Date.now() - simT0 > SIM_BUDGET) { simReport.budgetExceeded = true; break; }
           var spFirm = toPrepare[spi].firmCode;
@@ -10592,7 +10630,7 @@ export default {
       }
 
       if (simPhase === 'send' || simPhase === 'both') {
-        var toSend = simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
+        var toSend = _hasFirmsFilter ? simFirms.filter(function(f) { return f.emailOn; }) : simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
         for (var ssi = 0; ssi < toSend.length; ssi++) {
           if (Date.now() - simT0 > SIM_BUDGET) { simReport.budgetExceeded = true; break; }
           var ssFirm = toSend[ssi].firmCode;
