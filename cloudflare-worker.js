@@ -5833,12 +5833,19 @@ async function readPool(env, firmCode) {
   } catch (e) { return []; }
 }
 
-/* Write new candidates to pool (ignore duplicates via ON CONFLICT) */
-async function writePool(env, firmCode, candidates) {
+/* Write new candidates to pool (ignore duplicates via ON CONFLICT).
+   opts.homeLat/homeLng/travelKm: skip candidates beyond travel distance from home. */
+async function writePool(env, firmCode, candidates, opts) {
   if (!env.DB || candidates.length === 0) return;
+  var _hLat = opts && opts.homeLat, _hLng = opts && opts.homeLng, _tk = opts && opts.travelKm;
   for (var i = 0; i < candidates.length; i++) {
     var c = candidates[i];
     if (!c.placeId) continue;
+    /* Skip candidates beyond travel distance from home */
+    if (_hLat && _hLng && _tk && c.lat && c.lng) {
+      var _pd = haversineKm(_hLat, _hLng, c.lat, c.lng);
+      if (_pd > _tk) continue;
+    }
     var facts = JSON.stringify({
       name: c.name, primaryType: c.primaryType || '', types: (c.types || []).slice(0, 8),
       lat: c.lat, lng: c.lng, rating: c.rating, ratingCount: c.reviews,
@@ -6869,6 +6876,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     if (localities[_hi].isHome) { _homeLoc = localities[_hi]; break; }
   }
   if (!_homeLoc && localities.length > 0) _homeLoc = localities[0];
+  var _poolOpts = (_homeLoc && _homeLoc.lat && _homeLoc.lng) ? { homeLat: _homeLoc.lat, homeLng: _homeLoc.lng, travelKm: travelKm } : {};
   var _distDropLog = []; /* Track candidates dropped for distance */
 
   /* ── STEP 1: Use leftover places from lead_pool ── */
@@ -7034,7 +7042,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         var _qNew = _qFiltered.candidates.length;
         await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, _qNew, _qResults.length);
         _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, newIds: _qNew, total: _qResults.length });
-        if (!dryRun && _qNew > 0) await writePool(env, firmCode, _qFiltered.candidates);
+        if (!dryRun && _qNew > 0) await writePool(env, firmCode, _qFiltered.candidates, _poolOpts);
         pool = pool.concat(_qFiltered.candidates);
       } catch (_qErr) {
         _v2TextSearches++;
@@ -7473,6 +7481,17 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var droppedByFit = 0;
 
   var radiusM = (profileJson.radiusKm || 3) * 1000;
+  /* Home coords for pool distance filter */
+  var _v1TravelKm = (profileJson._areas && profileJson._areas.customerTravelKm) || profileJson.radiusKm || 5;
+  var _v1HomeLoc = null;
+  var _v1Locs = (profileJson._areas && profileJson._areas.localities) || [];
+  for (var _v1hi = 0; _v1hi < _v1Locs.length; _v1hi++) { if (_v1Locs[_v1hi].isHome) { _v1HomeLoc = _v1Locs[_v1hi]; break; } }
+  if (!_v1HomeLoc && _v1Locs.length > 0) _v1HomeLoc = _v1Locs[0];
+  if (!_v1HomeLoc && profileJson.areaCoords) {
+    var _v1AK = Object.keys(profileJson.areaCoords);
+    if (_v1AK.length > 0) { var _v1c = profileJson.areaCoords[_v1AK[0]]; _v1HomeLoc = { lat: _v1c.lat, lng: _v1c.lng }; }
+  }
+  var _v1PoolOpts = (_v1HomeLoc && _v1HomeLoc.lat && _v1HomeLoc.lng) ? { homeLat: _v1HomeLoc.lat, homeLng: _v1HomeLoc.lng, travelKm: _v1TravelKm } : {};
   var _rotKey = 'scout:rotate:' + firmCode;
   var _rotPri = await env.G7_KV.get(_rotKey, 'json');
   var groupIdx = dayOfYear % enabledGroups.length;
@@ -7551,7 +7570,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       var fRes = await filterPlacesCandidates(env, firmCode, res, profileJson, ownCategory);
       droppedByType += fRes.droppedByType;
       if (fRes.drops) allDrops = allDrops.concat(fRes.drops);
-      if (!dryRun) await writePool(env, firmCode, fRes.candidates);
+      if (!dryRun) await writePool(env, firmCode, fRes.candidates, _v1PoolOpts);
       pool = pool.concat(fRes.candidates);
       if (textSearchCalls > 1) shortfallReasons.push('extra_search:' + g.name);
       /* Track exhausted groups: 0 new candidates means this group is dry in home area */
@@ -7585,7 +7604,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
             var _nbFilt = await filterPlacesCandidates(env, firmCode, _nbRes, profileJson, ownCategory);
             droppedByType += _nbFilt.droppedByType;
             if (_nbFilt.drops) allDrops = allDrops.concat(_nbFilt.drops);
-            if (!dryRun) await writePool(env, firmCode, _nbFilt.candidates);
+            if (!dryRun) await writePool(env, firmCode, _nbFilt.candidates, _v1PoolOpts);
             pool = pool.concat(_nbFilt.candidates);
             if (_nbFilt.candidates.length > 0) {
               _nbFound = true;
@@ -7823,7 +7842,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         var _expFilt = await filterPlacesCandidates(env, firmCode, _expRes, profileJson, ownCategory);
         droppedByType += _expFilt.droppedByType;
         if (_expFilt.drops) allDrops = allDrops.concat(_expFilt.drops);
-        if (!dryRun) await writePool(env, firmCode, _expFilt.candidates);
+        if (!dryRun) await writePool(env, firmCode, _expFilt.candidates, _v1PoolOpts);
         pool = pool.concat(_expFilt.candidates);
         _dedupeAndEnrich();
         var _expNew = pool.filter(function(p) {
@@ -10589,24 +10608,6 @@ export default {
       /* ── Queue mode: enqueue jobs and return immediately ── */
       var _hasFirmsFilter = Array.isArray(body.firms) && body.firms.length > 0;
       if (simUseQueue && env.CRON_QUEUE) {
-        /* Pre-fetch shared news feeds so concurrent queue consumers hit cache */
-        if (simPhase === 'prepare' || simPhase === 'both') {
-          var _simPfInd = new Set();
-          var _simPfCity = new Set();
-          for (var _spfi = 0; _spfi < simFirms.length; _spfi++) {
-            try { _simPfInd.add(await resolveIndustryForFirm(env, simFirms[_spfi].firmCode)); } catch (_e) {}
-            try { var _spfCtx = await getMarketContext(env, simFirms[_spfi].firmCode); if (_spfCtx && _spfCtx.city) _simPfCity.add(_spfCtx.city); } catch (_e) {}
-          }
-          var _simPfIndArr = Array.from(_simPfInd);
-          for (var _spfii = 0; _spfii < _simPfIndArr.length; _spfii++) {
-            try { await fetchIndustryFeeds(env, _simPfIndArr[_spfii], simDay); } catch (_e) {}
-          }
-          var _simPfCityArr = Array.from(_simPfCity);
-          for (var _spfci = 0; _spfci < _simPfCityArr.length; _spfci++) {
-            try { await fetchCategoryFeeds(env, 'city', simDay, _simPfCityArr[_spfci]); } catch (_e) {}
-          }
-          simReport.newsPrefetch = { industries: _simPfIndArr.length, cities: _simPfCityArr.length };
-        }
         var _simEnq = { prepare: 0, send: 0 };
         if (simPhase === 'prepare' || simPhase === 'both') {
           var _sqPrep = _hasFirmsFilter ? simFirms : simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
@@ -15925,34 +15926,6 @@ export default {
       var _enqueued = { prepare: 0, send: 0, weekly: 0, catchup: 0 };
 
       if (env.CRON_QUEUE) {
-        /* ── Pre-fetch shared news feeds so queue consumers hit cache ── */
-        var _pfStart = Date.now();
-        var _pfIndustries = new Set();
-        var _pfCities = new Set();
-        for (var _pfi = 0; _pfi < _allFirms.length; _pfi++) {
-          try {
-            var _pfInd = await resolveIndustryForFirm(env, _allFirms[_pfi].firmCode);
-            _pfIndustries.add(_pfInd);
-          } catch (_e) {}
-          try {
-            var _pfCtx = await getMarketContext(env, _allFirms[_pfi].firmCode);
-            if (_pfCtx && _pfCtx.city) _pfCities.add(_pfCtx.city);
-          } catch (_e) {}
-        }
-        /* Fetch industry feeds (cached by industry+day) */
-        var _pfIndArr = Array.from(_pfIndustries);
-        for (var _pfii = 0; _pfii < _pfIndArr.length; _pfii++) {
-          try { await fetchIndustryFeeds(env, _pfIndArr[_pfii], day); } catch (_e) {}
-        }
-        /* Fetch city feeds (cached by city+day) */
-        var _pfCityArr = Array.from(_pfCities);
-        for (var _pfci = 0; _pfci < _pfCityArr.length; _pfci++) {
-          try { await fetchCategoryFeeds(env, 'city', day, _pfCityArr[_pfci]); } catch (_e) {}
-        }
-        report.newsPrefetchMs = Date.now() - _pfStart;
-        report.newsPrefetchIndustries = _pfIndArr.length;
-        report.newsPrefetchCities = _pfCityArr.length;
-
         /* Weekly email jobs */
         for (var _wi = 0; _wi < _allFirms.length; _wi++) {
           await env.CRON_QUEUE.send({ type: 'weekly', firmCode: _allFirms[_wi].firmCode, day: day, slot: _devSlot });
@@ -16281,25 +16254,6 @@ export default {
 
     /* Collect all active firms (prod uses market:ctx: prefix) */
     var _allProdFirms = await _collectActiveFirms(env, 'market:ctx:');
-
-    /* Pre-fetch shared news feeds so each firm's prep hits cache */
-    var _prodPfInd = new Set();
-    var _prodPfCity = new Set();
-    for (var _ppfi = 0; _ppfi < _allProdFirms.length; _ppfi++) {
-      try { _prodPfInd.add(await resolveIndustryForFirm(env, _allProdFirms[_ppfi].firmCode)); } catch (_e) {}
-      try { var _ppfCtx = await getMarketContext(env, _allProdFirms[_ppfi].firmCode); if (_ppfCtx && _ppfCtx.city) _prodPfCity.add(_ppfCtx.city); } catch (_e) {}
-    }
-    var _prodPfIndArr = Array.from(_prodPfInd);
-    for (var _ppfii = 0; _ppfii < _prodPfIndArr.length; _ppfii++) {
-      try { await fetchIndustryFeeds(env, _prodPfIndArr[_ppfii], day); } catch (_e) {}
-    }
-    var _prodPfCityArr = Array.from(_prodPfCity);
-    for (var _ppfci = 0; _ppfci < _prodPfCityArr.length; _ppfci++) {
-      try { await fetchCategoryFeeds(env, 'city', day, _prodPfCityArr[_ppfci]); } catch (_e) {}
-    }
-    report.newsPrefetchMs = Date.now() - _prodT0;
-    report.newsPrefetchIndustries = _prodPfIndArr.length;
-    report.newsPrefetchCities = _prodPfCityArr.length;
 
     /* PREPARE phase */
     var _prodPrepReport = { processed: 0, skipped: 0, errors: 0, remaining: 0 };
