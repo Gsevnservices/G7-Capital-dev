@@ -77,7 +77,7 @@ binding = "DB"
 database_name = "g7-scout-dev"
 database_id = "2fa58257-43cb-4d7b-b69c-24743e857439"
 
-# Dev Queue — cron enqueues one job per firm; consumer processes one at a time
+# Dev Queue — cron enqueues one job per firm; consumer runs up to 5 in parallel
 [[env.dev.queues.producers]]
 queue = "g7-cron-dev"
 binding = "CRON_QUEUE"
@@ -88,3 +88,4 @@ max_retries = 3
 dead_letter_queue = "g7-cron-dev-dlq"
 max_batch_size = 1
 max_batch_timeout = 0
+max_concurrency = 5

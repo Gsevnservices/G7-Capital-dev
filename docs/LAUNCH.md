@@ -121,6 +121,7 @@ max_retries = 3
 dead_letter_queue = "g7-cron-prod-dlq"
 max_batch_size = 1
 max_batch_timeout = 0
+max_concurrency = 5
 ```
 
 ### How it works
