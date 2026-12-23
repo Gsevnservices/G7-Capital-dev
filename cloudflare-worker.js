@@ -10589,24 +10589,6 @@ export default {
       /* ── Queue mode: enqueue jobs and return immediately ── */
       var _hasFirmsFilter = Array.isArray(body.firms) && body.firms.length > 0;
       if (simUseQueue && env.CRON_QUEUE) {
-        /* Pre-fetch shared news feeds so concurrent queue consumers hit cache */
-        if (simPhase === 'prepare' || simPhase === 'both') {
-          var _simPfInd = new Set();
-          var _simPfCity = new Set();
-          for (var _spfi = 0; _spfi < simFirms.length; _spfi++) {
-            try { _simPfInd.add(await resolveIndustryForFirm(env, simFirms[_spfi].firmCode)); } catch (_e) {}
-            try { var _spfCtx = await getMarketContext(env, simFirms[_spfi].firmCode); if (_spfCtx && _spfCtx.city) _simPfCity.add(_spfCtx.city); } catch (_e) {}
-          }
-          var _simPfIndArr = Array.from(_simPfInd);
-          for (var _spfii = 0; _spfii < _simPfIndArr.length; _spfii++) {
-            try { await fetchIndustryFeeds(env, _simPfIndArr[_spfii], simDay); } catch (_e) {}
-          }
-          var _simPfCityArr = Array.from(_simPfCity);
-          for (var _spfci = 0; _spfci < _simPfCityArr.length; _spfci++) {
-            try { await fetchCategoryFeeds(env, 'city', simDay, _simPfCityArr[_spfci]); } catch (_e) {}
-          }
-          simReport.newsPrefetch = { industries: _simPfIndArr.length, cities: _simPfCityArr.length };
-        }
         var _simEnq = { prepare: 0, send: 0 };
         if (simPhase === 'prepare' || simPhase === 'both') {
           var _sqPrep = _hasFirmsFilter ? simFirms : simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
@@ -15925,34 +15907,6 @@ export default {
       var _enqueued = { prepare: 0, send: 0, weekly: 0, catchup: 0 };
 
       if (env.CRON_QUEUE) {
-        /* ── Pre-fetch shared news feeds so queue consumers hit cache ── */
-        var _pfStart = Date.now();
-        var _pfIndustries = new Set();
-        var _pfCities = new Set();
-        for (var _pfi = 0; _pfi < _allFirms.length; _pfi++) {
-          try {
-            var _pfInd = await resolveIndustryForFirm(env, _allFirms[_pfi].firmCode);
-            _pfIndustries.add(_pfInd);
-          } catch (_e) {}
-          try {
-            var _pfCtx = await getMarketContext(env, _allFirms[_pfi].firmCode);
-            if (_pfCtx && _pfCtx.city) _pfCities.add(_pfCtx.city);
-          } catch (_e) {}
-        }
-        /* Fetch industry feeds (cached by industry+day) */
-        var _pfIndArr = Array.from(_pfIndustries);
-        for (var _pfii = 0; _pfii < _pfIndArr.length; _pfii++) {
-          try { await fetchIndustryFeeds(env, _pfIndArr[_pfii], day); } catch (_e) {}
-        }
-        /* Fetch city feeds (cached by city+day) */
-        var _pfCityArr = Array.from(_pfCities);
-        for (var _pfci = 0; _pfci < _pfCityArr.length; _pfci++) {
-          try { await fetchCategoryFeeds(env, 'city', day, _pfCityArr[_pfci]); } catch (_e) {}
-        }
-        report.newsPrefetchMs = Date.now() - _pfStart;
-        report.newsPrefetchIndustries = _pfIndArr.length;
-        report.newsPrefetchCities = _pfCityArr.length;
-
         /* Weekly email jobs */
         for (var _wi = 0; _wi < _allFirms.length; _wi++) {
           await env.CRON_QUEUE.send({ type: 'weekly', firmCode: _allFirms[_wi].firmCode, day: day, slot: _devSlot });
@@ -16281,25 +16235,6 @@ export default {
 
     /* Collect all active firms (prod uses market:ctx: prefix) */
     var _allProdFirms = await _collectActiveFirms(env, 'market:ctx:');
-
-    /* Pre-fetch shared news feeds so each firm's prep hits cache */
-    var _prodPfInd = new Set();
-    var _prodPfCity = new Set();
-    for (var _ppfi = 0; _ppfi < _allProdFirms.length; _ppfi++) {
-      try { _prodPfInd.add(await resolveIndustryForFirm(env, _allProdFirms[_ppfi].firmCode)); } catch (_e) {}
-      try { var _ppfCtx = await getMarketContext(env, _allProdFirms[_ppfi].firmCode); if (_ppfCtx && _ppfCtx.city) _prodPfCity.add(_ppfCtx.city); } catch (_e) {}
-    }
-    var _prodPfIndArr = Array.from(_prodPfInd);
-    for (var _ppfii = 0; _ppfii < _prodPfIndArr.length; _ppfii++) {
-      try { await fetchIndustryFeeds(env, _prodPfIndArr[_ppfii], day); } catch (_e) {}
-    }
-    var _prodPfCityArr = Array.from(_prodPfCity);
-    for (var _ppfci = 0; _ppfci < _prodPfCityArr.length; _ppfci++) {
-      try { await fetchCategoryFeeds(env, 'city', day, _prodPfCityArr[_ppfci]); } catch (_e) {}
-    }
-    report.newsPrefetchMs = Date.now() - _prodT0;
-    report.newsPrefetchIndustries = _prodPfIndArr.length;
-    report.newsPrefetchCities = _prodPfCityArr.length;
 
     /* PREPARE phase */
     var _prodPrepReport = { processed: 0, skipped: 0, errors: 0, remaining: 0 };
