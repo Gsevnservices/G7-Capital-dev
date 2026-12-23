@@ -1,6 +1,6 @@
 # G7 Scout — Production Launch Runbook
 
-**Last updated: 15 December 2026**
+**Last updated: 24 December 2026**
 
 ---
 
@@ -19,7 +19,7 @@
 
 ## 1. Create the prod D1 database
 
-Prod currently has **no D1 binding**. All 12 tables (customers, billing, leads, etc.) must be created.
+Prod currently has **no D1 binding**. All 18 tables (customers, billing, leads, etc.) must be created.
 
 ```bash
 source .env.local && npx wrangler d1 create g7-scout-prod
@@ -34,13 +34,13 @@ database_name = "g7-scout-prod"
 database_id = "<paste-id-here>"
 ```
 
-## 2. Run all migrations (0001-0011)
+## 2. Run all migrations (0001-0015)
 
 ```bash
 source .env.local && npx wrangler d1 migrations apply g7-scout-prod --remote
 ```
 
-This runs all 12 migrations in order:
+This runs all 15 migrations in order:
 
 | Migration | Creates |
 |-----------|---------|
@@ -56,13 +56,16 @@ This runs all 12 migrations in order:
 | 0010_billing_refund_id.sql | Adds `razorpay_refund_id` to `billing` |
 | 0011_signups.sql | `signups` |
 | 0012_cron_kv_to_d1.sql | `cron_reports`, `email_log`, `cost_daily` |
+| 0013_lead_runs.sql | `lead_runs` (D1 dedup lock for daily lead generation) |
+| 0014_search_log.sql | `search_log` + indexes (tracks Places searches to avoid repeats) |
+| 0015_cost_opus.sql | Adds `opus` column to `cost_daily` |
 
 Verify:
 ```bash
 source .env.local && npx wrangler d1 execute g7-scout-prod --remote --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
 ```
 
-Expected: 15 tables + `d1_migrations`.
+Expected: 18 tables + `d1_migrations`.
 
 ## 3. Set prod secrets
 
@@ -202,37 +205,41 @@ Then set up GitHub Pages for `gsevnservices.in` custom domain in the repo settin
 
 ## 11. Post-deploy checks
 
-### Dev-only routes return 403/404
+### Every /admin/* route returns 403 or 404 on prod
+
+All 12 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
 
 ```bash
-# These should all fail in prod:
-curl -s https://g7-proxy.gsevnservices.workers.dev/admin/test-session \
-  -X POST -H 'Content-Type: application/json' \
-  -d '{"adminPassword":"test"}' | jq .error
-# Expected: "dev only" or "Forbidden"
+PROD=https://g7-proxy.gsevnservices.workers.dev
+BODY='{"adminPassword":"test"}'
 
-curl -s https://g7-proxy.gsevnservices.workers.dev/admin/leads/dry-run \
-  -X POST -H 'Content-Type: application/json' \
-  -d '{"adminPassword":"test"}' | jq .error
-# Expected: "dev only"
+# 1. /admin/test-session — creates test auth sessions
+curl -s $PROD/admin/test-session -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 2. /admin/test-create-from-pending — creates firm from pending signup
+curl -s $PROD/admin/test-create-from-pending -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 3. /admin/test-welcome-email — sends test welcome email
+curl -s $PROD/admin/test-welcome-email -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 4. /admin/test-free-nudge — sends test free-tier nudge
+curl -s $PROD/admin/test-free-nudge -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 5. /admin/test-webhook — simulates billing webhook
+curl -s $PROD/admin/test-webhook -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 6. /admin/leads/dry-run — dry-run lead generation
+curl -s $PROD/admin/leads/dry-run -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 7. /admin/d1 — arbitrary D1 SELECT queries
+curl -s $PROD/admin/d1 -X POST -H 'Content-Type: application/json' -d '{"adminPassword":"test","query":"SELECT 1"}' | jq .error
+# 8. /admin/rebuild-profile — re-derives lead profile
+curl -s $PROD/admin/rebuild-profile -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 9. /admin/firms/soft-delete — deletes firms
+curl -s $PROD/admin/firms/soft-delete -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 10. /admin/firms/restore — restores soft-deleted firms
+curl -s $PROD/admin/firms/restore -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 11. /admin/cron/simulate — runs cron pipeline on demand
+curl -s $PROD/admin/cron/simulate -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 12. /admin/cron/report — reads per-firm cron reports
+curl -s $PROD/admin/cron/report -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 
-curl -s https://g7-proxy.gsevnservices.workers.dev/admin/test-webhook \
-  -X POST -H 'Content-Type: application/json' \
-  -d '{"adminPassword":"test"}' | jq .error
-# Expected: "dev only"
-
-curl -s https://g7-proxy.gsevnservices.workers.dev/admin/firms/soft-delete \
-  -X POST -H 'Content-Type: application/json' \
-  -d '{"adminPassword":"test"}' | jq .error
-# Expected: "dev only"
-
-curl -s https://g7-proxy.gsevnservices.workers.dev/admin/d1 \
-  -X POST -H 'Content-Type: application/json' \
-  -d '{"adminPassword":"test","query":"SELECT 1"}' | jq .error
-# Expected: "dev only"
-
-# All /admin/* routes must return 403 or 404 on prod.
-# If any route returns 200 or leaks data, it is a critical security issue.
+# Every response must be "dev only" or "Forbidden" or 404.
+# If ANY route returns 200 or leaks data, it is a CRITICAL security issue.
 ```
 
 ### /billing/status works
@@ -336,6 +343,14 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 - **Cloudflare Queues for cron.** Cron handler now enqueues one job per firm per step onto a Cloudflare Queue (`CRON_QUEUE`). Queue consumer processes one firm per message with max 3 retries and a dead-letter queue. Eliminates subrequest-limit failures at scale. Falls back to inline processing if queue binding is absent.
 - **Lead cap enforcement at D1 save point.** Exactly 5 leads per firm per IST day, max 3 per group. Enforced by counting existing D1 rows before each insert — works across re-runs, generate calls, and cron. `_balancePick` Pass 4 (relaxCap) removed.
 - **Quick-analyse group prompt tightened.** Groups must be places where people who would pay for the firm's service can be found. Service vs B2B distinction added. Example: for a dental clinic, groups are "parents at schools" (they need dental care) not "wedding venues" (they don't).
+
+**Fixed (24 Dec 2026):**
+- **Distance filtering.** Every lead candidate must be within the profile's `customerTravelKm` of the home coordinates. Neighbouring locality searches use a reduced search radius (`max(1, travelKm - distToLocality)`). Candidates beyond the limit are dropped and logged. `distFromHome` is saved on every lead's D1 record.
+- **Pool distance filter.** `writePool()` now skips candidates beyond travel distance from home, preventing out-of-range entries from accumulating in the lead pool.
+- **Queue consumer concurrency.** `max_concurrency = 10` set in wrangler.toml. Without it, Cloudflare autoscale was conservative with small batches — firms processed nearly sequentially. At 10 concurrent consumers, 500 firms fit in the 90-min prep window.
+- **News prefetch removed.** Cron/simulate no longer pre-fetches industry and city feeds before enqueuing. With parallel queue consumers, feeds are cached in KV by the first consumer per industry — subsequent consumers hit cache. The sequential prefetch added latency for negligible benefit.
+- **`/admin/cron/simulate` firms filter.** `firms` array in the request body targets specific firms, bypassing slot matching. Dev-only.
+- **Prod merge.** Aria subpage (commit 8abc889) merged into local main — clean merge, no conflicts.
 
 ---
 

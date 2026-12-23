@@ -5833,12 +5833,19 @@ async function readPool(env, firmCode) {
   } catch (e) { return []; }
 }
 
-/* Write new candidates to pool (ignore duplicates via ON CONFLICT) */
-async function writePool(env, firmCode, candidates) {
+/* Write new candidates to pool (ignore duplicates via ON CONFLICT).
+   opts.homeLat/homeLng/travelKm: skip candidates beyond travel distance from home. */
+async function writePool(env, firmCode, candidates, opts) {
   if (!env.DB || candidates.length === 0) return;
+  var _hLat = opts && opts.homeLat, _hLng = opts && opts.homeLng, _tk = opts && opts.travelKm;
   for (var i = 0; i < candidates.length; i++) {
     var c = candidates[i];
     if (!c.placeId) continue;
+    /* Skip candidates beyond travel distance from home */
+    if (_hLat && _hLng && _tk && c.lat && c.lng) {
+      var _pd = haversineKm(_hLat, _hLng, c.lat, c.lng);
+      if (_pd > _tk) continue;
+    }
     var facts = JSON.stringify({
       name: c.name, primaryType: c.primaryType || '', types: (c.types || []).slice(0, 8),
       lat: c.lat, lng: c.lng, rating: c.rating, ratingCount: c.reviews,
@@ -6869,6 +6876,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     if (localities[_hi].isHome) { _homeLoc = localities[_hi]; break; }
   }
   if (!_homeLoc && localities.length > 0) _homeLoc = localities[0];
+  var _poolOpts = (_homeLoc && _homeLoc.lat && _homeLoc.lng) ? { homeLat: _homeLoc.lat, homeLng: _homeLoc.lng, travelKm: travelKm } : {};
   var _distDropLog = []; /* Track candidates dropped for distance */
 
   /* ── STEP 1: Use leftover places from lead_pool ── */
@@ -7034,7 +7042,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         var _qNew = _qFiltered.candidates.length;
         await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, _qNew, _qResults.length);
         _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, newIds: _qNew, total: _qResults.length });
-        if (!dryRun && _qNew > 0) await writePool(env, firmCode, _qFiltered.candidates);
+        if (!dryRun && _qNew > 0) await writePool(env, firmCode, _qFiltered.candidates, _poolOpts);
         pool = pool.concat(_qFiltered.candidates);
       } catch (_qErr) {
         _v2TextSearches++;
@@ -7473,6 +7481,17 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var droppedByFit = 0;
 
   var radiusM = (profileJson.radiusKm || 3) * 1000;
+  /* Home coords for pool distance filter */
+  var _v1TravelKm = (profileJson._areas && profileJson._areas.customerTravelKm) || profileJson.radiusKm || 5;
+  var _v1HomeLoc = null;
+  var _v1Locs = (profileJson._areas && profileJson._areas.localities) || [];
+  for (var _v1hi = 0; _v1hi < _v1Locs.length; _v1hi++) { if (_v1Locs[_v1hi].isHome) { _v1HomeLoc = _v1Locs[_v1hi]; break; } }
+  if (!_v1HomeLoc && _v1Locs.length > 0) _v1HomeLoc = _v1Locs[0];
+  if (!_v1HomeLoc && profileJson.areaCoords) {
+    var _v1AK = Object.keys(profileJson.areaCoords);
+    if (_v1AK.length > 0) { var _v1c = profileJson.areaCoords[_v1AK[0]]; _v1HomeLoc = { lat: _v1c.lat, lng: _v1c.lng }; }
+  }
+  var _v1PoolOpts = (_v1HomeLoc && _v1HomeLoc.lat && _v1HomeLoc.lng) ? { homeLat: _v1HomeLoc.lat, homeLng: _v1HomeLoc.lng, travelKm: _v1TravelKm } : {};
   var _rotKey = 'scout:rotate:' + firmCode;
   var _rotPri = await env.G7_KV.get(_rotKey, 'json');
   var groupIdx = dayOfYear % enabledGroups.length;
@@ -7551,7 +7570,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       var fRes = await filterPlacesCandidates(env, firmCode, res, profileJson, ownCategory);
       droppedByType += fRes.droppedByType;
       if (fRes.drops) allDrops = allDrops.concat(fRes.drops);
-      if (!dryRun) await writePool(env, firmCode, fRes.candidates);
+      if (!dryRun) await writePool(env, firmCode, fRes.candidates, _v1PoolOpts);
       pool = pool.concat(fRes.candidates);
       if (textSearchCalls > 1) shortfallReasons.push('extra_search:' + g.name);
       /* Track exhausted groups: 0 new candidates means this group is dry in home area */
@@ -7585,7 +7604,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
             var _nbFilt = await filterPlacesCandidates(env, firmCode, _nbRes, profileJson, ownCategory);
             droppedByType += _nbFilt.droppedByType;
             if (_nbFilt.drops) allDrops = allDrops.concat(_nbFilt.drops);
-            if (!dryRun) await writePool(env, firmCode, _nbFilt.candidates);
+            if (!dryRun) await writePool(env, firmCode, _nbFilt.candidates, _v1PoolOpts);
             pool = pool.concat(_nbFilt.candidates);
             if (_nbFilt.candidates.length > 0) {
               _nbFound = true;
@@ -7823,7 +7842,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         var _expFilt = await filterPlacesCandidates(env, firmCode, _expRes, profileJson, ownCategory);
         droppedByType += _expFilt.droppedByType;
         if (_expFilt.drops) allDrops = allDrops.concat(_expFilt.drops);
-        if (!dryRun) await writePool(env, firmCode, _expFilt.candidates);
+        if (!dryRun) await writePool(env, firmCode, _expFilt.candidates, _v1PoolOpts);
         pool = pool.concat(_expFilt.candidates);
         _dedupeAndEnrich();
         var _expNew = pool.filter(function(p) {
