@@ -9363,7 +9363,7 @@ async function _collectActiveFirms(env, prefix) {
     for (var k of pg.keys) {
       if (k.name.indexOf(':src:') !== -1) continue;
       var fc = k.name.slice(prefix.length);
-      if (!fc) continue;
+      if (!fc || fc.length < 3) continue;
       var u = await env.G7_KV.get('auth:users:' + fc, 'json');
       if (u && u.deleted_at) continue;
       var active = await isBillingActive(env, fc);
@@ -13340,8 +13340,8 @@ export default {
       var _glBody;
       try { _glBody = await request.json(); } catch (e) { return jsonResponse({ error: 'bad_json' }, 400); }
       if (!_glBody.adminPassword || _glBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
-      var _glFirm = _glBody.firmCode;
-      if (!_glFirm) return jsonResponse({ error: 'firmCode required' }, 400);
+      var _glFirm = String(_glBody.firmCode || '').toUpperCase().trim();
+      if (!_glFirm || _glFirm.length < 3) return jsonResponse({ error: 'firmCode required (min 3 chars)' }, 400);
 
       var _glDay = (_glBody.day && /^\d{4}-\d{2}-\d{2}$/.test(String(_glBody.day)))
         ? String(_glBody.day)
@@ -15814,10 +15814,16 @@ export default {
       try { _rptBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
       if (!_rptBody.adminPassword || _rptBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
 
+      /* Optional firms filter: { "firms": ["NTC443","SWT530"] } — scopes all 5 jobs to those firms only */
+      var _rptFirmsFilter = null;
+      if (Array.isArray(_rptBody.firms) && _rptBody.firms.length) {
+        _rptFirmsFilter = new Set(_rptBody.firms.map(function(f) { return String(f).toUpperCase().trim(); }));
+      }
+
       var _rptIst = new Date(Date.now() + 5.5 * 3600000);
       var _rptDay = _rptIst.toISOString().slice(0, 10);
       var _rptSlot = String(_rptIst.getHours()).padStart(2, '0') + ':' + (_rptIst.getMinutes() < 30 ? '00' : '30');
-      var _rptResult = { day: _rptDay, slot: _rptSlot };
+      var _rptResult = { day: _rptDay, slot: _rptSlot, firms: _rptFirmsFilter ? Array.from(_rptFirmsFilter) : 'all' };
       var _rptT0 = Date.now();
 
       /* 1. B6 shared feed pre-generation */
@@ -15832,7 +15838,8 @@ export default {
           for (var _rptK of _rptPg.keys) {
             if (_rptK.name.indexOf(':src:') !== -1) continue;
             var _rptFc = _rptK.name.slice('scout:leadprofile:'.length);
-            if (!_rptFc) continue;
+            if (!_rptFc || _rptFc.length < 3) continue;
+            if (_rptFirmsFilter && !_rptFirmsFilter.has(_rptFc)) continue;
             var _rptU = await env.G7_KV.get('auth:users:' + _rptFc, 'json') || {};
             if (_rptU.deleted_at) continue;
             var _rptPrefs;
@@ -15884,16 +15891,20 @@ export default {
       if (env.DB) {
         var _rptExpCutoff = new Date(Date.now() + 5.5 * 3600000 - 7 * 86400000).toISOString().slice(0, 10);
         try {
+          /* When firms filter is set, scope expiry to those firms only */
+          var _rptExpFirmClause = _rptFirmsFilter
+            ? " AND firm_code IN ('" + Array.from(_rptFirmsFilter).join("','") + "')"
+            : '';
           var _rptExp1 = await env.DB.prepare(
             "UPDATE customers SET stage = 'expired', updated_at = datetime('now') " +
             "WHERE source = 'places' AND stage = 'found' AND deleted_at IS NULL " +
-            "AND json_extract(data, '$.lead_day') < ? AND json_extract(data, '$.lead_day') IS NOT NULL"
+            "AND json_extract(data, '$.lead_day') < ? AND json_extract(data, '$.lead_day') IS NOT NULL" + _rptExpFirmClause
           ).bind(_rptExpCutoff).run();
           _rptExpireCount += (_rptExp1 && _rptExp1.meta) ? _rptExp1.meta.changes : 0;
           var _rptExp2 = await env.DB.prepare(
             "UPDATE customers SET stage = 'expired', updated_at = datetime('now') " +
             "WHERE source = 'places' AND stage = 'found' AND deleted_at IS NULL " +
-            "AND json_extract(data, '$.lead_day') IS NULL AND created_at < ?"
+            "AND json_extract(data, '$.lead_day') IS NULL AND created_at < ?" + _rptExpFirmClause
           ).bind(_rptExpCutoff).run();
           _rptExpireCount += (_rptExp2 && _rptExp2.meta) ? _rptExp2.meta.changes : 0;
         } catch (e) { _rptExpErr = String(e.message || e).slice(0, 200); }
@@ -15910,7 +15921,8 @@ export default {
           for (var _rptCk of _rptCrePage.keys) {
             if (_rptCk.name.indexOf(':src:') !== -1) continue;
             var _rptCFirm = _rptCk.name.slice('scout:leadprofile:'.length);
-            if (!_rptCFirm) continue;
+            if (!_rptCFirm || _rptCFirm.length < 3) continue;
+            if (_rptFirmsFilter && !_rptFirmsFilter.has(_rptCFirm)) continue;
             var _rptCCost = newCostAccum();
             var _rptCt0 = Date.now();
             try {
@@ -15937,7 +15949,8 @@ export default {
           for (var _rptRk of _rptRnkPage.keys) {
             if (_rptRk.name.indexOf(':src:') !== -1) continue;
             var _rptRFirm = _rptRk.name.slice('scout:leadprofile:'.length);
-            if (!_rptRFirm) continue;
+            if (!_rptRFirm || _rptRFirm.length < 3) continue;
+            if (_rptFirmsFilter && !_rptFirmsFilter.has(_rptRFirm)) continue;
             var _rptRProfile = await env.G7_KV.get(_rptRk.name, 'json');
             if (!_rptRProfile || !_rptRProfile.ownPlaceId || !_rptRProfile.keySearches || _rptRProfile.keySearches.length === 0) {
               _rptRnkReport.push({ firm: _rptRFirm, status: 'skipped_no_rank_data' });
@@ -15972,9 +15985,12 @@ export default {
       if (env.DB) {
         var _rptErrDay = new Date(_rptIst.getTime() - 86400000).toISOString().slice(0, 10);
         try {
+          var _rptErrFirmClause = _rptFirmsFilter
+            ? " AND firm_code IN ('" + Array.from(_rptFirmsFilter).join("','") + "')"
+            : '';
           var _rptErrRows = await env.DB.prepare(
             "SELECT source, route, firm_code, kind, message, count, first_at, last_at " +
-            "FROM errors WHERE day = ? ORDER BY count DESC LIMIT 50"
+            "FROM errors WHERE day = ?" + _rptErrFirmClause + " ORDER BY count DESC LIMIT 50"
           ).bind(_rptErrDay).all();
           _rptErrResult.day = _rptErrDay;
           _rptErrResult.errors = (_rptErrRows && _rptErrRows.results) || [];
@@ -15995,7 +16011,7 @@ export default {
       try { _rpBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
       if (!_rpBody.adminPassword || _rpBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
       var _rpFirm = String(_rpBody.firmCode || '').toUpperCase().trim();
-      if (!_rpFirm) return jsonResponse({ error: 'firmCode is required' }, 400);
+      if (!_rpFirm || _rpFirm.length < 3) return jsonResponse({ error: 'firmCode is required (min 3 chars)' }, 400);
       var _rpProfile = await getLeadProfile(env, _rpFirm);
       if (!_rpProfile) return jsonResponse({ error: 'no_profile', detail: 'No lead profile found for ' + _rpFirm }, 404);
       var _rpCost = newCostAccum();
