@@ -36,6 +36,9 @@ id = "df5fd3fe75ef4e619c861237df4fc83b"
 [vars]
 WORKER_URL = "https://g7-proxy.gsevnservices.workers.dev"
 SITE_URL = "https://gsevnservices.in"
+RAZORPAY_PLAN_MONTHLY = "plan_UFtjID2pLF9UGm"
+CRON_BUDGET_MS = "600000"
+COST_CAP_FIRM = "0.25"
 
 # Cron: every 30 min — the worker itself decides whether it's 6 AM IST
 [triggers]

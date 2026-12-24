@@ -1,6 +1,6 @@
 # G7 Scout — Production Launch Runbook
 
-**Last updated: 24 December 2026**
+**Last updated: 25 December 2026**
 
 ---
 
@@ -91,14 +91,16 @@ Already in `wrangler.toml` top-level `[vars]`:
 
 | Variable | Value | Notes |
 |----------|-------|-------|
-| `WORKER_URL` | `https://g7-proxy.gsevnservices.workers.dev` | Already set |
-| `SITE_URL` | `https://gsevnservices.in` | Already set |
+| `WORKER_URL` | `https://g7-proxy.gsevnservices.workers.dev` | Worker URL |
+| `SITE_URL` | `https://gsevnservices.in` | Site URL |
+| `RAZORPAY_PLAN_MONTHLY` | `plan_UFtjID2pLF9UGm` | Razorpay live monthly plan ID. `/billing/start` reads this first, KV `billing:plan:monthly` as fallback. |
+| `CRON_BUDGET_MS` | `600000` | 10-minute wall-time budget for inline cron fallback |
+| `COST_CAP_FIRM` | `0.25` | Max API cost per firm per IST day ($). One-time Opus intelligence run (signup/activation) is excluded — it uses separate cost buckets (`day:activation`, `day:signup`). |
 
 **Not set (intentional):** `ENVIRONMENT` is undefined in prod. This gates dev-only routes (they return 403/404 when `ENVIRONMENT !== 'dev'`).
 
-Dashboard-managed vars (set via Cloudflare dashboard after first deploy):
-- `COST_CAP_FIRM` (default: `0.50`)
-- `COST_CAP_SHARED` (default: `0.30`)
+**Defaults in code (not in wrangler.toml):**
+- `COST_CAP_SHARED` defaults to `$0.30` — covers shared news feed generation (industry + category feeds, generated once per industry/city per day, cached in KV). Charged to the `SHARED` cost bucket.
 
 ## 5. Prod Cloudflare Queues
 
@@ -151,7 +153,9 @@ Already configured in `wrangler.toml` top-level:
 crons = ["*/30 * * * *"]
 ```
 
-Prod runs the **full cron schedule** (news, digest, creators, rank, expire, error digest + leads + emails). Dev runs email-only because `ENVIRONMENT === 'dev'` skips the rest.
+Cron uses a **unified path**: `scheduled()` enqueues jobs to the queue whenever `env.CRON_QUEUE` is bound, regardless of `ENVIRONMENT`. Falls back to inline sequential processing only when the queue binding is absent.
+
+Both dev and prod run the same queue-based pipeline (prepare, send, weekly, catchup). Prod additionally runs: B6 shared feed pre-generation, lead expiry, local creators, rank check, and error digest — these are gated on `ENVIRONMENT !== 'dev'`.
 
 No action needed — cron is restored automatically on deploy.
 
@@ -207,7 +211,7 @@ Then set up GitHub Pages for `gsevnservices.in` custom domain in the repo settin
 
 ### Every /admin/* route returns 403 or 404 on prod
 
-All 12 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
+All 13 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
 
 ```bash
 PROD=https://g7-proxy.gsevnservices.workers.dev
@@ -237,6 +241,8 @@ curl -s $PROD/admin/firms/restore -X POST -H 'Content-Type: application/json' -d
 curl -s $PROD/admin/cron/simulate -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 # 12. /admin/cron/report — reads per-firm cron reports
 curl -s $PROD/admin/cron/report -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 13. /admin/billing/create-plan — creates Razorpay monthly plan
+curl -s $PROD/admin/billing/create-plan -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 
 # Every response must be "dev only" or "Forbidden" or 404.
 # If ANY route returns 200 or leaks data, it is a CRITICAL security issue.
@@ -249,6 +255,14 @@ curl -s $PROD/admin/cron/report -X POST -H 'Content-Type: application/json' -d "
 curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 # Expected: { "error": "unauthorized" }
 ```
+
+### Razorpay webhook URL
+
+Set in Razorpay Dashboard → Settings → Webhooks:
+```
+https://g7-proxy.gsevnservices.workers.dev/billing/webhook
+```
+Events to subscribe: `subscription.activated`, `subscription.charged`, `subscription.cancelled`, `subscription.paused`, `subscription.resumed`, `subscription.halted`, `payment.captured` (yearly), `refund.processed`.
 
 ### Live payment + refund
 
@@ -270,9 +284,10 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 | `SITE_URL` | `https://gsevnservices.in` | `https://gsevnservices.github.io/G7-Capital-dev` |
 | `WORKER_URL` | `https://g7-proxy.gsevnservices.workers.dev` | `https://g7-proxy-dev.gsevnservices.workers.dev` |
 | `ENVIRONMENT` | undefined | `"dev"` |
-| Cron scope | Full (news, digest, leads, emails, rank, expire) | Email-only (leads + morning + weekly) |
+| Cron pipeline | Queue + shared feeds + expire/creators/rank/error-digest | Queue + email pipeline only |
 | Razorpay keys | Live (`rzp_live_*`) | Test (`rzp_test_*`) |
-| Dev-only admin routes | Return 403/404 | Active |
+| Dev-only admin routes (13) | Return 403/404 | Active |
+| Prod admin routes (3) | `/admin/billing/activate`, `/admin/billing/expire`, `/admin/billing/list` | Active |
 
 ## Code that still assumes dev
 
@@ -351,6 +366,15 @@ curl -s https://g7-proxy.gsevnservices.workers.dev/billing/status | jq .
 - **News prefetch removed.** Cron/simulate no longer pre-fetches industry and city feeds before enqueuing. With parallel queue consumers, feeds are cached in KV by the first consumer per industry — subsequent consumers hit cache. The sequential prefetch added latency for negligible benefit.
 - **`/admin/cron/simulate` firms filter.** `firms` array in the request body targets specific firms, bypassing slot matching. Dev-only.
 - **Prod merge.** Aria subpage (commit 8abc889) merged into local main — clean merge, no conflicts.
+
+**Fixed (25 Dec 2026):**
+- **Unified cron path.** `scheduled()` now enqueues jobs to the queue whenever `env.CRON_QUEUE` is bound, regardless of `ENVIRONMENT`. Inline sequential processing is a fallback only when the queue binding is absent. Dev and prod share the same pipeline code (prepare, send, weekly, catchup). Prod-only blocks (B6 shared feeds, lead expiry, creators, rank, error digest) remain gated on `ENVIRONMENT !== 'dev'`.
+- **Plan ID from env var.** `/billing/start` and billing cancel/resubscribe now read `env.RAZORPAY_PLAN_MONTHLY` first, with KV key `billing:plan:monthly` as fallback. Prod `[vars]` in wrangler.toml: `RAZORPAY_PLAN_MONTHLY = "plan_UFtjID2pLF9UGm"`.
+- **Prod vars in wrangler.toml.** `CRON_BUDGET_MS = "600000"`, `COST_CAP_FIRM = "0.25"`. `COST_CAP_SHARED` defaults to `$0.30` in code (shared news generation).
+- **Opus cost excluded from daily cap.** The one-time intelligence run (signup/activation) flushes cost to separate day buckets (`day:activation`, `day:signup`), not the plain `day` used by `budgetCheck`. No code change needed — already the case.
+- **`/admin/billing/create-plan` dev-gated.** Route now returns 403 when `ENVIRONMENT !== 'dev'`. Total dev-only admin routes: 13.
+- **Admin routes kept for prod:** `/admin/billing/activate` (manual billing activation for support), `/admin/billing/expire` (manual billing expiry), `/admin/billing/list` (billing overview). All require `ADMIN_PASSWORD`.
+- **`scout/about.html` added.** Two paragraphs: what Scout does, operated by G7 Capital, Bengaluru. Linked from footer of all scout policy pages.
 
 ---
 
