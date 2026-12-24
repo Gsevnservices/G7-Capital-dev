@@ -639,6 +639,34 @@ async function sharedBudgetCheck(env, day) {
   return { ok: true, spent: spent };
 }
 
+/* ── Admin rate limiting — block IP after 5 wrong passwords in 15 min ───── */
+function _adminGetIp(request) {
+  return request.headers.get('cf-connecting-ip') || request.headers.get('x-forwarded-for') || '0.0.0.0';
+}
+
+async function _adminIsBlocked(env, ip) {
+  return !!(await env.G7_KV.get('admin:block:' + ip));
+}
+
+async function _adminRecordFail(env, ip) {
+  var failKey = 'admin:fails:' + ip;
+  var fails = [];
+  try { fails = JSON.parse(await env.G7_KV.get(failKey) || '[]'); } catch (e) { fails = []; }
+  var cutoff = Date.now() - 15 * 60000;
+  fails = fails.filter(function(t) { return t > cutoff; });
+  fails.push(Date.now());
+  await kvPut(env, failKey, JSON.stringify(fails), { expirationTtl: 3600 });
+  if (fails.length >= 5) {
+    await kvPut(env, 'admin:block:' + ip, '1', { expirationTtl: 3600 });
+  }
+}
+
+/* Returns a 403 response and schedules fail recording via ctx.waitUntil. */
+function _adminFailResponse(env, ctx, ip, msg) {
+  ctx.waitUntil(_adminRecordFail(env, ip));
+  return jsonResponse({ error: msg || 'Forbidden' }, 403);
+}
+
 /* Send budget/limit email — ONE per firm per IST day.
    capType is the firm code or "SHARED". */
 async function sendBudgetEmail(env, day, firmCode, spent, cap) {
@@ -5584,7 +5612,11 @@ async function generateLeadMessages(env, leads, profile, businessContext, lang, 
   var senderLine = (bizName || 'a local business') + (ownerType ? ' (' + ownerType + ')' : '') + (city ? ' in ' + city : '');
 
   var leadDescs = leads.map(function(l, i) {
-    return (i + 1) + '. ' + l.name + ' (' + l._groupName + ') — offer: ' + (l._groupOffer || 'our services') + ' — fit: ' + l.fitReason;
+    var desc = (i + 1) + '. ' + l.name + ' (' + l._groupName + ')';
+    if (l.primaryType) desc += ' [' + l.primaryType + ']';
+    if (l.rating) desc += ' ' + l.rating + '★';
+    desc += ' — offer: ' + (l._groupOffer || 'our services') + ' — fit: ' + l.fitReason;
+    return desc;
   }).join('\n');
 
   var prompt = 'You write short WhatsApp messages.\n\n' +
@@ -5603,9 +5635,10 @@ async function generateLeadMessages(env, leads, profile, businessContext, lang, 
     '1. first_message: a WhatsApp-style intro (2-3 sentences, friendly, specific to their business, mentioning the offer)\n' +
     '2. reminder1: follow-up after 2 days if no reply (1-2 sentences)\n' +
     '3. reminder2: final follow-up after 4 days (1-2 sentences)\n' +
-    '4. visit_pitch: 30-second in-person pitch (2-3 sentences, for walk-in)\n\n' +
+    '4. visit_pitch: 30-second in-person pitch (2-3 sentences, for walk-in)\n' +
+    '5. fit_reason: one short line explaining why THIS specific place is a good customer — use their name, type, and rating if available\n\n' +
     'Use informal greeting style appropriate for the language. Keep it short and natural.\n\n' +
-    'Output ONLY JSON array:\n[{"idx":1,"first_message":"...","reminder1":"...","reminder2":"...","visit_pitch":"..."},...]';
+    'Output ONLY JSON array:\n[{"idx":1,"first_message":"...","reminder1":"...","reminder2":"...","visit_pitch":"...","fit_reason":"..."},...]';
 
   var r = await anthropicFetch(ANTHROPIC_ENDPOINT, {
     method: 'POST',
@@ -5650,6 +5683,8 @@ async function generateLeadMessages(env, leads, profile, businessContext, lang, 
       visitPitch: String(m.visit_pitch || '').slice(0, 400),
       lang: lang || 'Hinglish'
     };
+    /* Per-lead fit reason from Haiku; fall back to route-level fitReason */
+    if (m.fit_reason) leads[i].fitReason = String(m.fit_reason).slice(0, 200);
   }
   return leads;
 }
@@ -10271,6 +10306,14 @@ export default {
       return jsonResponse({ data: raw || null });
     }
 
+    // ── Admin rate-limit: block IPs with 5+ wrong passwords in 15 min ──
+    if (path.startsWith('/admin/')) {
+      var _adminIp = _adminGetIp(request);
+      if (await _adminIsBlocked(env, _adminIp)) {
+        return jsonResponse({ error: 'Too many failed attempts. Try again later.' }, 429);
+      }
+    }
+
     // =========================================================================
     // ROUTE 7 — POST /admin/create-firm
     // Creates a new firm account in KV.
@@ -10290,7 +10333,7 @@ export default {
 
       // Validate admin password against environment variable
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
 
       // Validate required fields
@@ -10344,7 +10387,7 @@ export default {
       const adminPassword = url.searchParams.get('adminPassword');
 
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
 
       const list = await env.G7_KV.list({ prefix: 'auth:users:' });
@@ -10395,7 +10438,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       const firmCode = String(body.firmCode || '').toUpperCase().trim();
       if (!firmCode) return jsonResponse({ error: 'firmCode required' }, 400);
@@ -10414,7 +10457,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       if (body.paused) {
         await kvPut(env, 'cron:paused', '1');
@@ -10428,6 +10471,7 @@ export default {
     // Renders today's cached news as an email and sends to ADMIN_EMAIL only.
     // No generation — uses whatever is already in KV.
     if (request.method === 'POST' && path === '/admin/test-news-email') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
@@ -10451,7 +10495,7 @@ export default {
       const { adminPassword, firmCode, newPassword } = body;
 
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
 
       const normalizedCode = (firmCode || '').toUpperCase().trim();
@@ -10487,7 +10531,7 @@ export default {
     if (request.method === 'GET' && path === '/admin/firm-usage') {
       const adminPassword = url.searchParams.get('adminPassword');
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
 
       const firmCode = (url.searchParams.get('firmCode') || '').toUpperCase().trim();
@@ -10515,7 +10559,7 @@ export default {
 
       const { adminPassword, firmCode } = body;
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
 
       const normalizedCode = (firmCode || '').toUpperCase().trim();
@@ -10536,7 +10580,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       const firmCode = String(body.firmCode || '').toUpperCase().trim();
       if (!firmCode) return jsonResponse({ error: 'firmCode required' }, 400);
@@ -10697,7 +10741,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       const firmCode = String(body.firmCode || '').toUpperCase().trim();
       if (!firmCode) return jsonResponse({ error: 'firmCode required' }, 400);
@@ -10730,7 +10774,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       var _meFirm = String(body.firmCode || '').toUpperCase().trim();
       if (!_meFirm) return jsonResponse({ error: 'firmCode required' }, 400);
@@ -10763,7 +10807,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       var _weFirm = String(body.firmCode || '').toUpperCase().trim();
       if (!_weFirm) return jsonResponse({ error: 'firmCode required' }, 400);
@@ -10781,7 +10825,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       var _anFirm = String(body.firmCode || '').toUpperCase().trim();
       if (!_anFirm) return jsonResponse({ error: 'firmCode required' }, 400);
@@ -10807,6 +10851,7 @@ export default {
     // POST /admin/backfill-type-rules — { adminPassword, firmCode? }
     // Apply allowed/blocked type rules to group profiles. If firmCode given, just that firm.
     if (request.method === 'POST' && path === '/admin/backfill-type-rules') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
       let body; try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid JSON' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Invalid admin password' }, 403);
       var firms = [];
@@ -10865,7 +10910,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       if (!body.firmCode || !body.url) return jsonResponse({ error: 'firmCode and url required' }, 400);
       var _lcFirm = String(body.firmCode).toUpperCase().trim();
@@ -10968,6 +11013,7 @@ export default {
     // Scans all auth:users:* records and writes auth:email:{email} → firmCode
     // for any user with a recoveryEmail. Never overwrites existing entries.
     if (request.method === 'POST' && path === '/admin/backfill-email-index') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
       var _beiBody; try { _beiBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
       if (!_beiBody.adminPassword || _beiBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'forbidden' }, 403);
       var _beiCursor = undefined;
@@ -11023,7 +11069,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       var _arFirm = String(body.firmCode || '').toUpperCase().trim();
       if (!_arFirm) return jsonResponse({ error: 'firmCode required' }, 400);
@@ -11050,7 +11096,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       const firmCode = String(body.firmCode || '').toUpperCase().trim();
       if (!firmCode) return jsonResponse({ error: 'firmCode required' }, 400);
@@ -11135,6 +11181,7 @@ export default {
     // POST /admin/feed-test — { adminPassword, q, days? }
     // Runs fetchNewsFeed live (no cache) and returns raw diagnostics.
     if (request.method === 'POST' && path === '/admin/feed-test') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
@@ -11168,7 +11215,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
       const day = ist.toISOString().slice(0, 10);
@@ -11207,7 +11254,7 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp);
       }
       const last = await env.G7_KV.get('cron:last', 'json');
       return jsonResponse(last || { none: true });
@@ -12045,7 +12092,7 @@ export default {
     if (request.method === 'GET' && path === '/admin/scout-stats') {
       const adminPwd = url.searchParams.get('adminPassword');
       if (!adminPwd || adminPwd !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
 
       try {
@@ -12085,6 +12132,7 @@ export default {
     // Body: { adminPassword }
     // =========================================================================
     if (request.method === 'POST' && path === '/admin/scout-reset') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
       let resetBody;
       try {
         resetBody = await request.json();
@@ -12119,7 +12167,7 @@ export default {
       const { adminPassword, firmCode, plan: rawPlan } = body;
 
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
       if (!firmCode) {
         return jsonResponse({ error: 'firmCode is required' }, 400);
@@ -12142,6 +12190,7 @@ export default {
     // ── ROUTE — POST /admin/reset-scout-usage ─────────────────────────────────
     // Resets all Scout limit counters for a firm (free lifetime + current month paid).
     if (request.method === 'POST' && path === '/admin/reset-scout-usage') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400); }
 
@@ -12170,7 +12219,7 @@ export default {
     if (request.method === 'GET' && path === '/admin/scout-usage') {
       const adminPassword = url.searchParams.get('adminPassword');
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
       const firmCode = (url.searchParams.get('firmCode') || '').toUpperCase().trim();
       if (!firmCode) {
@@ -12199,7 +12248,7 @@ export default {
     if (request.method === 'GET' && path === '/admin/analysis-failures') {
       const adminPassword = url.searchParams.get('adminPassword');
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
-        return jsonResponse({ error: 'Forbidden — invalid admin password' }, 403);
+        return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
       var list = await env.G7_KV.get('scout:analysis-failures', 'json') || [];
       return jsonResponse({ failures: list });
@@ -13290,7 +13339,7 @@ export default {
     if (request.method === 'POST' && path === '/admin/generate-leads') {
       var _glBody;
       try { _glBody = await request.json(); } catch (e) { return jsonResponse({ error: 'bad_json' }, 400); }
-      if (!_glBody.adminPassword || _glBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!_glBody.adminPassword || _glBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       var _glFirm = _glBody.firmCode;
       if (!_glFirm) return jsonResponse({ error: 'firmCode required' }, 400);
 
@@ -13323,7 +13372,7 @@ export default {
     // ── GET /admin/leads — today's leads overview for all firms ──
     if (request.method === 'GET' && path === '/admin/leads') {
       var _alPwd = url.searchParams.get('adminPassword');
-      if (!_alPwd || _alPwd !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!_alPwd || _alPwd !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       var _alDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
 
       /* Scan all firms for today's leads */
@@ -14915,7 +14964,7 @@ export default {
     // Returns today's and yesterday's errors sorted by count. Admin-protected.
     if (request.method === 'GET' && path === '/admin/errors') {
       var _aePwd = url.searchParams.get('adminPassword');
-      if (!_aePwd || _aePwd !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Unauthorized' }, 401);
+      if (!_aePwd || _aePwd !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       if (!env.DB) return jsonResponse({ error: 'No D1 database' }, 501);
       var _aeToday = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
       var _aeYesterday = new Date(Date.now() + 5.5 * 3600000 - 86400000).toISOString().slice(0, 10);
@@ -15631,7 +15680,7 @@ export default {
     if (request.method === 'POST' && path === '/admin/billing/activate') {
       var _abaBody;
       try { _abaBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
-      if (!_abaBody.adminPassword || _abaBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      if (!_abaBody.adminPassword || _abaBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       var _abaFirm = String(_abaBody.firm || _abaBody.firmCode || '').toUpperCase().trim();
       if (!_abaFirm) return jsonResponse({ error: 'firm is required' }, 400);
       var _abaPlan = String(_abaBody.plan || 'monthly').toLowerCase();
@@ -15667,7 +15716,7 @@ export default {
     if (request.method === 'POST' && path === '/admin/billing/expire') {
       var _abeBody;
       try { _abeBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
-      if (!_abeBody.adminPassword || _abeBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      if (!_abeBody.adminPassword || _abeBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       var _abeFirm = String(_abeBody.firm || _abeBody.firmCode || '').toUpperCase().trim();
       if (!_abeFirm) return jsonResponse({ error: 'firm is required' }, 400);
       await upsertBilling(env, _abeFirm, { status: 'expired' });
@@ -15678,7 +15727,7 @@ export default {
     // ── POST /admin/billing/list — all billing rows ──
     if (request.method === 'POST' && path === '/admin/billing/list') {
       var _ablBody; try { _ablBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
-      if (!_ablBody.adminPassword || _ablBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      if (!_ablBody.adminPassword || _ablBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       if (!env.DB) return jsonResponse({ error: 'No D1' }, 501);
       var _ablRows = await env.DB.prepare("SELECT * FROM billing ORDER BY updated_at DESC").all();
       return jsonResponse({ billing: (_ablRows && _ablRows.results) || [] });
@@ -15754,6 +15803,189 @@ export default {
       } catch (_d1e) {
         return jsonResponse({ error: String(_d1e.message || _d1e).slice(0, 300) }, 400);
       }
+    }
+
+    // ── POST /admin/run-prod-tasks — dev-only: run prod-only cron jobs once ──
+    // Runs: B6 shared feeds, lead expiry, local creators, rank check, error digest.
+    // These normally run only in prod cron. This route lets dev test them.
+    if (request.method === 'POST' && path === '/admin/run-prod-tasks') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _rptBody;
+      try { _rptBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_rptBody.adminPassword || _rptBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+
+      var _rptIst = new Date(Date.now() + 5.5 * 3600000);
+      var _rptDay = _rptIst.toISOString().slice(0, 10);
+      var _rptSlot = String(_rptIst.getHours()).padStart(2, '0') + ':' + (_rptIst.getMinutes() < 30 ? '00' : '30');
+      var _rptResult = { day: _rptDay, slot: _rptSlot };
+      var _rptT0 = Date.now();
+
+      /* 1. B6 shared feed pre-generation */
+      var _rptFeedReport = { industries: 0, categories: 0, cities: 0, errors: [] };
+      try {
+        var _rptNeededCats = new Set();
+        var _rptNeededIndustries = new Set();
+        var _rptFirmCities = {};
+        var _rptCursor;
+        do {
+          var _rptPg = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: _rptCursor });
+          for (var _rptK of _rptPg.keys) {
+            if (_rptK.name.indexOf(':src:') !== -1) continue;
+            var _rptFc = _rptK.name.slice('scout:leadprofile:'.length);
+            if (!_rptFc) continue;
+            var _rptU = await env.G7_KV.get('auth:users:' + _rptFc, 'json') || {};
+            if (_rptU.deleted_at) continue;
+            var _rptPrefs;
+            try { _rptPrefs = await resolveNewsPrefs(env, _rptFc, _rptU.newsPrefs); } catch (e) { _rptPrefs = _rptU.newsPrefs || []; }
+            var _rptCtx = await getMarketContext(env, _rptFc);
+            var _rptCity = (_rptCtx && _rptCtx.city) || '';
+            _rptFirmCities[_rptFc] = _rptCity;
+            (Array.isArray(_rptPrefs) ? _rptPrefs : []).forEach(function(c) { if (FEED_CATS[c]) _rptNeededCats.add(c); });
+            try {
+              var _rptInd = await resolveIndustryForFirm(env, _rptFc);
+              _rptNeededIndustries.add(_rptInd);
+            } catch (e) { _rptNeededIndustries.add('services_trade'); }
+          }
+          _rptCursor = _rptPg.list_complete ? undefined : _rptPg.cursor;
+        } while (_rptCursor);
+
+        var _rptSbc = await sharedBudgetCheck(env, _rptDay);
+        var _rptCost = newCostAccum();
+        for (var _rptIndName of _rptNeededIndustries) {
+          if (!_rptSbc.ok) break;
+          try { await fetchIndustryFeeds(env, _rptIndName, _rptDay); _rptFeedReport.industries++; }
+          catch (e) { _rptFeedReport.errors.push({ type: 'industry', name: _rptIndName, error: String(e.message || e).slice(0, 200) }); }
+        }
+        var _rptDistCities = new Set();
+        Object.values(_rptFirmCities).forEach(function(c) { if (c) _rptDistCities.add(c); });
+        for (var _rptCat of _rptNeededCats) {
+          if (!_rptSbc.ok) break;
+          if (_rptCat === 'city') {
+            for (var _rptCi of _rptDistCities) {
+              try { await fetchCategoryFeeds(env, _rptCat, _rptDay, _rptCi); _rptFeedReport.cities++; }
+              catch (e) { _rptFeedReport.errors.push({ type: 'city', city: _rptCi, error: String(e.message || e).slice(0, 200) }); }
+            }
+          } else {
+            try { await fetchCategoryFeeds(env, _rptCat, _rptDay, ''); _rptFeedReport.categories++; }
+            catch (e) { _rptFeedReport.errors.push({ type: 'category', cat: _rptCat, error: String(e.message || e).slice(0, 200) }); }
+          }
+        }
+        try { await flushCost(env, _rptDay, 'SHARED', _rptCost); } catch (e) {}
+        _rptFeedReport.sharedBudget = _rptSbc;
+        _rptFeedReport.costUsd = _rptCost.usd;
+      } catch (e) { _rptFeedReport.error = String(e.message || e).slice(0, 300); }
+      _rptFeedReport.ms = Date.now() - _rptT0;
+      _rptResult.sharedFeeds = _rptFeedReport;
+
+      /* 2. Lead expiry */
+      var _rptExpT0 = Date.now();
+      var _rptExpireCount = 0;
+      var _rptExpErr = null;
+      if (env.DB) {
+        var _rptExpCutoff = new Date(Date.now() + 5.5 * 3600000 - 7 * 86400000).toISOString().slice(0, 10);
+        try {
+          var _rptExp1 = await env.DB.prepare(
+            "UPDATE customers SET stage = 'expired', updated_at = datetime('now') " +
+            "WHERE source = 'places' AND stage = 'found' AND deleted_at IS NULL " +
+            "AND json_extract(data, '$.lead_day') < ? AND json_extract(data, '$.lead_day') IS NOT NULL"
+          ).bind(_rptExpCutoff).run();
+          _rptExpireCount += (_rptExp1 && _rptExp1.meta) ? _rptExp1.meta.changes : 0;
+          var _rptExp2 = await env.DB.prepare(
+            "UPDATE customers SET stage = 'expired', updated_at = datetime('now') " +
+            "WHERE source = 'places' AND stage = 'found' AND deleted_at IS NULL " +
+            "AND json_extract(data, '$.lead_day') IS NULL AND created_at < ?"
+          ).bind(_rptExpCutoff).run();
+          _rptExpireCount += (_rptExp2 && _rptExp2.meta) ? _rptExp2.meta.changes : 0;
+        } catch (e) { _rptExpErr = String(e.message || e).slice(0, 200); }
+      }
+      _rptResult.leadExpiry = { expired: _rptExpireCount, error: _rptExpErr, ms: Date.now() - _rptExpT0 };
+
+      /* 3. Local creators */
+      var _rptCreT0 = Date.now();
+      var _rptCreReport = [];
+      try {
+        var _rptCreCursor;
+        do {
+          var _rptCrePage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: _rptCreCursor });
+          for (var _rptCk of _rptCrePage.keys) {
+            if (_rptCk.name.indexOf(':src:') !== -1) continue;
+            var _rptCFirm = _rptCk.name.slice('scout:leadprofile:'.length);
+            if (!_rptCFirm) continue;
+            var _rptCCost = newCostAccum();
+            var _rptCt0 = Date.now();
+            try {
+              var _rptCRes = await runCreatorsForFirm(env, _rptCFirm, _rptDay, _rptCCost);
+              await flushCost(env, _rptDay, _rptCFirm, _rptCCost);
+              _rptCreReport.push({ firm: _rptCFirm, status: _rptCRes.status, found: _rptCRes.found || 0, costUsd: _rptCCost.usd, ms: Date.now() - _rptCt0 });
+            } catch (e) {
+              await flushCost(env, _rptDay, _rptCFirm, _rptCCost);
+              _rptCreReport.push({ firm: _rptCFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _rptCt0 });
+            }
+          }
+          _rptCreCursor = _rptCrePage.list_complete ? undefined : _rptCrePage.cursor;
+        } while (_rptCreCursor);
+      } catch (e) { _rptCreReport.push({ error: String(e.message || e).slice(0, 200) }); }
+      _rptResult.creators = { firms: _rptCreReport, ms: Date.now() - _rptCreT0 };
+
+      /* 4. Rank check */
+      var _rptRnkT0 = Date.now();
+      var _rptRnkReport = [];
+      try {
+        var _rptRnkCursor;
+        do {
+          var _rptRnkPage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: _rptRnkCursor });
+          for (var _rptRk of _rptRnkPage.keys) {
+            if (_rptRk.name.indexOf(':src:') !== -1) continue;
+            var _rptRFirm = _rptRk.name.slice('scout:leadprofile:'.length);
+            if (!_rptRFirm) continue;
+            var _rptRProfile = await env.G7_KV.get(_rptRk.name, 'json');
+            if (!_rptRProfile || !_rptRProfile.ownPlaceId || !_rptRProfile.keySearches || _rptRProfile.keySearches.length === 0) {
+              _rptRnkReport.push({ firm: _rptRFirm, status: 'skipped_no_rank_data' });
+              continue;
+            }
+            var _rptRCost = newCostAccum();
+            var _rptRt0 = Date.now();
+            try {
+              var _rptRRes = await runRankCheck(env, _rptRFirm, _rptRProfile, _rptRCost);
+              var _rptRLang = 'English';
+              try {
+                var _rptRSt = await loadScoutState(env, _rptRFirm);
+                if (_rptRSt) { var _rptRPr = _rptRSt.pick('scout_pending_result'); if (_rptRPr && _rptRPr.language) _rptRLang = _rptRPr.language; }
+              } catch (e) {}
+              await fetchOwnReviews(env, _rptRFirm, _rptRProfile, _rptRLang, _rptRCost, _rptRRes ? _rptRRes.ownDetails : null);
+              await runCompetitorSnapshot(env, _rptRFirm, _rptRProfile, _rptRRes.searchResults, _rptRCost);
+              await flushCost(env, _rptDay, _rptRFirm, _rptRCost);
+              _rptRnkReport.push({ firm: _rptRFirm, status: 'ok', costUsd: _rptRCost.usd, ms: Date.now() - _rptRt0 });
+            } catch (e) {
+              await flushCost(env, _rptDay, _rptRFirm, _rptRCost);
+              _rptRnkReport.push({ firm: _rptRFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _rptRt0 });
+            }
+          }
+          _rptRnkCursor = _rptRnkPage.list_complete ? undefined : _rptRnkPage.cursor;
+        } while (_rptRnkCursor);
+      } catch (e) { _rptRnkReport.push({ error: String(e.message || e).slice(0, 200) }); }
+      _rptResult.rankCheck = { firms: _rptRnkReport, ms: Date.now() - _rptRnkT0 };
+
+      /* 5. Error digest (reads yesterday's errors, doesn't send email — just returns them) */
+      var _rptErrT0 = Date.now();
+      var _rptErrResult = { errors: [], count: 0 };
+      if (env.DB) {
+        var _rptErrDay = new Date(_rptIst.getTime() - 86400000).toISOString().slice(0, 10);
+        try {
+          var _rptErrRows = await env.DB.prepare(
+            "SELECT source, route, firm_code, kind, message, count, first_at, last_at " +
+            "FROM errors WHERE day = ? ORDER BY count DESC LIMIT 50"
+          ).bind(_rptErrDay).all();
+          _rptErrResult.day = _rptErrDay;
+          _rptErrResult.errors = (_rptErrRows && _rptErrRows.results) || [];
+          _rptErrResult.errors.forEach(function(r) { _rptErrResult.count += r.count; });
+        } catch (e) { _rptErrResult.error = String(e.message || e).slice(0, 200); }
+      }
+      _rptResult.errorDigest = _rptErrResult;
+      _rptResult.errorDigest.ms = Date.now() - _rptErrT0;
+
+      _rptResult.totalMs = Date.now() - _rptT0;
+      return jsonResponse(_rptResult);
     }
 
     // ── POST /admin/rebuild-profile — dev-only: re-derive ownTypes + type rules for a firm ──

@@ -207,11 +207,27 @@ git push prod main
 
 Then set up GitHub Pages for `gsevnservices.in` custom domain in the repo settings.
 
+## 10b. Site publishing — how scout/ pages reach gsevnservices.in
+
+The `scout/` HTML pages (landing, today, setup, settings, pipeline, terms, privacy, refund, delivery, contact, about) are static files served by **GitHub Pages**, not by the Cloudflare Worker. The Worker only serves API routes.
+
+**Mechanism:** The prod GitHub repo `Gsevnservices/G7-Capital` has GitHub Pages enabled on the `main` branch. When you push to `main`, GitHub automatically builds and deploys all static files (HTML, CSS, JS, images) to `gsevnservices.github.io/G7-Capital`. With the custom domain configured, `gsevnservices.in` resolves to the same Pages deployment.
+
+**What must NOT be overwritten:** The `CNAME` file in the repo root (contains `gsevnservices.in`). Without it, GitHub Pages drops the custom domain binding.
+
+**Workflow:**
+1. All development happens on `main` branch locally
+2. When prod pushes are re-enabled: `git push prod main`
+3. GitHub Pages auto-deploys all scout/ pages to `gsevnservices.in`
+4. `assets/env.js` routes `gsevnservices.in` hostname to the prod Worker URL
+
+**Dev site:** Separate repo `Gsevnservices/G7-Capital-dev`, deployed via `devlocal` branch push. URL: `gsevnservices.github.io/G7-Capital-dev`.
+
 ## 11. Post-deploy checks
 
 ### Every /admin/* route returns 403 or 404 on prod
 
-All 13 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
+All 20 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
 
 ```bash
 PROD=https://g7-proxy.gsevnservices.workers.dev
@@ -243,6 +259,20 @@ curl -s $PROD/admin/cron/simulate -X POST -H 'Content-Type: application/json' -d
 curl -s $PROD/admin/cron/report -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 # 13. /admin/billing/create-plan — creates Razorpay monthly plan
 curl -s $PROD/admin/billing/create-plan -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 14. /admin/test-news-email — sends test news email
+curl -s $PROD/admin/test-news-email -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 15. /admin/backfill-type-rules — backfills type rules
+curl -s $PROD/admin/backfill-type-rules -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 16. /admin/backfill-email-index — backfills email index
+curl -s $PROD/admin/backfill-email-index -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 17. /admin/feed-test — tests feed generation
+curl -s $PROD/admin/feed-test -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 18. /admin/scout-reset — resets Scout state for a firm
+curl -s $PROD/admin/scout-reset -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 19. /admin/reset-scout-usage — resets Scout usage counter
+curl -s $PROD/admin/reset-scout-usage -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 20. /admin/run-prod-tasks — runs prod-only cron jobs on dev
+curl -s $PROD/admin/run-prod-tasks -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 
 # Every response must be "dev only" or "Forbidden" or 404.
 # If ANY route returns 200 or leaks data, it is a CRITICAL security issue.
@@ -262,7 +292,7 @@ Set in Razorpay Dashboard → Settings → Webhooks:
 ```
 https://g7-proxy.gsevnservices.workers.dev/billing/webhook
 ```
-Events to subscribe: `subscription.activated`, `subscription.charged`, `subscription.cancelled`, `subscription.paused`, `subscription.resumed`, `subscription.halted`, `payment.captured` (yearly), `refund.processed`.
+Events to subscribe: `subscription.activated`, `subscription.charged`, `subscription.pending`, `subscription.halted`, `subscription.cancelled`, `payment.captured`, `payment.failed`, `refund.processed`.
 
 ### Live payment + refund
 
@@ -286,7 +316,7 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 | `ENVIRONMENT` | undefined | `"dev"` |
 | Cron pipeline | Queue + shared feeds + expire/creators/rank/error-digest | Queue + email pipeline only |
 | Razorpay keys | Live (`rzp_live_*`) | Test (`rzp_test_*`) |
-| Dev-only admin routes (13) | Return 403/404 | Active |
+| Dev-only admin routes (20) | Return 403/404 | Active |
 | Prod admin routes (3) | `/admin/billing/activate`, `/admin/billing/expire`, `/admin/billing/list` | Active |
 
 ## Code that still assumes dev
@@ -375,6 +405,10 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 - **`/admin/billing/create-plan` dev-gated.** Route now returns 403 when `ENVIRONMENT !== 'dev'`. Total dev-only admin routes: 13.
 - **Admin routes kept for prod:** `/admin/billing/activate` (manual billing activation for support), `/admin/billing/expire` (manual billing expiry), `/admin/billing/list` (billing overview). All require `ADMIN_PASSWORD`.
 - **`scout/about.html` added.** Two paragraphs: what Scout does, operated by G7 Capital, Bengaluru. Linked from footer of all scout policy pages.
+- **Admin rate limiting.** 5 wrong passwords from one IP in 15 min → IP blocked for 1 hour. KV keys: `admin:block:{ip}` (1h TTL), `admin:fails:{ip}` (15min TTL). Block check at admin entry point; fail recording on all 27 operational admin routes.
+- **7 more routes dev-gated (total 20).** `/admin/test-news-email`, `/admin/backfill-type-rules`, `/admin/backfill-email-index`, `/admin/feed-test`, `/admin/scout-reset`, `/admin/reset-scout-usage`, `/admin/run-prod-tasks` now return 403/404 when `ENVIRONMENT !== 'dev'`.
+- **Per-lead fit reason from Haiku.** `generateLeadMessages` now asks Haiku for a `fit_reason` per lead (using lead name, type, rating). Overrides the route-level pitch if present; falls back if Haiku omits it. No extra API call.
+- **`/admin/run-prod-tasks` route.** Dev-only. Runs all 5 prod-only cron jobs (B6 shared feeds, lead expiry, local creators, rank check, error digest) on demand. Returns detailed JSON report with timing and cost per section.
 
 ---
 
@@ -410,7 +444,7 @@ Free plan: 100 emails/day, 3,000/month. For N paying firms:
 
 3. **CORS is `Access-Control-Allow-Origin: *`.** Any website can call the API. Auth is session-token-based, so this is acceptable but worth noting.
 
-4. **No rate limiting.** The worker has no request rate limiting beyond cost caps. Monitor for abuse after launch.
+4. **Admin brute-force protection.** All `/admin/*` routes have KV-based rate limiting: 5 wrong passwords from one IP in a 15-minute window → that IP is blocked for 1 hour. KV keys: `admin:block:{ip}` (1h TTL) and `admin:fails:{ip}` (15min TTL). No rate limiting on non-admin routes beyond cost caps — monitor for abuse after launch.
 
 5. **Morning email deduplication.** Dedupe keys are stored in KV with TTLs. Prod KV is empty — no risk of false deduplication, but the first morning email run will generate for all paid firms simultaneously.
 
