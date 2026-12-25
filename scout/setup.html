@@ -281,6 +281,8 @@ function flashErr(id,msg){var el=document.getElementById(id);if(!el)return;el.te
 window.addEventListener('DOMContentLoaded', async function() {
   var token = localStorage.getItem('g7_session_token');
   if (!token) { window.location.href = '../login.html?product=scout'; return; }
+  /* Expired session: go to login, then come back here */
+  if ((await scoutCheckBilling()).expired) { scoutSessionExpired(); return; }
   document.body.style.visibility = 'visible';
   _auth = { 'Authorization': 'Bearer ' + token };
 
