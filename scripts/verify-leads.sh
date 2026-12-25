@@ -274,6 +274,25 @@ else
   fail "Dry run on $FUTURE_DAY was not allowed ($FD_DRY)"
 fi
 
+# ── 8d. Monthly plan ID exists in Razorpay for dev's test keys ──
+echo ""
+echo "8d. Razorpay monthly plan resolves (read-only)"
+PLAN_CHECK=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d "{\"adminPassword\":\"$ADMIN_PW\"}" "$DEV/admin/billing/plan-check" \
+  | python3 -c "
+import sys, json
+d = json.load(sys.stdin)
+if d.get('resolves') is True and d.get('period') == 'monthly' and d.get('interval') == 1:
+  print('ok|%s, %s %.0f per month' % (d['planId'], d['currency'], d['amount'] / 100))
+else:
+  print('bad|%s: %s' % (d.get('planId', 'no plan ID'), d.get('error') or 'not a 1-month plan'))
+" 2>/dev/null || echo "bad|check did not run")
+if [ "${PLAN_CHECK%%|*}" = "ok" ]; then
+  pass "Monthly plan resolves (${PLAN_CHECK#*|})"
+else
+  fail "Monthly plan does not resolve (${PLAN_CHECK#*|})"
+fi
+
 # ── 9. ESLint (no-undef errors = broken references) ──
 echo ""
 echo "9. ESLint (no-undef)"
