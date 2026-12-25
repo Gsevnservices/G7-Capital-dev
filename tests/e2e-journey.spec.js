@@ -346,7 +346,9 @@ test('7 expired session goes to login with next=', async ({ page }, info) => {
   try {
     s = await signUp(o);
     await api('POST', '/auth/logout', { token: s.token }); // ends the session on the server only
-    await expect.poll(async () => (await api('GET', '/auth/validate', { token: s.token })).status, { timeout: 75000, intervals: [3000] }).toBe(401);
+    // Cloudflare KV can keep accepting a signed-out session for up to a minute (measured: 49 s)
+    await new Promise((r) => setTimeout(r, 70000));
+    expect((await api('GET', '/auth/validate', { token: s.token })).status).toBe(401);
     for (const p of ['today', 'index', 'pipeline', 'news', 'result', 'settings', 'history', 'checkin', 'setup', 'onboard']) {
       await step(`${p}.html`, async () => {
         await openAs(page, s, `/scout/${p}.html`);
