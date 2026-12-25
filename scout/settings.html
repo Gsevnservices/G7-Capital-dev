@@ -950,7 +950,8 @@ async function requestRefund() {
 async function renderAccount() {
   var el = document.getElementById('accountContent');
   /* Show username */
-  var firmCode = localStorage.getItem('g7_firm_code') || '';
+  /* g7_session_firm is set by every login; g7_firm_code only by sign-up */
+  var firmCode = localStorage.getItem('g7_session_firm') || localStorage.getItem('g7_firm_code') || '';
   var email = '';
   try {
     var r = await fetch(SCOUT_WORKER + '/scout/recovery-email', { headers: _auth });

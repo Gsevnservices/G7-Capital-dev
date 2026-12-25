@@ -227,7 +227,7 @@ The `scout/` HTML pages (landing, today, setup, settings, pipeline, terms, priva
 
 ### Every dev-only /admin/* route returns 403 or 404 on prod
 
-All 23 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
+All 24 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
 
 ```bash
 PROD=https://g7-proxy.gsevnservices.workers.dev
@@ -279,6 +279,8 @@ curl -s $PROD/admin/budget-check -X POST -H 'Content-Type: application/json' -d 
 curl -s $PROD/admin/firms/deleted -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 # 23. /admin/billing/plan-check — looks up the monthly plan ID in Razorpay
 curl -s $PROD/admin/billing/plan-check -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 24. /admin/test-reset-link — sends a password reset and returns its token (test addresses only)
+curl -s $PROD/admin/test-reset-link -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 
 # Every response must be "dev only" (403) or "Not found" (404).
 # "Forbidden", "forbidden" or "Invalid admin password" means the route is NOT dev-gated: it only rejected the test password.
@@ -323,7 +325,7 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 | `ENVIRONMENT` | undefined | `"dev"` |
 | Cron pipeline | Queue + shared feeds + expire/creators/rank/error-digest | Queue + email pipeline only |
 | Razorpay keys | Live (`rzp_live_*`) | Test (`rzp_test_*`) |
-| Dev-only admin routes (23) | Return 403/404 | Active |
+| Dev-only admin routes (24) | Return 403/404 | Active |
 | Prod admin routes (3) | `/admin/billing/activate`, `/admin/billing/expire`, `/admin/billing/list` | Active |
 
 ## Code that still assumes dev
@@ -417,6 +419,7 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 - **Per-lead fit reason from Haiku.** `generateLeadMessages` now asks Haiku for a `fit_reason` per lead (using lead name, type, rating). Overrides the route-level pitch if present; falls back if Haiku omits it. No extra API call.
 - **2 more dev-only routes (total 22).** `/admin/firms/deleted` (soft-deleted firm codes) and `/admin/budget-check` (what the daily cap counts). Both read-only, used by `scripts/verify-leads.sh`.
 - **1 more dev-only route (total 23).** `/admin/billing/plan-check` asks Razorpay (read-only) whether the monthly plan ID exists for the worker's keys. Dev's `RAZORPAY_PLAN_MONTHLY` was a placeholder, which broke upgrades; it is now the test-mode plan. Prod keeps the live plan.
+- **1 more dev-only route (total 24).** `/admin/test-reset-link` runs the real password-reset code and returns the token, so `tests/e2e-journey.spec.js` can prove a reset link works once. It only works for firms whose email is on Resend's test domain (`@resend.dev`).
 - **Future days refused.** `/admin/cron/simulate` returns `future_day_requires_dry_run` for a day after today (IST) unless `dryRun: true`. `/admin/generate-leads` always refuses one. A real run on a future day blocks that day's real morning run.
 - **`/admin/run-prod-tasks` route.** Dev-only. Runs all 5 prod-only cron jobs (B6 shared feeds, lead expiry, local creators, rank check, error digest) on demand. Returns detailed JSON report with timing and cost per section.
 

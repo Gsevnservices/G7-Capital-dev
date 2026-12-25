@@ -295,6 +295,9 @@ async function handleSignup(e) {
         localStorage.setItem('g7_session_token', df.token);
         localStorage.setItem('g7_firm_code', df.firmCode);
         localStorage.setItem('g7_firm_name', df.firmName || biz);
+        /* Same keys as a normal login: Scout files saved data under this firm */
+        localStorage.setItem('g7_session_firm', df.firmCode);
+        localStorage.setItem('g7_session_name', df.firmName || biz);
         document.getElementById('successFirmCode').textContent = df.firmCode || '';
         document.getElementById('successEmail').textContent = df.email || '';
         /* Free signups go to quick.html */
@@ -417,6 +420,9 @@ async function verifySignup(response) {
       localStorage.setItem('g7_session_token', d.token);
       localStorage.setItem('g7_firm_code', d.firmCode);
       localStorage.setItem('g7_firm_name', d.firmName);
+      /* Same keys as a normal login: Scout files saved data under this firm */
+      localStorage.setItem('g7_session_firm', d.firmCode);
+      localStorage.setItem('g7_session_name', d.firmName || '');
 
       document.getElementById('successFirmCode').textContent = d.firmCode || '';
       document.getElementById('successEmail').textContent = d.email || '';

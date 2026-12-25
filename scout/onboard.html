@@ -1009,6 +1009,8 @@ function applyCustomerTypeVisibility() {
 window.addEventListener('DOMContentLoaded', function() {
   var token = localStorage.getItem('g7_session_token');
   if (!token) { window.location.href = '../login.html?product=scout'; return; }
+  /* Expired session: go to login, then come back here */
+  scoutCheckBilling().then(function(b) { if (b.expired) scoutSessionExpired(); });
   document.body.style.visibility = 'visible';
   migrateUnscopedScoutKeys();
   pipelineLoadFromServer();  // fire-and-forget: warm cache

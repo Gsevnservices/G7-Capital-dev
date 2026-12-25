@@ -1664,6 +1664,38 @@ function resetBaseUrl(request) {
   return 'https://gsevnservices.in';
 }
 
+/* Create a one-time reset token and email the link. Used by /auth/forgot-password,
+   which never passes the result to the caller, and the dev-only test route. */
+async function sendPasswordReset(env, request, code) {
+  const user = await env.G7_KV.get('auth:users:' + code, 'json');
+  if (!user || !user.recoveryEmail) return { sent: false };
+
+  const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
+  const token = Array.from(tokenBytes).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('');
+  await kvPut(env,'auth:reset:' + token,
+    JSON.stringify({ firmCode: code, createdAt: Date.now() }),
+    { expirationTtl: 1800 });
+
+  const link = resetBaseUrl(request) + '/reset-password.html#t=' + token;
+  const name = displayName(user, code);
+  const text =
+    'Hi ' + name + ',\n\n' +
+    'Someone asked to reset the password for your G7 account (' + code + ').\n\n' +
+    'Reset it here — this link works once and expires in 30 minutes:\n' + link + '\n\n' +
+    'If this was not you, ignore this email. Your password has not changed.\n\n' +
+    '— G7 Capital';
+  const html =
+    '<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;color:#222;line-height:1.6">' +
+    '<p>Hi ' + name.replace(/</g,'&lt;') + ',</p>' +
+    '<p>Someone asked to reset the password for your G7 account (<b>' + code + '</b>).</p>' +
+    '<p><a href="' + link + '" style="display:inline-block;background:#C9A84C;color:#080808;padding:12px 22px;text-decoration:none;letter-spacing:.08em">Reset my password</a></p>' +
+    '<p style="font-size:13px;color:#666">This link works once and expires in 30 minutes. If this was not you, ignore this email — your password has not changed.</p>' +
+    '<p style="font-size:13px;color:#666">— G7 Capital</p></div>';
+
+  const res = await sendEmail(env, user.recoveryEmail, 'Reset your G7 password', text, html);
+  return { sent: !!res.ok, emailId: res.id || null, token: token };
+}
+
 // ─────────────────────────────────────────────────────────────────────────────
 // HELPER: GENERATE INBOUND LINK CODE
 // Produces a 6-character lowercase base36 code (0-9, a-z).
@@ -10342,32 +10374,7 @@ export default {
       if (rlCount >= 3) return generic;
       await kvPut(env,rlKey, String(rlCount + 1), { expirationTtl: 3600 });
 
-      const user = await env.G7_KV.get('auth:users:' + code, 'json');
-      if (!user || !user.recoveryEmail) return generic;
-
-      const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
-      const token = Array.from(tokenBytes).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('');
-      await kvPut(env,'auth:reset:' + token,
-        JSON.stringify({ firmCode: code, createdAt: Date.now() }),
-        { expirationTtl: 1800 });
-
-      const link = resetBaseUrl(request) + '/reset-password.html#t=' + token;
-      const name = displayName(user, code);
-      const text =
-        'Hi ' + name + ',\n\n' +
-        'Someone asked to reset the password for your G7 account (' + code + ').\n\n' +
-        'Reset it here — this link works once and expires in 30 minutes:\n' + link + '\n\n' +
-        'If this was not you, ignore this email. Your password has not changed.\n\n' +
-        '— G7 Capital';
-      const html =
-        '<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;color:#222;line-height:1.6">' +
-        '<p>Hi ' + name.replace(/</g,'&lt;') + ',</p>' +
-        '<p>Someone asked to reset the password for your G7 account (<b>' + code + '</b>).</p>' +
-        '<p><a href="' + link + '" style="display:inline-block;background:#C9A84C;color:#080808;padding:12px 22px;text-decoration:none;letter-spacing:.08em">Reset my password</a></p>' +
-        '<p style="font-size:13px;color:#666">This link works once and expires in 30 minutes. If this was not you, ignore this email — your password has not changed.</p>' +
-        '<p style="font-size:13px;color:#666">— G7 Capital</p></div>';
-
-      await sendEmail(env, user.recoveryEmail, 'Reset your G7 password', text, html);
+      await sendPasswordReset(env, request, code);
       return generic;
     }
 
@@ -11225,6 +11232,20 @@ export default {
         expiresAt: _tsNow + 3600000  // 1 hour
       }), { expirationTtl: 3700 });
       return jsonResponse({ token: _tsToken, firmCode: _tsFirm, expiresIn: 3600 });
+    }
+
+    // POST /admin/test-reset-link — { adminPassword, firmCode } — dev-only
+    // Runs the real password-reset code and returns the token, so the end-to-end
+    // test can prove it works once. Only for firms on Resend's test address.
+    if (request.method === 'POST' && path === '/admin/test-reset-link') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'Not found' }, 404);
+      var _trBody; try { _trBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_trBody.adminPassword || _trBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
+      var _trFirm = String(_trBody.firmCode || '').toUpperCase().trim();
+      var _trUser = _trFirm ? await env.G7_KV.get('auth:users:' + _trFirm, 'json') : null;
+      if (!_trUser) return jsonResponse({ error: 'firm not found' }, 404);
+      if (!/@resend\.dev$/i.test(_trUser.recoveryEmail || '')) return jsonResponse({ error: 'test addresses only' }, 403);
+      return jsonResponse(await sendPasswordReset(env, request, _trFirm));
     }
 
     // POST /admin/test-create-from-pending — dev-only: exercise createFirmFromPending
@@ -12566,6 +12587,12 @@ export default {
         if (Array.isArray(_lpBody.enabledGroups)) {
           var _enSet = new Set(_lpBody.enabledGroups);
           _lpExisting.groups.forEach(function(g) { g.enabled = _enSet.has(g.name); });
+          /* v2 profiles store the same list twice, and the lead search reads
+             routes, not groups. Without this, switching a route off did nothing. */
+          (_lpExisting.routes || []).forEach(function(r) {
+            var _enTwin = _lpExisting.groups.filter(function(g) { return r.id && g.id === r.id; })[0];
+            r.enabled = _enTwin ? _enTwin.enabled : _enSet.has(r.name);
+          });
         }
         /* Apply group edits: when queries or placesTypes change, regenerate the group name via Haiku */
         if (Array.isArray(_lpBody.groupEdits)) {
@@ -13989,7 +14016,7 @@ export default {
       var _faSess = await validateSession(request, env);
       if (!_faSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _faActive = await isBillingActive(env, _faSess.firmCode);
-      if (!_faActive) return jsonResponse({ error: 'payment_required' }, 403);
+      if (!_faActive) return jsonResponse({ error: 'payment_required', reason: 'billing' }, 402);
       var _faText = await env.G7_KV.get('scout:fullanalysis:' + _faSess.firmCode);
       if (!_faText) return jsonResponse({ noAnalysis: true });
       return jsonResponse({ output: _faText });
