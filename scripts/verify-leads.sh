@@ -216,6 +216,39 @@ else
   fail "$DEL_CNT email(s) sent after deletion ($DEL_INFO): $(echo "$DEL_CHECK" | cut -d'|' -f3)"
 fi
 
+# ── 8b. Daily cap counts only the plain {day} bucket ──
+echo ""
+echo "8b. Daily cap ignores side buckets (:intelligence, :activation, :signup, :sim)"
+# Takes up to 3 firm-days from every side bucket in use, asks the worker what its real cap
+# check counts for them, and compares that with the plain {day} row in D1.
+CAP_BUCKET=$(ADMIN_PW="$ADMIN_PW" DEV="$DEV" python3 -c "
+import json, os, urllib.request
+def post(path, body):
+  body['adminPassword'] = os.environ['ADMIN_PW']
+  q = urllib.request.Request(os.environ['DEV'] + path, json.dumps(body).encode(),
+    {'Content-Type': 'application/json', 'User-Agent': 'verify-leads/1.0'})
+  return json.load(urllib.request.urlopen(q, timeout=30))
+try:
+  rows = post('/admin/d1', {'query': \"SELECT s.f, s.d, s.buckets, COALESCE((SELECT p.usd FROM cost_daily p WHERE p.firm_code=s.f AND p.day=s.d),0) AS plain FROM (SELECT firm_code AS f, substr(day,1,10) AS d, substr(day,11) AS buckets, ROW_NUMBER() OVER (PARTITION BY substr(day,11) ORDER BY day DESC, firm_code) AS rn FROM cost_daily WHERE length(day)>10 AND usd>0 AND firm_code<>'total') s WHERE s.rn<=3\"})['results']
+  bad = []
+  for r in rows:
+    got = post('/admin/budget-check', {'firmCode': r['f'], 'day': r['d']})['budget']['firmSpent']
+    if abs(got - r['plain']) > 1e-9:
+      bad.append('%s %s counted %.4f, plain bucket is %.4f' % (r['f'], r['d'], got, r['plain']))
+  kinds = sorted(set(b for r in rows for b in r['buckets'].split(',')))
+  if not rows: print('-1|no side-bucket rows to test against')
+  else: print('%d|%s' % (len(bad), '; '.join(bad) or '%d firm-days, buckets %s' % (len(rows), ' '.join(kinds))))
+except Exception as e:
+  print('-1|' + type(e).__name__)
+" 2>/dev/null || echo "-1|check crashed")
+if [ "${CAP_BUCKET%%|*}" = "0" ]; then
+  pass "Cap counts only the plain day (${CAP_BUCKET#*|})"
+elif [ "${CAP_BUCKET%%|*}" = "-1" ]; then
+  fail "Cap bucket check did not run: ${CAP_BUCKET#*|}"
+else
+  fail "Cap counts side buckets: ${CAP_BUCKET#*|}"
+fi
+
 # ── 9. ESLint (no-undef errors = broken references) ──
 echo ""
 echo "9. ESLint (no-undef)"
