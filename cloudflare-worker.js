@@ -803,6 +803,7 @@ async function verifyPassword(password, stored) {
    (id is the Resend message id), or { ok: false } on failure.
    Never throws — a failed send must not change the response the caller sees. */
 async function sendEmail(env, to, subject, text, html, headers, opts) {
+  if (env._dryRun) { env._dryBlocked.push('email'); return { ok: false, error: 'dry_run' }; }
   if (!env.RESEND_API_KEY) return { ok: false };
   var MAX_RETRIES = 2;
   for (var _attempt = 0; _attempt <= MAX_RETRIES; _attempt++) {
@@ -1339,6 +1340,69 @@ async function recordError(env, opts) {
    per UTC day via Resend (in-memory flag — no KV dependency).
    Accepts possible duplicate across isolate restarts. */
 var _kvAlertSentDate = null;
+
+/* ── DRY-RUN BACKSTOP ──
+   Wraps env so a dry run cannot write, spend or email, even through a nested
+   helper (profile migration, context rebuild, tap snapshot, error log...).
+   - KV put/delete and every non-SELECT D1 statement become no-ops.
+   - Paid Google calls and sendEmail check env._dryRun themselves.
+   - The Anthropic key is blanked so an AI call cannot be billed.
+   Blocked attempts are listed in env._dryBlocked for the dry-run report.
+   Safe to call twice: an already-wrapped env is returned unchanged. */
+function dryRunEnv(env) {
+  if (env._dryRun) return env;
+  var blocked = [];
+  function note(what) { if (blocked.length < 50) blocked.push(what); }
+  function kvLabel(key) {
+    /* Never record the unsubscribe token, which is part of its key */
+    var parts = String(key).split(':');
+    return parts[0] === 'unsub' ? 'unsub' : parts.slice(0, 2).join(':');
+  }
+  var kv = {
+    get: function() { return env.G7_KV.get.apply(env.G7_KV, arguments); },
+    getWithMetadata: function() { return env.G7_KV.getWithMetadata.apply(env.G7_KV, arguments); },
+    list: function() { return env.G7_KV.list.apply(env.G7_KV, arguments); },
+    put: async function(key) { note('kv.put ' + kvLabel(key)); },
+    delete: async function(key) { note('kv.delete ' + kvLabel(key)); }
+  };
+  var db = env.DB ? {
+    prepare: function(sql) {
+      if (/^\s*SELECT\b/i.test(sql)) return env.DB.prepare(sql);
+      var label = 'd1 ' + String(sql).trim().split(/\s+/).slice(0, 5).join(' ');
+      var empty = { success: true, results: [], meta: { changes: 0 } };
+      var stmt = {
+        bind: function() { return stmt; },
+        run: async function() { note(label); return empty; },
+        all: async function() { note(label); return empty; },
+        first: async function() { note(label); return null; }
+      };
+      return stmt;
+    },
+    batch: async function() { note('d1 batch'); return []; },
+    exec: async function() { note('d1 exec'); return { count: 0 }; }
+  } : undefined;
+  return Object.create(env, {
+    _dryRun: { value: true }, _dryBlocked: { value: blocked },
+    G7_KV: { value: kv }, DB: { value: db }, ANTHROPIC_API_KEY: { value: '' }
+  });
+}
+
+/* Throws if a paid Google call is attempted during a dry run. */
+function assertNotDryRun(env, what) {
+  if (!env._dryRun) return;
+  env._dryBlocked.push('paid ' + what);
+  throw new Error('dry run: paid call blocked (' + what + ')');
+}
+
+/* Dry-run lead result trimmed for cron reports and logs (no phone numbers). */
+function dryLeadSummary(r) {
+  if (!r) return null;
+  return { status: r.status, found: r.found || 0,
+    picks: (r.picks || []).map(function(p) { return { name: p.name, group: p.group, fitScore: p.fitScore }; }),
+    wouldSearch: r.wouldSearch || [], wouldSpendUsd: r.wouldSpendUsd || 0,
+    wouldRefreshProfile: !!r.wouldRefreshProfile, wouldUpgradeProfile: !!r.wouldUpgradeProfile,
+    wouldRebuildProfile: !!r.wouldRebuildProfile, blocked: r.blocked || [] };
+}
 
 async function kvPut(env, key, value, opts) {
   try {
@@ -2532,13 +2596,15 @@ function emailShell(opts) {
 /* ══════════════════════════════════════════════════════════════════════════
    Morning Email — the one daily email: leads, follow-ups, Scout's Move,
    yesterday's WhatsApp sends + link taps.
-   opts: { dryRun?, adminCost?, move? }
+   opts: { dryRun?, adminCost?, move?, dryLeads? }
+   dryLeads: result of an earlier dry lead run, so a dry send doesn't repeat it
    move: { headline, reason, action, message, sourceUrl, sourceTitle } or null
    Returns { status, subject?, html?, text?, leadCount?, followUpCount?,
              sections?, resendId? }.
    ══════════════════════════════════════════════════════════════════════════ */
 async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   var dryRun = !!(opts && opts.dryRun);
+  if (dryRun) env = dryRunEnv(env);
   var move = (opts && opts.move) || null;
 
   /* ── Guard: already sent today? ── */
@@ -2553,10 +2619,11 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   var _meActive = await _isFirmActiveForEmail(env, firmCode);
   if (!_meActive) return { status: 'firm_inactive' };
 
-  /* Guard: only send during morning window (06:00–11:00 IST) */
+  /* Guard: only send during morning window (06:00–11:00 IST).
+     A dry run sends nothing, so it may preview at any hour. */
   var _meIst = new Date(Date.now() + 5.5 * 3600000);
   var _meIstHour = _meIst.getUTCHours();
-  if (_meIstHour < 6 || _meIstHour >= 11) {
+  if (!dryRun && (_meIstHour < 6 || _meIstHour >= 11)) {
     console.log(JSON.stringify({ morning_email_outside_window: firmCode, istHour: _meIstHour }));
     return { status: 'outside_morning_window' };
   }
@@ -2595,8 +2662,16 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
       _leadGenStatus = 'kv_cached';
     }
   }
-  /* If still no leads, try generating them */
-  if (leads.length === 0 && !_leadGenStatus) {
+  /* If still no leads: dry run previews the picks, a real run generates them */
+  if (dryRun && leads.length === 0 && !_leadGenStatus) {
+    try {
+      var _dryGen = (opts && opts.dryLeads) || await runLeadsForFirm(env, firmCode, day, newCostAccum(), { scheduled: true, dryRun: true });
+      _leadGenStatus = 'dry_run:' + _dryGen.status;
+      leads = (_dryGen.picks || []).map(function(p) {
+        return { name: p.name, phone: p.phone, group: p.group, fitReason: p.fitReason, fitScore: p.fitScore };
+      });
+    } catch (e) { _leadGenStatus = 'error'; }
+  } else if (leads.length === 0 && !_leadGenStatus) {
     var cost = newCostAccum();
     var _costBucket = (opts && opts.adminCost) ? 'ADMIN' : firmCode;
     try {
@@ -2910,6 +2985,7 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
    No AI call. Skip if nothing was found or contacted. */
 async function sendWeeklyEmail(env, firmCode, opts) {
   var dryRun = !!(opts && opts.dryRun);
+  if (dryRun) env = dryRunEnv(env);
 
   /* IST now */
   var now = new Date(Date.now() + 5.5 * 3600000);
@@ -3239,8 +3315,10 @@ function newsGreetingName(user, context, firmCode) {
 /* News email: assembles today's news from cache and sends it.
    No news param — calls assembleNews internally so it can never drift
    from GET /scout/news or the test-email path. */
-async function sendNewsEmail(env, firmCode, day) {
-  if (await emailAlreadySent(env, firmCode, day, 'news')) return { status: 'already_sent', resendId: null };
+async function sendNewsEmail(env, firmCode, day, opts) {
+  var dryRun = !!(opts && opts.dryRun);
+  if (dryRun) env = dryRunEnv(env);
+  if (!dryRun && await emailAlreadySent(env, firmCode, day, 'news')) return { status: 'already_sent', resendId: null };
   const user = await env.G7_KV.get('auth:users:' + firmCode, 'json');
   if (!emailPrefs(user).news) return { status: 'not_opted_in', resendId: null };
   if (!user || !user.recoveryEmail) return { status: 'no_email', resendId: null };
@@ -3266,7 +3344,8 @@ async function sendNewsEmail(env, firmCode, day) {
 
   /* Greeting uses the business name, never the firm code. */
   const name = newsGreetingName(user, saved && saved.context, firmCode);
-  const token = await unsubToken(env, firmCode);
+  /* Dry run: don't create a permanent unsubscribe token */
+  const token = dryRun ? 'dry-run' : await unsubToken(env, firmCode);
   const unsubUrl = (env.WORKER_URL || 'https://g7-proxy.gsevnservices.workers.dev') + '/unsub?t=' + token + '&type=news';
 
   var subjectTail = String(body.firstHeadline).slice(0, 60);
@@ -3276,6 +3355,7 @@ async function sendNewsEmail(env, firmCode, day) {
     subjectTail += '\u2026';
   }
   var subject = subjectTail ? 'Your news today \u00b7 ' + subjectTail : 'Your news today';
+  if (dryRun) return { status: 'dry_run', subject: subject, resendId: null };
 
   var shell = emailShell({
     siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
@@ -3855,6 +3935,7 @@ var B2C_PARTNER_MAP = {
    nationalPhoneNumber, internationalPhoneNumber, formattedAddress, websiteUri, googleMapsUri.
    Phone/address/website added at zero extra cost — already in Enterprise tier due to rating field. */
 async function placesTextSearch(env, query, lat, lng, radiusM, maxResults) {
+  assertNotDryRun(env, 'places text search');
   if (!env.GOOGLE_PLACES_KEY) throw new Error('No GOOGLE_PLACES_KEY');
   var body = {
     textQuery: query,
@@ -3899,6 +3980,7 @@ async function placesTextSearch(env, query, lat, lng, radiusM, maxResults) {
 /* ── Place Details (New) — fetches contact info for a single place ($0.005 Basic) ── */
 /* Called only for the final 5 picked leads, not for all search results */
 async function placeDetails(env, placeId) {
+  assertNotDryRun(env, 'place details');
   if (!env.GOOGLE_PLACES_KEY) throw new Error('No GOOGLE_PLACES_KEY');
   var r = await fetch('https://places.googleapis.com/v1/places/' + encodeURIComponent(placeId), {
     method: 'GET',
@@ -3922,6 +4004,7 @@ async function placeDetails(env, placeId) {
 
 /* ── Google Geocoding API — $0.005/call, much cheaper than Text Search for coords ── */
 async function geocodeAddress(env, address) {
+  assertNotDryRun(env, 'geocode');
   if (!env.GOOGLE_PLACES_KEY) throw new Error('No GOOGLE_PLACES_KEY');
   var r = await fetch('https://maps.googleapis.com/maps/api/geocode/json?address=' +
     encodeURIComponent(address) + '&key=' + env.GOOGLE_PLACES_KEY);
@@ -3970,6 +4053,7 @@ async function placesTextSearchIdsOnly(env, query, lat, lng, radiusKm, maxResult
    Uses includedType for strict type filtering and locationRestriction (rectangle)
    instead of locationBias. Returns full place data. */
 async function placesTextSearchRestricted(env, query, lat, lng, radiusKm, maxResults, includedType) {
+  assertNotDryRun(env, 'places restricted search');
   if (!env.GOOGLE_PLACES_KEY) throw new Error('No GOOGLE_PLACES_KEY');
   var body = { textQuery: query, maxResultCount: Math.min(maxResults || 20, 20) };
   if (includedType) body.includedType = includedType;
@@ -6892,7 +6976,10 @@ async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
 
 /* ── V2 lead run: queue-based search with IDs-only pre-check ── */
 async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
-  var dryRun = opts && opts.dryRun;
+  var dryRun = !!(opts && opts.dryRun);
+  if (dryRun) env = dryRunEnv(env);
+  var _dryWouldSearch = []; /* Dry run: paid searches a real run would make */
+  var _dryWouldRefresh = false;
   var context = '';
   try {
     var _v2Ctx = await getMarketContext(env, firmCode);
@@ -6921,6 +7008,9 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     } catch (_rfErr) {
       console.log(JSON.stringify({ v2RefreshError: firmCode, error: String(_rfErr.message || _rfErr).slice(0, 200) }));
     }
+  } else {
+    /* Dry run: only report that a real run would rebuild the routes first */
+    _dryWouldRefresh = !!(await env.G7_KV.get('scout:refresh:' + firmCode));
   }
 
   var routes = (profileJson.routes || []).filter(function(r) { return r.enabled !== false; });
@@ -7078,16 +7168,29 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
       }
 
       /* Free IDs-only search to check for new places */
+      var _qNewIdCount = null; /* null = free check failed, count unknown */
       try {
         var _idsResult = await placesTextSearchIdsOnly(env, _qQuery, _qLoc.lat, _qLoc.lng, _qSearchRadius, 20, _qType);
         var _newIds = _idsResult.filter(function(id) { return !_v2ExistIds.has(id); });
+        _qNewIdCount = _newIds.length;
         if (_newIds.length === 0) {
-          await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, 0, _idsResult.length);
+          if (!dryRun) await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, 0, _idsResult.length);
           _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, newIds: 0, skipped: true });
           _v2Ptr++; _v2QueueMoved = true;
           continue;
         }
       } catch (_idsErr) { /* IDs-only failed — proceed to paid search */ }
+
+      /* Dry run: record the paid search a real run would make, then move on.
+         Counts toward MAX_V2_SEARCHES so the plan matches the real limit. */
+      if (dryRun) {
+        _v2TextSearches++;
+        _dryWouldSearch.push({ route: _qRoute.name, area: _qLoc.name, query: _qQuery, placeType: _qType,
+          radiusKm: Math.round(_qSearchRadius * 10) / 10, newIds: _qNewIdCount });
+        _v2Ptr++; _v2QueueMoved = true;
+        _foundEntry = true;
+        break;
+      }
 
       /* Paid search */
       try {
@@ -7106,7 +7209,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         var _qNew = _qFiltered.candidates.length;
         await _logSearch(env, firmCode, _qRoute.id, _qQuery, _qLoc.name, day, _qNew, _qResults.length);
         _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, newIds: _qNew, total: _qResults.length });
-        if (!dryRun && _qNew > 0) await writePool(env, firmCode, _qFiltered.candidates, _poolOpts);
+        if (_qNew > 0) await writePool(env, firmCode, _qFiltered.candidates, _poolOpts);
         pool = pool.concat(_qFiltered.candidates);
       } catch (_qErr) {
         _v2TextSearches++;
@@ -7123,6 +7226,23 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     _v2PickResult = _pickFromPool(pool, _v2Picked, _v2GC);
     _v2Picked = _v2Picked.concat(_v2PickResult.picked);
     _v2GC = _v2PickResult.gc;
+  }
+
+  /* ── Dry run ends here: before the pointer save, Place Details, website
+     fetches, AI messages and every D1/KV write. Picks come from the pool only;
+     results of the searches in wouldSearch can't be known without paying. ── */
+  if (dryRun) {
+    return {
+      status: (_v2Picked.length > 0 || _dryWouldSearch.length > 0) ? 'ok'
+        : (_v2Ptr >= _v2Queue.length ? 'supply_exhausted' : 'no_leads'),
+      dryRun: true, found: _v2Picked.length,
+      /* fitReason here is the route pitch; the per-lead reason is written by AI in a real run */
+      picks: _v2Picked.map(function(p) { return { name: p.name, group: p._groupName, fitScore: p.fitScore, fitReason: p.fitReason, phone: p.phone, address: p.address }; }),
+      wouldSearch: _dryWouldSearch, wouldSpendUsd: _dryWouldSearch.length * PLACES_TEXT_SEARCH_COST,
+      wouldRefreshProfile: _dryWouldRefresh, poolSize: pool.length,
+      queuePtr: profileJson._queuePtr || 0, wouldMovePtrTo: _v2Ptr, queueLength: _v2Queue.length,
+      textSearchCalls: 0, detailsCalls: 0, searchLog: _v2SearchLog, blocked: env._dryBlocked
+    };
   }
 
   /* Save queue pointer */
@@ -7217,14 +7337,6 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   });
   if (_v2Picked.length > 5) _v2Picked = _v2Picked.slice(0, 5);
 
-  if (dryRun) {
-    return {
-      status: 'ok', dryRun: true, found: _v2Picked.length,
-      picks: _v2Picked.map(function(p) { return { name: p.name, group: p._groupName, fitScore: p.fitScore, fitReason: p.fitReason, phone: p.phone, address: p.address }; }),
-      textSearchCalls: _v2TextSearches, detailsCalls: _v2Details, searchLog: _v2SearchLog
-    };
-  }
-
   /* ── Generate messages (Haiku) ── */
   try {
     _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson._areas && profileJson._areas.home) || (profileJson.areas && profileJson.areas[0]) || '');
@@ -7304,7 +7416,11 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
 
 /* ── Main lead generation — pool-first, max 1-2 Text Search/day ── */
 async function runLeadsForFirm(env, firmCode, day, cost, opts) {
-  var dryRun = opts && opts.dryRun;
+  var dryRun = !!(opts && opts.dryRun);
+  /* Wrapped before the first read: getLeadProfile can write when it migrates */
+  if (dryRun) env = dryRunEnv(env);
+  var _dryWouldSearch = []; /* Dry run: paid searches a real run would make */
+  var _dryWouldUpgrade = false;
   var scheduled = opts && opts.scheduled;
   var allDrops = []; /* collects drop reasons across all stages */
   var profileJson = await getLeadProfile(env, firmCode);
@@ -7396,6 +7512,9 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   /* Self-healing: rebuild lead profile from analysis if missing (requires context) */
   if (!profileJson) {
     if (!context) return { status: 'no_context' };
+    /* Dry run: rebuilding needs a paid AI call and a profile save */
+    if (dryRun) return { status: 'would_rebuild_profile', dryRun: true, found: 0, picks: [], wouldSearch: [],
+      wouldRebuildProfile: true, textSearchCalls: 0, detailsCalls: 0, blocked: env._dryBlocked };
     var _rbErrMsg = '';
     try {
       profileJson = await rebuildLeadProfile(env, firmCode, context, city, cost);
@@ -7411,7 +7530,10 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     return _runLeadsV2(env, firmCode, day, profileJson, cost, opts);
   }
   /* Spec 7: existing firms without intelligence profile get one on their next scheduled run */
-  if (scheduled && !profileJson.version) {
+  if (dryRun) {
+    /* Upgrade is a paid AI call plus a profile save: report it, preview the old path */
+    _dryWouldUpgrade = !profileJson.version;
+  } else if (scheduled && !profileJson.version) {
     try {
       var _upgProfile = await upgradeToIntelligenceProfile(env, firmCode, profileJson, cost);
       if (_upgProfile && _upgProfile.version === 2) {
@@ -7582,6 +7704,16 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
      Returns count of NEW candidates added to pool (0 = group exhausted). */
   var _searchedGroupNames = new Set();
   var _exhaustedGroups = new Set(); /* Groups that returned 0 new candidates */
+  /* AI fit check. Dry run skips the paid call and passes candidates through. */
+  async function _scoreFit(cands, groupName) {
+    if (dryRun) {
+      return cands.map(function(c) {
+        return Object.assign({}, c, { fitScore: null, fitReason: 'Not scored (dry run skips the AI fit check)' });
+      });
+    }
+    return scoreLeadFit(env, cands, profileJson, groupName, context, cost);
+  }
+
   async function _searchOneGroup(gIdx, aIdx) {
     var g = enabledGroups[gIdx % enabledGroups.length];
     var qs = g.queries || [];
@@ -7593,6 +7725,22 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     var sLat = ac ? ac.lat : _defLat;
     var sLng = ac ? ac.lng : _defLng;
 
+    /* Dry run: free IDs-only check, then record the search a real run would pay for */
+    if (dryRun) {
+      textSearchCalls++;
+      _searchedGroupNames.add(g.name);
+      var _dryNew = null; /* null = unknown (no coordinates yet, or check failed) */
+      if (sLat && sLng) {
+        try {
+          var _dryIds = await placesTextSearchIdsOnly(env, sq, sLat, sLng, radiusM / 1000, 20, '');
+          _dryNew = _dryIds.filter(function(id) { return !existingPlaceIds.has(id); }).length;
+        } catch (_dryE) {}
+      }
+      _dryWouldSearch.push({ route: g.name, area: ar, query: sq, radiusKm: radiusM / 1000, newIds: _dryNew, needsGeocode: !sLat && !sLng });
+      if (_dryNew === 0) _exhaustedGroups.add(g.name);
+      return _dryNew || 0;
+    }
+
     /* Geocode if missing — does NOT count toward textSearchCalls */
     if (!sLat && !sLng) {
       try {
@@ -7602,7 +7750,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
           sLat = geoR[0].lat; sLng = geoR[0].lng;
           if (!profileJson.areaCoords) profileJson.areaCoords = {};
           profileJson.areaCoords[ar] = { lat: sLat, lng: sLng };
-          if (!dryRun) { try { await saveLeadProfile(env, firmCode, profileJson); } catch(e2) {} }
+          try { await saveLeadProfile(env, firmCode, profileJson); } catch(e2) {}
         }
       } catch (e) { shortfallReasons.push('geo_failed:' + ar); }
     }
@@ -7634,7 +7782,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       var fRes = await filterPlacesCandidates(env, firmCode, res, profileJson, ownCategory);
       droppedByType += fRes.droppedByType;
       if (fRes.drops) allDrops = allDrops.concat(fRes.drops);
-      if (!dryRun) await writePool(env, firmCode, fRes.candidates, _v1PoolOpts);
+      await writePool(env, firmCode, fRes.candidates, _v1PoolOpts);
       pool = pool.concat(fRes.candidates);
       if (textSearchCalls > 1) shortfallReasons.push('extra_search:' + g.name);
       /* Track exhausted groups: 0 new candidates means this group is dry in home area */
@@ -7668,7 +7816,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
             var _nbFilt = await filterPlacesCandidates(env, firmCode, _nbRes, profileJson, ownCategory);
             droppedByType += _nbFilt.droppedByType;
             if (_nbFilt.drops) allDrops = allDrops.concat(_nbFilt.drops);
-            if (!dryRun) await writePool(env, firmCode, _nbFilt.candidates, _v1PoolOpts);
+            await writePool(env, firmCode, _nbFilt.candidates, _v1PoolOpts);
             pool = pool.concat(_nbFilt.candidates);
             if (_nbFilt.candidates.length > 0) {
               _nbFound = true;
@@ -7693,7 +7841,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     } catch (e) {
       textSearchCalls++; /* Count failed searches toward limit to prevent infinite retry */
       shortfallReasons.push('search_failed:' + g.name + ':' + String(e.message || e).slice(0, 100));
-      if (!dryRun) await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'places_search', message: String(e.message || e) });
+      await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'places_search', message: String(e.message || e) });
       return 0;
     }
   }
@@ -7796,7 +7944,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   /* Score and pick after 1st search */
   _dedupeAndEnrich();
   if (pool.length > 0) {
-    scored = await scoreLeadFit(env, pool, profileJson, pool[0]._groupName, context, cost);
+    scored = await _scoreFit(pool, pool[0]._groupName);
     droppedByFit += pool.length - scored.length;
     var _scoredIds1 = new Set(scored.map(function(s) { return s.placeId; }));
     pool.forEach(function(p) { if (!_scoredIds1.has(p.placeId)) allDrops.push({ name: p.name, reason: 'fit_below_6' }); });
@@ -7849,7 +7997,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     });
     if (newCandidates.length > 0) {
       try {
-        var newScored = await scoreLeadFit(env, newCandidates, profileJson, newCandidates[0]._groupName, context, cost);
+        var newScored = await _scoreFit(newCandidates, newCandidates[0]._groupName);
         droppedByFit += newCandidates.length - newScored.length;
         var _scoredIdsN = new Set(newScored.map(function(s) { return s.placeId; }));
         newCandidates.forEach(function(p) { if (!_scoredIdsN.has(p.placeId)) allDrops.push({ name: p.name, reason: 'fit_below_6' }); });
@@ -7883,7 +8031,10 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     var _expCoord = (profileJson.areaCoords || {})[_expArea];
     var _expLat = _expCoord ? _expCoord.lat : _defLat;
     var _expLng = _expCoord ? _expCoord.lng : _defLng;
-    if (_expLat && _expLng && textSearchCalls < MAX_SEARCHES) {
+    if (dryRun) {
+      _dryWouldSearch.push({ route: _expG.name, area: _expArea, query: _expQ + ' near ' + _expArea + (city ? ', ' + city : ''),
+        radiusKm: _expRadius / 1000, newIds: null, note: '2x radius, only if still short of 5' });
+    } else if (_expLat && _expLng && textSearchCalls < MAX_SEARCHES) {
       try {
         var _expSq = _expQ + ' near ' + _expArea + (city ? ', ' + city : '');
         var _expRes = await placesTextSearch(env, _expSq, _expLat, _expLng, _expRadius, 20);
@@ -7906,7 +8057,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         var _expFilt = await filterPlacesCandidates(env, firmCode, _expRes, profileJson, ownCategory);
         droppedByType += _expFilt.droppedByType;
         if (_expFilt.drops) allDrops = allDrops.concat(_expFilt.drops);
-        if (!dryRun) await writePool(env, firmCode, _expFilt.candidates, _v1PoolOpts);
+        await writePool(env, firmCode, _expFilt.candidates, _v1PoolOpts);
         pool = pool.concat(_expFilt.candidates);
         _dedupeAndEnrich();
         var _expNew = pool.filter(function(p) {
@@ -7915,7 +8066,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         });
         if (_expNew.length > 0) {
           try {
-            var _expScored = await scoreLeadFit(env, _expNew, profileJson, _expNew[0]._groupName, context, cost);
+            var _expScored = await _scoreFit(_expNew, _expNew[0]._groupName);
             droppedByFit += _expNew.length - _expScored.length;
             scored = scored.concat(_expScored);
           } catch (e) { shortfallReasons.push('score_failed_expand:' + String(e.message || e).slice(0, 100)); }
@@ -7948,7 +8099,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       });
       if (_retryCandidates.length > 0) {
         try {
-          var _retryScored = await scoreLeadFit(env, _retryCandidates, profileJson, _retryCandidates[0]._groupName, context, cost);
+          var _retryScored = await _scoreFit(_retryCandidates, _retryCandidates[0]._groupName);
           droppedByFit += _retryCandidates.length - _retryScored.length;
           scored = scored.concat(_retryScored);
         } catch (e) { shortfallReasons.push('score_failed_safety:' + String(e.message || e).slice(0, 100)); }
@@ -7958,6 +8109,24 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       groupCounts = _retryBp.groupCounts;
       if (_retryBp.capRelaxed) shortfallReasons.push('cap_relaxed:safety_retry');
     }
+  }
+
+  /* ── Dry run ends here: before cost records, Place Details, website fetches,
+     AI messages and every D1/KV write. Picks come from the pool only. ── */
+  if (dryRun) {
+    var dropCounts = {};
+    allDrops.forEach(function(d) { dropCounts[d.reason] = (dropCounts[d.reason] || 0) + 1; });
+    return { status: (picked.length > 0 || _dryWouldSearch.length > 0) ? 'ok' : 'no_leads',
+             dryRun: true, found: picked.length,
+             picks: picked.map(function(p) {
+               return { name: p.name, group: p._groupName, fitScore: p.fitScore, fitReason: p.fitReason,
+                        rating: p.rating, reviews: p.reviews, address: p.address, phone: p.phone,
+                        website: p.website, primaryType: p.primaryType || '' };
+             }),
+             wouldSearch: _dryWouldSearch, wouldSpendUsd: _dryWouldSearch.length * PLACES_TEXT_SEARCH_COST,
+             wouldUpgradeProfile: _dryWouldUpgrade,
+             drops: allDrops, dropCounts: dropCounts, textSearchCalls: 0, detailsCalls: 0,
+             poolSize: pool.length, shortfall: shortfallReasons, blocked: env._dryBlocked };
   }
 
   /* Record ALL Places text search cost exactly once (after main + safety searches) */
@@ -8034,23 +8203,6 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   });
   /* Safety cap — PICK_TARGET is already 5, but guard against edge cases */
   if (picked.length > 5) picked = picked.slice(0, 5);
-
-  /* ── Dry run: skip messages, pool removal, D1 save, KV cache ── */
-  if (dryRun) {
-    var dryPicks = picked.map(function(p) {
-      return { name: p.name, group: p._groupName, fitScore: p.fitScore, fitReason: p.fitReason,
-               rating: p.rating, reviews: p.reviews, address: p.address, phone: p.phone,
-               website: p.website, primaryType: p.primaryType || '', channels: p.channels };
-    });
-    /* Aggregate drop counts by reason */
-    var dropCounts = {};
-    allDrops.forEach(function(d) { dropCounts[d.reason] = (dropCounts[d.reason] || 0) + 1; });
-    return { status: 'ok', dryRun: true, found: picked.length, picks: dryPicks,
-             drops: allDrops, dropCounts: dropCounts,
-             textSearchCalls: textSearchCalls, detailsCalls: detailsCalls,
-             poolSize: pool.length, droppedByType: droppedByType, droppedByFit: droppedByFit,
-             shortfall: shortfallReasons, expandedAreas: _expandedAreas };
-  }
 
   /* Generate messages — retry once on total failure, never discard paid leads */
   try {
@@ -9407,14 +9559,36 @@ async function _collectActiveFirms(env, prefix) {
 }
 
 /* prepareForFirm — build news + Scout's Move, store in prep:{firm}:{day} */
-async function _prepareForFirm(env, firmCode, day, currentSlot) {
+async function _prepareForFirm(env, firmCode, day, currentSlot, prepOpts) {
   var pt0 = Date.now();
+  var dryRun = !!(prepOpts && prepOpts.dryRun);
+  if (dryRun) env = dryRunEnv(env);
   var result = { newsStatus: 'skipped', moveStatus: 'skipped', news: null, move: null };
   var cost = newCostAccum();
 
   /* Guard: deleted/inactive firm */
   var _pfActive = await _isFirmActiveForEmail(env, firmCode);
   if (!_pfActive) return { status: 'firm_inactive', firmCode: firmCode };
+
+  /* Dry run: read cached news/move only (building them costs AI calls),
+     preview the leads, save nothing. */
+  if (dryRun) {
+    var _pdNews = await env.G7_KV.get('news:firm:' + firmCode + ':' + day);
+    result.newsStatus = _pdNews ? 'dry_run_cached' : 'dry_run_would_build';
+    result.move = await env.G7_KV.get('move:' + firmCode + ':' + day, 'json');
+    result.moveStatus = result.move ? 'dry_run_cached' : 'dry_run_would_build';
+    try {
+      result.dryLeads = await runLeadsForFirm(env, firmCode, day, cost, { scheduled: true, dryRun: true });
+      result.leadsStatus = result.dryLeads.status;
+      result.leadsFound = result.dryLeads.found || 0;
+    } catch (e) {
+      result.leadsStatus = 'error';
+      result.leadsError = String(e.message || e).slice(0, 200);
+    }
+    result.dryRun = true;
+    result.totalMs = Date.now() - pt0;
+    return result;
+  }
 
   var saved = await getMarketContext(env, firmCode);
   if (saved && saved.context) {
@@ -9479,6 +9653,7 @@ async function _prepareForFirm(env, firmCode, day, currentSlot) {
 async function _sendForFirm(env, firmCode, day, sendOpts) {
   var st0 = Date.now();
   var dryRun = !!(sendOpts && sendOpts.dryRun);
+  if (dryRun) env = dryRunEnv(env);
   var emailTime = (sendOpts && sendOpts.emailTime) || '08:00';
   var currentSlot = (sendOpts && sendOpts.currentSlot) || '';
   var result = {};
@@ -9494,7 +9669,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
   if (!prep) {
     console.log(JSON.stringify({ prep_fallback: firmCode, day: day }));
     result.prepFallback = true;
-    try { prep = await _prepareForFirm(env, firmCode, day, currentSlot || 'fallback'); } catch (e) {
+    try { prep = await _prepareForFirm(env, firmCode, day, currentSlot || 'fallback', { dryRun: dryRun }); } catch (e) {
       prep = null;
       result.prepFallbackError = String(e.message || e).slice(0, 200);
     }
@@ -9517,12 +9692,15 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
     var lt0 = Date.now();
     var lCost = newCostAccum();
     try {
-      var lResult = await runLeadsForFirm(env, firmCode, day, lCost, { scheduled: true, dryRun: dryRun });
-      await flushCost(env, day, firmCode, lCost);
+      /* Dry run: reuse the preview from the prep fallback if there is one */
+      var lResult = (dryRun && prep && prep.dryLeads) ||
+        await runLeadsForFirm(env, firmCode, day, lCost, { scheduled: true, dryRun: dryRun });
+      if (dryRun) result.dryLeads = lResult;
+      else await flushCost(env, day, firmCode, lCost);
       result.leadsStatus = lResult.status;
       result.leadsFound = lResult.found || 0;
     } catch (e) {
-      await flushCost(env, day, firmCode, lCost);
+      if (!dryRun) await flushCost(env, day, firmCode, lCost);
       result.leadsStatus = 'error';
     }
     result.leadsMs = Date.now() - lt0;
@@ -9544,7 +9722,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
   /* 2. Morning email */
   var met0 = Date.now();
   try {
-    var meResult = await sendMorningLeadsEmail(env, firmCode, day, { move: move, dryRun: dryRun });
+    var meResult = await sendMorningLeadsEmail(env, firmCode, day, { move: move, dryRun: dryRun, dryLeads: result.dryLeads });
     result.morningEmailStatus = meResult.status;
     result.morningEmailResendId = meResult.resendId || null;
     if (meResult.leadCount != null) result.leadCount = meResult.leadCount;
@@ -9558,7 +9736,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
   /* 3. News email */
   var net0 = Date.now();
   try {
-    var neResult = await sendNewsEmail(env, firmCode, day);
+    var neResult = await sendNewsEmail(env, firmCode, day, { dryRun: dryRun });
     result.newsEmailStatus = neResult.status;
     result.newsEmailResendId = neResult.resendId || null;
   } catch (e) {
@@ -9579,7 +9757,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
   result.totalMs = Date.now() - st0;
 
   /* Per-firm report */
-  await saveCronReport(env, firmCode, day, 'send', result);
+  if (!dryRun) await saveCronReport(env, firmCode, day, 'send', result);
 
   return result;
 }
@@ -10669,8 +10847,10 @@ export default {
         simReport.matchedFirms = simFirms.length;
       }
 
-      /* If force, clear dedupe keys for target firms (filtered set) */
-      if (simForce) {
+      /* If force, clear dedupe keys for target firms (filtered set).
+         Never in a dry run: these are deletes (email_log, cron_reports, KV). */
+      if (simForce && simDryRun) simReport.forceIgnored = 'dry run never deletes';
+      if (simForce && !simDryRun) {
         var _forcePrep = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
         var _forceSend = simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
         var _forceTargets = (simPhase === 'both') ? _forcePrep.concat(_forceSend) : (simPhase === 'send') ? _forceSend : _forcePrep;
@@ -10695,14 +10875,14 @@ export default {
         if (simPhase === 'prepare' || simPhase === 'both') {
           var _sqPrep = _hasFirmsFilter ? simFirms : simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
           for (var _sqi = 0; _sqi < _sqPrep.length; _sqi++) {
-            await env.CRON_QUEUE.send({ type: 'prepare', firmCode: _sqPrep[_sqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqPrep[_sqi].emailTime });
+            await env.CRON_QUEUE.send({ type: 'prepare', firmCode: _sqPrep[_sqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqPrep[_sqi].emailTime, dryRun: simDryRun });
             _simEnq.prepare++;
           }
         }
         if (simPhase === 'send' || simPhase === 'both') {
           var _sqSend = _hasFirmsFilter ? simFirms.filter(function(f) { return f.emailOn; }) : simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
           for (var _ssqi = 0; _ssqi < _sqSend.length; _ssqi++) {
-            await env.CRON_QUEUE.send({ type: 'send', firmCode: _sqSend[_ssqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqSend[_ssqi].emailTime });
+            await env.CRON_QUEUE.send({ type: 'send', firmCode: _sqSend[_ssqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqSend[_ssqi].emailTime, dryRun: simDryRun });
             _simEnq.send++;
           }
         }
@@ -10718,13 +10898,13 @@ export default {
         for (var spi = 0; spi < toPrepare.length; spi++) {
           if (Date.now() - simT0 > SIM_BUDGET) { simReport.budgetExceeded = true; break; }
           var spFirm = toPrepare[spi].firmCode;
-          if (!simForce && await env.G7_KV.get('prep:' + spFirm + ':' + simDay)) {
+          if (!simForce && !simDryRun && await env.G7_KV.get('prep:' + spFirm + ':' + simDay)) {
             simReport.firms.push({ firm: spFirm, action: 'prep_skipped' });
             continue;
           }
           try {
-            var spR = await _prepareForFirm(env, spFirm, simDay, simSlot);
-            simReport.firms.push({ firm: spFirm, action: 'prepared', totalMs: spR.totalMs, newsStatus: spR.newsStatus, moveStatus: spR.moveStatus, leadsStatus: spR.leadsStatus, leadsFound: spR.leadsFound, newsMs: spR.newsMs, moveMs: spR.moveMs, leadsMs: spR.leadsMs });
+            var spR = await _prepareForFirm(env, spFirm, simDay, simSlot, { dryRun: simDryRun });
+            simReport.firms.push({ firm: spFirm, action: simDryRun ? 'dry_run_prepare' : 'prepared', dryLeads: dryLeadSummary(spR.dryLeads) || undefined, totalMs: spR.totalMs, newsStatus: spR.newsStatus, moveStatus: spR.moveStatus, leadsStatus: spR.leadsStatus, leadsFound: spR.leadsFound, newsMs: spR.newsMs, moveMs: spR.moveMs, leadsMs: spR.leadsMs });
           } catch (e) {
             simReport.firms.push({ firm: spFirm, action: 'prep_error', error: String(e.message || e).slice(0, 200) });
           }
@@ -10738,7 +10918,7 @@ export default {
           var ssFirm = toSend[ssi].firmCode;
           try {
             var ssR = await _sendForFirm(env, ssFirm, simDay, { dryRun: simDryRun, emailTime: toSend[ssi].emailTime, currentSlot: simSlot });
-            simReport.firms.push({ firm: ssFirm, action: 'sent', totalMs: ssR.totalMs, leadsStatus: ssR.leadsStatus, leadsFound: ssR.leadsFound, morningEmailStatus: ssR.morningEmailStatus, morningEmailResendId: ssR.morningEmailResendId, newsEmailStatus: ssR.newsEmailStatus, moveMissing: ssR.moveMissing, leadsMs: ssR.leadsMs, morningEmailMs: ssR.morningEmailMs, newsEmailMs: ssR.newsEmailMs, leadCount: ssR.leadCount, followUpCount: ssR.followUpCount });
+            simReport.firms.push({ firm: ssFirm, action: simDryRun ? 'dry_run_send' : 'sent', dryLeads: dryLeadSummary(ssR.dryLeads) || undefined, totalMs: ssR.totalMs, leadsStatus: ssR.leadsStatus, leadsFound: ssR.leadsFound, morningEmailStatus: ssR.morningEmailStatus, morningEmailResendId: ssR.morningEmailResendId, newsEmailStatus: ssR.newsEmailStatus, moveMissing: ssR.moveMissing, leadsMs: ssR.leadsMs, morningEmailMs: ssR.morningEmailMs, newsEmailMs: ssR.newsEmailMs, leadCount: ssR.leadCount, followUpCount: ssR.followUpCount });
           } catch (e) {
             simReport.firms.push({ firm: ssFirm, action: 'send_error', error: String(e.message || e).slice(0, 200) });
           }
@@ -10821,8 +11001,11 @@ export default {
       try {
         /* Generate Scout's Move if context exists */
         var _meMove = null;
-        var _meSaved = await getMarketContext(env, _meFirm);
-        if (_meSaved && _meSaved.context) {
+        var _meSaved = body.dryRun ? null : await getMarketContext(env, _meFirm);
+        if (body.dryRun) {
+          /* Dry run: show today's cached move if there is one, never build it */
+          _meMove = await env.G7_KV.get('move:' + _meFirm + ':' + _meDay, 'json');
+        } else if (_meSaved && _meSaved.context) {
           var _meCost = newCostAccum();
           var _meUser2 = await env.G7_KV.get('auth:users:' + _meFirm, 'json') || {};
           var _mePrefs;
@@ -10870,6 +11053,8 @@ export default {
       if (!_anFirm) return jsonResponse({ error: 'firmCode required' }, 400);
       var _anDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
       try {
+        /* Dry run: preview from today's cache only */
+        if (body.dryRun) return jsonResponse(await sendNewsEmail(env, _anFirm, _anDay, { dryRun: true }));
         /* Generate news if not cached */
         var _anSaved = await getMarketContext(env, _anFirm);
         if (!_anSaved || !_anSaved.context) return jsonResponse({ error: 'no_context — run analysis first' }, 400);
@@ -16079,6 +16264,27 @@ export default {
       });
     }
 
+    // ── POST /admin/firms/deleted — dev-only: soft-deleted firm codes ──
+    // Users live in KV, not D1. Returns only { firmCode, deleted_at }, never the record.
+    if (request.method === 'POST' && path === '/admin/firms/deleted') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _dfBody;
+      try { _dfBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_dfBody.adminPassword || _dfBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
+      var _dfOut = [], _dfScanned = 0, _dfCursor;
+      do {
+        var _dfPage = await env.G7_KV.list({ prefix: 'auth:users:', cursor: _dfCursor });
+        _dfScanned += _dfPage.keys.length;
+        var _dfRows = await Promise.all(_dfPage.keys.map(async function(k) {
+          var u = await env.G7_KV.get(k.name, 'json');
+          return u && u.deleted_at ? { firmCode: k.name.slice('auth:users:'.length), deleted_at: u.deleted_at } : null;
+        }));
+        _dfOut = _dfOut.concat(_dfRows.filter(Boolean));
+        _dfCursor = _dfPage.list_complete ? undefined : _dfPage.cursor;
+      } while (_dfCursor);
+      return jsonResponse({ firms: _dfOut, scanned: _dfScanned });
+    }
+
     // ── POST /admin/firms/soft-delete — dev-only: soft-delete a test firm ──
     // Sets deleted_at on the user record. Login returns 403.
     if (request.method === 'POST' && path === '/admin/firms/soft-delete') {
@@ -16718,7 +16924,8 @@ export default {
   },
 
   /* ── Queue consumer: processes one cron job per message ──
-     Message body: { type: "prepare"|"send", firmCode, day, slot, emailTime }
+     Message body: { type: "prepare"|"send", firmCode, day, slot, emailTime, dryRun? }
+     dryRun jobs write nothing; their result goes to the worker log only.
      max_batch_size = 1 in wrangler.toml so each invocation = one firm.
      max_retries = 3, dead_letter_queue = g7-cron-dev-dlq. */
   async queue(batch, env) {
@@ -16736,26 +16943,28 @@ export default {
 
         if (job.type === 'prepare') {
           /* Skip if already prepared (idempotent) */
-          if (await env.G7_KV.get('prep:' + job.firmCode + ':' + job.day)) {
+          if (!job.dryRun && await env.G7_KV.get('prep:' + job.firmCode + ':' + job.day)) {
             console.log(JSON.stringify({ queue_skip: 'already_prepared', firm: job.firmCode }));
             msg.ack();
             continue;
           }
-          await _prepareForFirm(env, job.firmCode, job.day, job.slot);
+          var _qpR = await _prepareForFirm(env, job.firmCode, job.day, job.slot, { dryRun: !!job.dryRun });
+          if (job.dryRun) console.log(JSON.stringify({ queue_dry_run: 'prepare', firm: job.firmCode, newsStatus: _qpR.newsStatus, moveStatus: _qpR.moveStatus, leads: dryLeadSummary(_qpR.dryLeads) }));
           msg.ack();
 
         } else if (job.type === 'send') {
           /* Skip if morning email already sent (idempotent) */
-          if (await emailAlreadySent(env, job.firmCode, job.day, 'morning')) {
+          if (!job.dryRun && await emailAlreadySent(env, job.firmCode, job.day, 'morning')) {
             console.log(JSON.stringify({ queue_skip: 'already_sent', firm: job.firmCode }));
             msg.ack();
             continue;
           }
-          await _sendForFirm(env, job.firmCode, job.day, { emailTime: job.emailTime, currentSlot: job.slot });
+          var _qsR = await _sendForFirm(env, job.firmCode, job.day, { emailTime: job.emailTime, currentSlot: job.slot, dryRun: !!job.dryRun });
+          if (job.dryRun) console.log(JSON.stringify({ queue_dry_run: 'send', firm: job.firmCode, leadsStatus: _qsR.leadsStatus, leadsFound: _qsR.leadsFound, morningEmailStatus: _qsR.morningEmailStatus, newsEmailStatus: _qsR.newsEmailStatus, leads: dryLeadSummary(_qsR.dryLeads) }));
           msg.ack();
 
         } else if (job.type === 'weekly') {
-          await sendWeeklyEmail(env, job.firmCode, {});
+          await sendWeeklyEmail(env, job.firmCode, { dryRun: !!job.dryRun });
           msg.ack();
 
         } else if (job.type === 'billing') {
@@ -16769,6 +16978,8 @@ export default {
 
       } catch (e) {
         console.error(JSON.stringify({ queue_error: job.type, firm: job.firmCode, attempt: msg.attempts + 1, error: String(e.message || e).slice(0, 300) }));
+        /* A failed dry run is only logged: no error row, no retry */
+        if (job.dryRun) { msg.ack(); continue; }
         try { await recordError(env, { source: 'worker', route: 'queue', firmCode: job.firmCode, kind: 'queue_' + job.type, message: String(e.message || e).slice(0, 300) }); } catch (e2) {}
         msg.retry();
       }

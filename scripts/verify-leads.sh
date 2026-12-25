@@ -29,7 +29,7 @@ if [ ! -f "$ENV_FILE" ]; then
   echo "ERROR: $ENV_FILE not found. Create it with ADMIN_PASSWORD=..."
   exit 1
 fi
-ADMIN_PW=$(grep -E '^ADMIN_PASSWORD=' "$ENV_FILE" | head -1 | cut -d= -f2- | tr -d '"' | tr -d "'")
+ADMIN_PW=$(source "$ENV_FILE" >/dev/null 2>&1; printf '%s' "${ADMIN_PASSWORD:-}")
 if [ -z "$ADMIN_PW" ]; then
   echo "ERROR: ADMIN_PASSWORD not found in $ENV_FILE"
   exit 1
@@ -186,23 +186,34 @@ fi
 # ── 8. Deleted/inactive firms must not appear in email_log ──
 echo ""
 echo "8. Deleted/inactive firms in email_log (last 7 days)"
-DEL_EMAIL=$(curl -s -X POST -H "Content-Type: application/json" \
-  -d "{\"adminPassword\":\"$ADMIN_PW\",\"query\":\"SELECT e.firm_code, e.day, e.kind, e.sent_at FROM email_log e JOIN auth_users u ON u.firm_code = e.firm_code WHERE u.deleted_at IS NOT NULL AND e.sent_at >= datetime('now', '-7 days') LIMIT 10\"}" \
-  "$DEV/admin/d1" 2>/dev/null || echo '{"results":[]}')
-DEL_EMAIL_CNT=$(echo "$DEL_EMAIL" | python3 -c "
+# Users live in KV (there is no auth_users table), so a dev-only route returns
+# just the deleted firm codes. An email counts only if sent AFTER the deletion.
+DEL_FIRMS=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d "{\"adminPassword\":\"$ADMIN_PW\"}" "$DEV/admin/firms/deleted" 2>/dev/null || echo '{}')
+RECENT_EMAILS=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d "{\"adminPassword\":\"$ADMIN_PW\",\"query\":\"SELECT firm_code, kind, sent_at FROM email_log WHERE sent_at >= strftime('%Y-%m-%dT%H:%M:%fZ','now','-7 days')\"}" \
+  "$DEV/admin/d1" 2>/dev/null || echo '{}')
+DEL_CHECK=$(printf '%s\n%s\n' "$DEL_FIRMS" "$RECENT_EMAILS" | python3 -c "
 import sys, json
 try:
-  d = json.load(sys.stdin)
-  rows = d.get('results', d.get('result', {}).get('results', []))
-  print(len(rows) if isinstance(rows, list) else -1)
-except: print(-1)
-" 2>/dev/null || echo "-1")
-if [ "$DEL_EMAIL_CNT" = "0" ]; then
-  pass "No emails sent to deleted firms in last 7 days"
-elif [ "$DEL_EMAIL_CNT" = "-1" ]; then
-  echo "  SKIP  Could not query D1 for deleted-firm email check"
+  firms = json.loads(sys.stdin.readline())
+  mails = json.loads(sys.stdin.readline())
+  gone = {f['firmCode']: f['deleted_at'] for f in firms['firms']}
+  rows = mails['results']
+  bad = [m for m in rows if m['firm_code'] in gone and m['sent_at'] > gone[m['firm_code']]]
+  print('%d|%d deleted firms, %d emails checked|%s' % (len(bad), len(gone), len(rows),
+    ', '.join('%s %s %s' % (m['firm_code'], m['kind'], m['sent_at']) for m in bad[:10])))
+except Exception as e:
+  print('-1|could not read firms or email_log: %s|' % type(e).__name__)
+" 2>/dev/null || echo "-1|check crashed|")
+DEL_CNT=$(echo "$DEL_CHECK" | cut -d'|' -f1)
+DEL_INFO=$(echo "$DEL_CHECK" | cut -d'|' -f2)
+if [ "$DEL_CNT" = "0" ]; then
+  pass "No emails sent to firms after deletion ($DEL_INFO)"
+elif [ "$DEL_CNT" = "-1" ]; then
+  fail "Deleted-firm email check did not run: $DEL_INFO"
 else
-  fail "Deleted firms received $DEL_EMAIL_CNT email(s) in last 7 days"
+  fail "$DEL_CNT email(s) sent after deletion ($DEL_INFO): $(echo "$DEL_CHECK" | cut -d'|' -f3)"
 fi
 
 # ── 9. ESLint (no-undef errors = broken references) ──
