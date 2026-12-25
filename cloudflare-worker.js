@@ -1396,6 +1396,25 @@ function assertNotDryRun(env, what) {
   throw new Error('dry run: paid call blocked (' + what + ')');
 }
 
+/* Guard for admin routes that take a day. Returns an error body, or null if OK.
+   A real run on a future day fills in that day's lead_runs, email_log and costs,
+   so the real morning run later skips the firm. Only a dry run may look ahead.
+   A malformed day is refused too: it used to fall back to today silently. */
+function adminDayError(day, dryRun) {
+  if (day === undefined || day === null || day === '') return null; /* means today */
+  var d = String(day);
+  var parsed = /^\d{4}-\d{2}-\d{2}$/.test(d) ? new Date(d + 'T00:00:00Z') : null;
+  if (!parsed || isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 10) !== d) {
+    return { error: 'invalid_day', detail: 'day must be a real date, YYYY-MM-DD.' };
+  }
+  var today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  if (d > today && !dryRun) {
+    return { error: 'future_day_requires_dry_run', day: d, today: today,
+      detail: 'A real run cannot use a day after today (IST). Use a dry run instead.' };
+  }
+  return null;
+}
+
 /* Dry-run lead result trimmed for cron reports and logs (no phone numbers). */
 function dryLeadSummary(r) {
   if (!r) return null;
@@ -10834,7 +10853,8 @@ export default {
     // ── POST /admin/cron/simulate ──────────────────────────────────────────
     // Runs the cron pipeline for a simulated IST time slot.
     // Body: { adminPassword, istTime: "08:00", phase?: "prepare"|"send"|"both",
-    //         wallBudget?: ms, dryRun?: bool }
+    //         wallBudget?: ms, dryRun?: bool, day?: "YYYY-MM-DD" }
+    // A day after today (IST) is refused unless dryRun is true.
     if (request.method === 'POST' && path === '/admin/cron/simulate') {
       if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
       var body;
@@ -10848,6 +10868,8 @@ export default {
       var simDryRun = !!body.dryRun;
       var simForce = !!body.force;
       var simUseQueue = !!body.useQueue;
+      var simDayErr = adminDayError(body.day, simDryRun);
+      if (simDayErr) return jsonResponse(simDayErr, 400);
       var ist = new Date(Date.now() + 5.5 * 3600 * 1000);
       var simDay = (body.day && /^\d{4}-\d{2}-\d{2}$/.test(String(body.day))) ? String(body.day) : ist.toISOString().slice(0, 10);
       var SIM_BUDGET = body.wallBudget || 120000;
@@ -13598,6 +13620,11 @@ export default {
       if (!_glBody.adminPassword || _glBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       var _glFirm = String(_glBody.firmCode || '').toUpperCase().trim();
       if (!_glFirm || _glFirm.length < 3) return jsonResponse({ error: 'firmCode required (min 3 chars)' }, 400);
+
+      /* This route has no dry-run mode, so a future day is always refused
+         (preview one with /admin/leads/dry-run and dayOffset). */
+      var _glDayErr = adminDayError(_glBody.day, false);
+      if (_glDayErr) return jsonResponse(_glDayErr, 400);
 
       var _glDay = (_glBody.day && /^\d{4}-\d{2}-\d{2}$/.test(String(_glBody.day)))
         ? String(_glBody.day)

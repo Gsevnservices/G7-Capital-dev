@@ -249,6 +249,31 @@ else
   fail "Cap counts side buckets: ${CAP_BUCKET#*|}"
 fi
 
+# ── 8c. Real runs on a future day are refused ──
+echo ""
+echo "8c. Future-day real runs refused (simulate, generate-leads)"
+# Uses firm codes that do not exist, so nothing runs even if the guard is missing.
+FUTURE_DAY=$(python3 -c "import datetime as d; print((d.datetime.now(d.timezone.utc)+d.timedelta(hours=5.5,days=2)).date())")
+for ROUTE in "cron/simulate" "generate-leads"; do
+  FD=$(curl -s -X POST -H "Content-Type: application/json" \
+    -d "{\"adminPassword\":\"$ADMIN_PW\",\"istTime\":\"08:00\",\"day\":\"$FUTURE_DAY\",\"firms\":[\"NOFIRM\"],\"firmCode\":\"NOFIRM\"}" \
+    "$DEV/admin/$ROUTE")
+  FD_ERR=$(echo "$FD" | python3 -c "import sys,json; print(json.load(sys.stdin).get('error','none'))" 2>/dev/null || echo "?")
+  if [ "$FD_ERR" = "future_day_requires_dry_run" ]; then
+    pass "/admin/$ROUTE refuses $FUTURE_DAY"
+  else
+    fail "/admin/$ROUTE did not refuse $FUTURE_DAY (error=$FD_ERR)"
+  fi
+done
+FD_DRY=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d "{\"adminPassword\":\"$ADMIN_PW\",\"istTime\":\"08:00\",\"day\":\"$FUTURE_DAY\",\"firms\":[\"NOFIRM\"],\"dryRun\":true}" \
+  "$DEV/admin/cron/simulate" | python3 -c "import sys,json; d=json.load(sys.stdin); print(d.get('error') or (d.get('dryRun') and d.get('day')))" 2>/dev/null || echo "?")
+if [ "$FD_DRY" = "$FUTURE_DAY" ]; then
+  pass "Dry run on $FUTURE_DAY is still allowed"
+else
+  fail "Dry run on $FUTURE_DAY was not allowed ($FD_DRY)"
+fi
+
 # ── 9. ESLint (no-undef errors = broken references) ──
 echo ""
 echo "9. ESLint (no-undef)"

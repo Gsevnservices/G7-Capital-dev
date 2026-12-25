@@ -95,7 +95,7 @@ Already in `wrangler.toml` top-level `[vars]`:
 | `SITE_URL` | `https://gsevnservices.in` | Site URL |
 | `RAZORPAY_PLAN_MONTHLY` | `plan_UFtjID2pLF9UGm` | Razorpay live monthly plan ID. `/billing/start` reads this first, KV `billing:plan:monthly` as fallback. |
 | `CRON_BUDGET_MS` | `600000` | 10-minute wall-time budget for inline cron fallback |
-| `COST_CAP_FIRM` | `0.25` | Max API cost per firm per IST day ($). One-time Opus intelligence run (signup/activation) is excluded — it uses separate cost buckets (`day:activation`, `day:signup`). |
+| `COST_CAP_FIRM` | `0.25` | Max API cost per firm per IST day ($). One-time Opus intelligence run (signup/activation) is excluded — it uses separate cost buckets (`day:activation`, `day:signup`). Scheduled Opus upgrades and route refreshes are excluded too (`day:intelligence`). |
 
 **Not set (intentional):** `ENVIRONMENT` is undefined in prod. This gates dev-only routes (they return 403/404 when `ENVIRONMENT !== 'dev'`).
 
@@ -225,9 +225,9 @@ The `scout/` HTML pages (landing, today, setup, settings, pipeline, terms, priva
 
 ## 11. Post-deploy checks
 
-### Every /admin/* route returns 403 or 404 on prod
+### Every dev-only /admin/* route returns 403 or 404 on prod
 
-All 20 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
+All 22 dev-only admin routes are gated on `ENVIRONMENT !== 'dev'`. Run each one and confirm none returns 200 or leaks data:
 
 ```bash
 PROD=https://g7-proxy.gsevnservices.workers.dev
@@ -273,8 +273,13 @@ curl -s $PROD/admin/scout-reset -X POST -H 'Content-Type: application/json' -d "
 curl -s $PROD/admin/reset-scout-usage -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 # 20. /admin/run-prod-tasks — runs prod-only cron jobs on dev
 curl -s $PROD/admin/run-prod-tasks -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 21. /admin/budget-check — reads what the daily cost cap counts for a firm
+curl -s $PROD/admin/budget-check -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 22. /admin/firms/deleted — lists soft-deleted firm codes
+curl -s $PROD/admin/firms/deleted -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 
-# Every response must be "dev only" or "Forbidden" or 404.
+# Every response must be "dev only" (403) or "Not found" (404).
+# "Forbidden", "forbidden" or "Invalid admin password" means the route is NOT dev-gated: it only rejected the test password.
 # If ANY route returns 200 or leaks data, it is a CRITICAL security issue.
 ```
 
@@ -316,7 +321,7 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 | `ENVIRONMENT` | undefined | `"dev"` |
 | Cron pipeline | Queue + shared feeds + expire/creators/rank/error-digest | Queue + email pipeline only |
 | Razorpay keys | Live (`rzp_live_*`) | Test (`rzp_test_*`) |
-| Dev-only admin routes (20) | Return 403/404 | Active |
+| Dev-only admin routes (22) | Return 403/404 | Active |
 | Prod admin routes (3) | `/admin/billing/activate`, `/admin/billing/expire`, `/admin/billing/list` | Active |
 
 ## Code that still assumes dev
@@ -408,6 +413,8 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 - **Admin rate limiting.** 5 wrong passwords from one IP in 15 min → IP blocked for 1 hour. KV keys: `admin:block:{ip}` (1h TTL), `admin:fails:{ip}` (15min TTL). Block check at admin entry point; fail recording on all 27 operational admin routes.
 - **7 more routes dev-gated (total 20).** `/admin/test-news-email`, `/admin/backfill-type-rules`, `/admin/backfill-email-index`, `/admin/feed-test`, `/admin/scout-reset`, `/admin/reset-scout-usage`, `/admin/run-prod-tasks` now return 403/404 when `ENVIRONMENT !== 'dev'`.
 - **Per-lead fit reason from Haiku.** `generateLeadMessages` now asks Haiku for a `fit_reason` per lead (using lead name, type, rating). Overrides the route-level pitch if present; falls back if Haiku omits it. No extra API call.
+- **2 more dev-only routes (total 22).** `/admin/firms/deleted` (soft-deleted firm codes) and `/admin/budget-check` (what the daily cap counts). Both read-only, used by `scripts/verify-leads.sh`.
+- **Future days refused.** `/admin/cron/simulate` returns `future_day_requires_dry_run` for a day after today (IST) unless `dryRun: true`. `/admin/generate-leads` always refuses one. A real run on a future day blocks that day's real morning run.
 - **`/admin/run-prod-tasks` route.** Dev-only. Runs all 5 prod-only cron jobs (B6 shared feeds, lead expiry, local creators, rank check, error digest) on demand. Returns detailed JSON report with timing and cost per section.
 
 ---
@@ -452,4 +459,4 @@ Free plan: 100 emails/day, 3,000/month. For N paying firms:
 
 7. **KV Free vs Paid tier.** Even on Workers Paid, KV may still be on the Free tier (1,000 writes/day, resets midnight UTC). The Workers Paid plan includes 1M KV writes/month only if the account's billing plan covers KV. Verify via Cloudflare dashboard → Workers & Pages → Plan → check "KV" shows paid tier. The 15 Dec 2026 test hit the 1,000/day limit after ~60 firm creation+analysis cycles. Production at steady state uses ~6 KV writes/firm/day (after migration 0012), so 100 firms = 600 writes/day — fits the free tier. But test/development cycles burn through it fast.
 
-8. **Queue DLQ monitoring.** Messages that fail 3 times land in `g7-cron-prod-dlq`. Monitor this queue periodically. A message in the DLQ means a firm missed its morning pipeline. Admin can re-trigger via `/admin/cron/simulate`.
+8. **Queue DLQ monitoring.** Messages that fail 3 times land in `g7-cron-prod-dlq`. Monitor this queue periodically. A message in the DLQ means a firm missed its morning pipeline. `/admin/cron/simulate` is dev-only and can't re-trigger it on prod; use `/admin/run-morning` (one firm at a time; the morning email only sends 06:00–11:00 IST).
