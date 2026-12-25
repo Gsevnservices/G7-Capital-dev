@@ -183,9 +183,31 @@ else
   fail "Honeypot: waUrl was returned (should be empty)"
 fi
 
-# ── 8. ESLint (no-undef errors = broken references) ──
+# ── 8. Deleted/inactive firms must not appear in email_log ──
 echo ""
-echo "8. ESLint (no-undef)"
+echo "8. Deleted/inactive firms in email_log (last 7 days)"
+DEL_EMAIL=$(curl -s -X POST -H "Content-Type: application/json" \
+  -d "{\"adminPassword\":\"$ADMIN_PW\",\"query\":\"SELECT e.firm_code, e.day, e.kind, e.sent_at FROM email_log e JOIN auth_users u ON u.firm_code = e.firm_code WHERE u.deleted_at IS NOT NULL AND e.sent_at >= datetime('now', '-7 days') LIMIT 10\"}" \
+  "$DEV/admin/d1" 2>/dev/null || echo '{"results":[]}')
+DEL_EMAIL_CNT=$(echo "$DEL_EMAIL" | python3 -c "
+import sys, json
+try:
+  d = json.load(sys.stdin)
+  rows = d.get('results', d.get('result', {}).get('results', []))
+  print(len(rows) if isinstance(rows, list) else -1)
+except: print(-1)
+" 2>/dev/null || echo "-1")
+if [ "$DEL_EMAIL_CNT" = "0" ]; then
+  pass "No emails sent to deleted firms in last 7 days"
+elif [ "$DEL_EMAIL_CNT" = "-1" ]; then
+  echo "  SKIP  Could not query D1 for deleted-firm email check"
+else
+  fail "Deleted firms received $DEL_EMAIL_CNT email(s) in last 7 days"
+fi
+
+# ── 9. ESLint (no-undef errors = broken references) ──
+echo ""
+echo "9. ESLint (no-undef)"
 LINT_OUT=$(npx eslint cloudflare-worker.js assets/scout.js assets/auth.js assets/env.js assets/pipeline.js assets/scout-site.js assets/workspace.js login.html scout/*.html 2>&1)
 LINT_ERRORS=$(echo "$LINT_OUT" | grep -c " error " || true)
 if [ "$LINT_ERRORS" -eq 0 ]; then

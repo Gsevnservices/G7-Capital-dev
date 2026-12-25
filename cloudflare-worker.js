@@ -1122,6 +1122,15 @@ async function isBillingActive(env, firmCode) {
   return false;
 }
 
+/* Quick check: is firm eligible for emails/spend? */
+async function _isFirmActiveForEmail(env, firmCode) {
+  try {
+    var u = await env.G7_KV.get('auth:users:' + firmCode, 'json');
+    if (u && u.deleted_at) return false;
+  } catch (e) {}
+  return isBillingActive(env, firmCode);
+}
+
 /* ── REDACT SCOUT OUTPUT FOR FREE USERS ──
    Keeps: economics, business name, location, date, top 3 ICP names,
    competitor watch headline, headline scores.
@@ -2540,6 +2549,18 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   if (!mePref) mePref = { on: true, time: '08:00' };
   if (!mePref.on) return { status: 'email_off' };
 
+  /* Guard: deleted/inactive firm */
+  var _meActive = await _isFirmActiveForEmail(env, firmCode);
+  if (!_meActive) return { status: 'firm_inactive' };
+
+  /* Guard: only send during morning window (06:00–11:00 IST) */
+  var _meIst = new Date(Date.now() + 5.5 * 3600000);
+  var _meIstHour = _meIst.getUTCHours();
+  if (_meIstHour < 6 || _meIstHour >= 11) {
+    console.log(JSON.stringify({ morning_email_outside_window: firmCode, istHour: _meIstHour }));
+    return { status: 'outside_morning_window' };
+  }
+
   /* ── Guard: has recovery email? ── */
   var user = await env.G7_KV.get('auth:users:' + firmCode, 'json');
   if (!user || !user.recoveryEmail) return { status: 'no_email' };
@@ -2903,6 +2924,10 @@ async function sendWeeklyEmail(env, firmCode, opts) {
   if (!wePref) wePref = { on: true };
   if (!wePref.on) return { status: 'email_off' };
 
+  /* Guard: deleted/inactive firm */
+  var _weActive = await _isFirmActiveForEmail(env, firmCode);
+  if (!_weActive) return { status: 'firm_inactive' };
+
   /* User email */
   var user = await env.G7_KV.get('auth:users:' + firmCode, 'json');
   if (!user || !user.recoveryEmail) return { status: 'no_email' };
@@ -3219,6 +3244,10 @@ async function sendNewsEmail(env, firmCode, day) {
   const user = await env.G7_KV.get('auth:users:' + firmCode, 'json');
   if (!emailPrefs(user).news) return { status: 'not_opted_in', resendId: null };
   if (!user || !user.recoveryEmail) return { status: 'no_email', resendId: null };
+
+  /* Guard: deleted/inactive firm */
+  var _neActive = await _isFirmActiveForEmail(env, firmCode);
+  if (!_neActive) return { status: 'firm_inactive', resendId: null };
 
   /* Build news from cache (cacheOnly — never generate from the email path). */
   var saved = await getMarketContext(env, firmCode);
@@ -9383,6 +9412,10 @@ async function _prepareForFirm(env, firmCode, day, currentSlot) {
   var result = { newsStatus: 'skipped', moveStatus: 'skipped', news: null, move: null };
   var cost = newCostAccum();
 
+  /* Guard: deleted/inactive firm */
+  var _pfActive = await _isFirmActiveForEmail(env, firmCode);
+  if (!_pfActive) return { status: 'firm_inactive', firmCode: firmCode };
+
   var saved = await getMarketContext(env, firmCode);
   if (saved && saved.context) {
     /* News */
@@ -9450,6 +9483,12 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
   var currentSlot = (sendOpts && sendOpts.currentSlot) || '';
   var result = {};
 
+  /* Guard: deleted/inactive firm */
+  if (!dryRun) {
+    var _sfActive = await _isFirmActiveForEmail(env, firmCode);
+    if (!_sfActive) return { status: 'firm_inactive', firmCode: firmCode };
+  }
+
   /* 1. Load prep — if missing, run it now (fallback for missed prep slot) */
   var prep = await env.G7_KV.get('prep:' + firmCode + ':' + day, 'json');
   if (!prep) {
@@ -9478,7 +9517,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
     var lt0 = Date.now();
     var lCost = newCostAccum();
     try {
-      var lResult = await runLeadsForFirm(env, firmCode, day, lCost, { scheduled: true });
+      var lResult = await runLeadsForFirm(env, firmCode, day, lCost, { scheduled: true, dryRun: dryRun });
       await flushCost(env, day, firmCode, lCost);
       result.leadsStatus = lResult.status;
       result.leadsFound = lResult.found || 0;
@@ -15892,20 +15931,21 @@ export default {
         var _rptExpCutoff = new Date(Date.now() + 5.5 * 3600000 - 7 * 86400000).toISOString().slice(0, 10);
         try {
           /* When firms filter is set, scope expiry to those firms only */
-          var _rptExpFirmClause = _rptFirmsFilter
-            ? " AND firm_code IN ('" + Array.from(_rptFirmsFilter).join("','") + "')"
+          var _rptExpFirmArr = _rptFirmsFilter ? Array.from(_rptFirmsFilter) : [];
+          var _rptExpFirmClause = _rptExpFirmArr.length > 0
+            ? ' AND firm_code IN (' + _rptExpFirmArr.map(function() { return '?'; }).join(',') + ')'
             : '';
           var _rptExp1 = await env.DB.prepare(
             "UPDATE customers SET stage = 'expired', updated_at = datetime('now') " +
             "WHERE source = 'places' AND stage = 'found' AND deleted_at IS NULL " +
             "AND json_extract(data, '$.lead_day') < ? AND json_extract(data, '$.lead_day') IS NOT NULL" + _rptExpFirmClause
-          ).bind(_rptExpCutoff).run();
+          ).bind(_rptExpCutoff, ..._rptExpFirmArr).run();
           _rptExpireCount += (_rptExp1 && _rptExp1.meta) ? _rptExp1.meta.changes : 0;
           var _rptExp2 = await env.DB.prepare(
             "UPDATE customers SET stage = 'expired', updated_at = datetime('now') " +
             "WHERE source = 'places' AND stage = 'found' AND deleted_at IS NULL " +
             "AND json_extract(data, '$.lead_day') IS NULL AND created_at < ?" + _rptExpFirmClause
-          ).bind(_rptExpCutoff).run();
+          ).bind(_rptExpCutoff, ..._rptExpFirmArr).run();
           _rptExpireCount += (_rptExp2 && _rptExp2.meta) ? _rptExp2.meta.changes : 0;
         } catch (e) { _rptExpErr = String(e.message || e).slice(0, 200); }
       }
@@ -15985,13 +16025,14 @@ export default {
       if (env.DB) {
         var _rptErrDay = new Date(_rptIst.getTime() - 86400000).toISOString().slice(0, 10);
         try {
-          var _rptErrFirmClause = _rptFirmsFilter
-            ? " AND firm_code IN ('" + Array.from(_rptFirmsFilter).join("','") + "')"
+          var _rptErrFirmArr = _rptFirmsFilter ? Array.from(_rptFirmsFilter) : [];
+          var _rptErrFirmClause = _rptErrFirmArr.length > 0
+            ? ' AND firm_code IN (' + _rptErrFirmArr.map(function() { return '?'; }).join(',') + ')'
             : '';
           var _rptErrRows = await env.DB.prepare(
             "SELECT source, route, firm_code, kind, message, count, first_at, last_at " +
             "FROM errors WHERE day = ?" + _rptErrFirmClause + " ORDER BY count DESC LIMIT 50"
-          ).bind(_rptErrDay).all();
+          ).bind(_rptErrDay, ..._rptErrFirmArr).all();
           _rptErrResult.day = _rptErrDay;
           _rptErrResult.errors = (_rptErrRows && _rptErrRows.results) || [];
           _rptErrResult.errors.forEach(function(r) { _rptErrResult.count += r.count; });
@@ -16384,6 +16425,12 @@ export default {
 
       /* Catch-up: firms past their email time with no morning email sent */
       var _catchupReport = { processed: 0, remaining: 0 };
+      /* Guard: only run catch-up during morning window (06:00–11:00 IST) */
+      var _cuIst = new Date(Date.now() + 5.5 * 3600000);
+      var _cuIstHour = _cuIst.getUTCHours();
+      if (_cuIstHour < 6 || _cuIstHour >= 11) {
+        report.phases.catchup = { skipped: 'outside_morning_window', istHour: _cuIstHour };
+      } else {
       var _catchupFirms = [];
       for (var _fci = 0; _fci < _allFirms.length; _fci++) {
         var _fcf = _allFirms[_fci];
@@ -16413,6 +16460,7 @@ export default {
         _catchupReport.remaining = _inlineCatchupPending.length;
       }
       report.phases.catchup = _catchupReport;
+      } /* end morning-window else */
     }
 
     /* 5. Prod-only blocks — weekly proof, expire, creators, rank */
@@ -16681,6 +16729,10 @@ export default {
       try {
         _anthropicColo = 'queue';
         console.log(JSON.stringify({ queue_job: job.type, firm: job.firmCode, day: job.day, slot: job.slot, attempt: msg.attempts + 1 }));
+
+        /* Guard: skip deleted/inactive firms */
+        var _qFirmActive = await _isFirmActiveForEmail(env, job.firmCode);
+        if (!_qFirmActive) { console.log(JSON.stringify({ queue_skip_inactive: job.firmCode, type: job.type })); msg.ack(); continue; }
 
         if (job.type === 'prepare') {
           /* Skip if already prepared (idempotent) */
