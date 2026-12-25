@@ -219,7 +219,7 @@ fi
 # ── 8b. Daily cap counts only the plain {day} bucket ──
 echo ""
 echo "8b. Daily cap ignores side buckets (:intelligence, :activation, :signup, :sim)"
-# Takes firm-days that have side-bucket spend, asks the worker what its real cap
+# Takes up to 3 firm-days from every side bucket in use, asks the worker what its real cap
 # check counts for them, and compares that with the plain {day} row in D1.
 CAP_BUCKET=$(ADMIN_PW="$ADMIN_PW" DEV="$DEV" python3 -c "
 import json, os, urllib.request
@@ -229,7 +229,7 @@ def post(path, body):
     {'Content-Type': 'application/json', 'User-Agent': 'verify-leads/1.0'})
   return json.load(urllib.request.urlopen(q, timeout=30))
 try:
-  rows = post('/admin/d1', {'query': \"SELECT s.firm_code AS f, substr(s.day,1,10) AS d, SUM(s.usd) AS side, group_concat(substr(s.day,11)) AS buckets, COALESCE((SELECT p.usd FROM cost_daily p WHERE p.firm_code=s.firm_code AND p.day=substr(s.day,1,10)),0) AS plain FROM cost_daily s WHERE length(s.day)>10 AND s.usd>0 AND s.firm_code<>'total' GROUP BY 1,2 ORDER BY 2 DESC, 1 LIMIT 8\"})['results']
+  rows = post('/admin/d1', {'query': \"SELECT s.f, s.d, s.buckets, COALESCE((SELECT p.usd FROM cost_daily p WHERE p.firm_code=s.f AND p.day=s.d),0) AS plain FROM (SELECT firm_code AS f, substr(day,1,10) AS d, substr(day,11) AS buckets, ROW_NUMBER() OVER (PARTITION BY substr(day,11) ORDER BY day DESC, firm_code) AS rn FROM cost_daily WHERE length(day)>10 AND usd>0 AND firm_code<>'total') s WHERE s.rn<=3\"})['results']
   bad = []
   for r in rows:
     got = post('/admin/budget-check', {'firmCode': r['f'], 'day': r['d']})['budget']['firmSpent']
