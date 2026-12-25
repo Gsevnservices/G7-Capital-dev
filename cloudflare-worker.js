@@ -521,7 +521,9 @@ async function featureIncrement(env, gate) {
   }
 }
 
-/* Read cost from D1 (preferred) or KV fallback. */
+/* Read cost from D1 (preferred) or KV fallback.
+   Exact match on day: side buckets like '{day}:intelligence', '{day}:activation',
+   '{day}:signup' and '{day}:sim' are never counted toward a cap. */
 async function getCostForDay(env, day, firmCode) {
   if (env.DB) {
     try {
@@ -6974,6 +6976,23 @@ async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
   return null;
 }
 
+/* ── Scheduled profile upgrade / route refresh with its own cost bucket ──
+   The Opus cost goes to cost_daily under day '{day}:intelligence', never the
+   plain {day} that budgetCheck reads, so it can't use up the firm's daily cap.
+   Payment-time upgrades use '{day}:activation' instead.
+   Recorded in finally: a failed upgrade has still spent money. */
+async function runIntelligenceUpgrade(env, firmCode, day, oldProfile, reason) {
+  var intelCost = newCostAccum();
+  try {
+    return await upgradeToIntelligenceProfile(env, firmCode, oldProfile, intelCost);
+  } finally {
+    try { await flushCost(env, day + ':intelligence', firmCode, intelCost); } catch (e) {
+      console.log(JSON.stringify({ intelligenceCostFlushError: firmCode, usd: intelCost.usd }));
+    }
+    console.log(JSON.stringify({ intelligenceCost: firmCode, bucket: day + ':intelligence', reason: reason, usd: intelCost.usd }));
+  }
+}
+
 /* ── V2 lead run: queue-based search with IDs-only pre-check ── */
 async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   var dryRun = !!(opts && opts.dryRun);
@@ -6998,7 +7017,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
       var _refreshData = await env.G7_KV.get(_refreshKey, 'json');
       if (_refreshData) {
         console.log(JSON.stringify({ v2RefreshStart: firmCode, reason: _refreshData.reason }));
-        var _rfProfile = await upgradeToIntelligenceProfile(env, firmCode, profileJson, cost);
+        var _rfProfile = await runIntelligenceUpgrade(env, firmCode, day, profileJson, 'refresh');
         if (_rfProfile && _rfProfile.version === 2) {
           profileJson = _rfProfile;
           await env.G7_KV.delete(_refreshKey);
@@ -7535,7 +7554,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     _dryWouldUpgrade = !profileJson.version;
   } else if (scheduled && !profileJson.version) {
     try {
-      var _upgProfile = await upgradeToIntelligenceProfile(env, firmCode, profileJson, cost);
+      var _upgProfile = await runIntelligenceUpgrade(env, firmCode, day, profileJson, 'upgrade');
       if (_upgProfile && _upgProfile.version === 2) {
         return _runLeadsV2(env, firmCode, day, _upgProfile, cost, opts);
       }
@@ -11471,6 +11490,19 @@ export default {
         _cc = _pg.list_complete ? undefined : _pg.cursor;
       } while (_cc);
       return jsonResponse({ day: day, total: parseFloat(totalRaw || '0'), firms: firms });
+    }
+
+    // POST /admin/budget-check — dev-only, read-only: { adminPassword, firmCode, day? }
+    // Returns what the real cap check counts. Used by verify-leads.sh.
+    if (request.method === 'POST' && path === '/admin/budget-check') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _bcBody;
+      try { _bcBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_bcBody.adminPassword || _bcBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
+      var _bcFirm = String(_bcBody.firmCode || '').toUpperCase().trim();
+      var _bcDay = String(_bcBody.day || new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10));
+      if (!_bcFirm || !/^\d{4}-\d{2}-\d{2}$/.test(_bcDay)) return jsonResponse({ error: 'firmCode and day (YYYY-MM-DD) required' }, 400);
+      return jsonResponse({ firmCode: _bcFirm, day: _bcDay, budget: await budgetCheck(env, _bcDay, _bcFirm) });
     }
 
     // POST /admin/cron-status — { adminPassword } → the last 06:00 report
