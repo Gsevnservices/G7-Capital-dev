@@ -854,6 +854,12 @@ async function sendEmail(env, to, subject, text, html, headers, opts) {
    ═══════════════════════════════════════════════════════════════════════════ */
 
 /* Constant-time HMAC-SHA256 verification for Razorpay webhook signatures. */
+/* The Razorpay monthly plan ID every billing route uses: env var first, then KV.
+   It must belong to the same mode (test or live) as the Razorpay keys. */
+async function monthlyPlanId(env) {
+  return env.RAZORPAY_PLAN_MONTHLY || (await env.G7_KV.get('billing:plan:monthly'));
+}
+
 async function verifyRazorpaySignature(secret, body, signature) {
   var enc = new TextEncoder();
   var key = await crypto.subtle.importKey('raw', enc.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
@@ -15312,7 +15318,7 @@ export default {
       /* Create Razorpay subscription or order */
       var _bsAuth = 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET);
       if (_bsPlan === 'monthly') {
-        var _bsPlanId = env.RAZORPAY_PLAN_MONTHLY || (await env.G7_KV.get('billing:plan:monthly'));
+        var _bsPlanId = await monthlyPlanId(env);
         if (!_bsPlanId) return jsonResponse({ error: 'Monthly plan not created yet' }, 501);
         var _bsSubRes = await fetch('https://api.razorpay.com/v1/subscriptions', {
           method: 'POST',
@@ -15494,7 +15500,7 @@ export default {
 
       if (_bcPlan === 'monthly') {
         /* Look up plan ID from KV */
-        var _bcPlanId = env.RAZORPAY_PLAN_MONTHLY || (await env.G7_KV.get('billing:plan:monthly'));
+        var _bcPlanId = await monthlyPlanId(env);
         if (!_bcPlanId) return jsonResponse({ error: 'Monthly plan not created yet. Run /admin/billing/create-plan first.' }, 501);
         /* Create subscription */
         var _bcSubRes = await fetch('https://api.razorpay.com/v1/subscriptions', {
@@ -15940,7 +15946,7 @@ export default {
       if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return jsonResponse({ error: 'Razorpay not configured' }, 501);
 
       /* Check if already exists */
-      var _abcExist = env.RAZORPAY_PLAN_MONTHLY || (await env.G7_KV.get('billing:plan:monthly'));
+      var _abcExist = await monthlyPlanId(env);
       if (_abcExist) return jsonResponse({ ok: true, plan_id: _abcExist, existing: true });
 
       var _abcAuth = 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET);
@@ -15957,6 +15963,32 @@ export default {
       if (_abcPlan.error) return jsonResponse({ error: _abcPlan.error.description || 'Could not create plan' }, 502);
       await kvPut(env, 'billing:plan:monthly', _abcPlan.id);
       return jsonResponse({ ok: true, plan_id: _abcPlan.id });
+    }
+
+    // ── POST /admin/billing/plan-check — dev-only, read-only: { adminPassword, planId? } ──
+    // Asks Razorpay (GET only) whether the monthly plan ID exists for this worker's keys.
+    // Without planId it checks the plan the billing routes really use.
+    if (request.method === 'POST' && path === '/admin/billing/plan-check') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _pcBody;
+      try { _pcBody = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      if (!_pcBody.adminPassword || _pcBody.adminPassword !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
+      if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return jsonResponse({ error: 'Razorpay not configured' }, 501);
+      var _pcId = String(_pcBody.planId || (await monthlyPlanId(env)) || '');
+      if (!/^plan_[A-Za-z0-9]+$/.test(_pcId)) return jsonResponse({ resolves: false, planId: _pcId, error: 'no valid plan ID set' });
+      try {
+        var _pcRes = await fetch('https://api.razorpay.com/v1/plans/' + _pcId, {
+          headers: { 'Authorization': 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET) }
+        });
+        var _pcPlan = await _pcRes.json();
+        if (!_pcRes.ok || _pcPlan.id !== _pcId) {
+          return jsonResponse({ resolves: false, planId: _pcId, status: _pcRes.status, error: (_pcPlan.error && _pcPlan.error.description) || 'plan not found' });
+        }
+        return jsonResponse({ resolves: true, planId: _pcId, period: _pcPlan.period, interval: _pcPlan.interval,
+          amount: _pcPlan.item && _pcPlan.item.amount, currency: _pcPlan.item && _pcPlan.item.currency });
+      } catch (e) {
+        return jsonResponse({ resolves: false, planId: _pcId, error: 'Razorpay request failed' }, 502);
+      }
     }
 
     // ── POST /admin/billing/activate — manually activate a firm ──

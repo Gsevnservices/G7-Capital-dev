@@ -73,7 +73,8 @@ id = "25f358b17843460c9429d88dcaca569f"
 WORKER_URL = "https://g7-proxy-dev.gsevnservices.workers.dev"
 SITE_URL = "https://gsevnservices.github.io/G7-Capital-dev"
 ENVIRONMENT = "dev"
-RAZORPAY_PLAN_MONTHLY = "plan_TestMonthlyDev"
+# Razorpay TEST-mode plan (dev uses test keys). Never put the live plan ID here.
+RAZORPAY_PLAN_MONTHLY = "plan_U3c6dGOKhCwdgm"
 CRON_BUDGET_MS = "600000"
 COST_CAP_FIRM = "0.50"
 
