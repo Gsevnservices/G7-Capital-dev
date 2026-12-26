@@ -292,6 +292,41 @@ curl -s $PROD/admin/test-reset-link -X POST -H 'Content-Type: application/json' 
 # If ANY route returns 200 or leaks data, it is a CRITICAL security issue.
 ```
 
+### Admin routes that stay open on prod
+
+These 28 work on prod on purpose. Every one except the retired one needs the admin password in the request body, and an address that gets it wrong 5 times in 15 minutes is blocked for an hour.
+
+| Route | Why it is open |
+|---|---|
+| `/admin/create-firm` | Create an account by hand from admin.html. Refuses a code that already exists. |
+| `/admin/list-firms` | The firm list in admin.html. |
+| `/admin/set-firm-flags` | Mark a firm as a test firm or pause its daily jobs. |
+| `/admin/cron-pause` | Emergency stop for the daily jobs. |
+| `/admin/reset-password` | Help a member who has lost their password and email. |
+| `/admin/firm-usage` | See how many Alex calls a firm has used. |
+| `/admin/reset-usage` | Give a firm its Alex allowance back. |
+| `/admin/run-morning` | Run the morning news job again after a failure. Costs money. |
+| `/admin/regen-move` | Rebuild one firm's Scout's Move. Costs money. |
+| `/admin/email/morning` | Re-send or preview one firm's morning email. |
+| `/admin/email/weekly` | Re-send or preview one firm's weekly email. |
+| `/admin/email/news` | Re-send or preview one firm's news email. |
+| `/admin/email/actions` | Retired. Only answers that it has been removed; does nothing, so it asks for no password. |
+| `/admin/links/create` | Create a tracked link for a firm. |
+| `/admin/leads/regen-messages` | Rewrite a firm's lead messages. Costs money. |
+| `/admin/regen-news` | Rebuild today's news for a firm. Costs money. |
+| `/admin/cost-today` | See today's spending. |
+| `/admin/cron-status` | See whether the daily jobs ran. |
+| `/admin/scout-stats` | Totals shown in admin.html. |
+| `/admin/set-plan` | Change a firm's old-style plan label (free or paid). Does not touch Razorpay billing. |
+| `/admin/scout-usage` | See a firm's Scout usage. |
+| `/admin/analysis-failures` | See which analyses failed and why. |
+| `/admin/generate-leads` | Run one firm's daily leads by hand. Costs money. |
+| `/admin/leads` | Look up a firm's leads for support. |
+| `/admin/errors` | The error log in admin.html. |
+| `/admin/billing/activate` | Give a real firm a paid plan by hand, for example after a bank transfer. |
+| `/admin/billing/expire` | End a firm's plan by hand. |
+| `/admin/billing/list` | See every firm's plan and payment status. |
+
 ### /billing/status works
 
 ```bash
@@ -331,7 +366,7 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 | Cron pipeline | Queue + shared feeds + expire/creators/rank/error-digest | Queue + email pipeline only |
 | Razorpay keys | Live (`rzp_live_*`) | Test (`rzp_test_*`) |
 | Dev-only admin routes (24) | Return 403/404 | Active |
-| Prod admin routes (3) | `/admin/billing/activate`, `/admin/billing/expire`, `/admin/billing/list` | Active |
+| Prod admin routes (28) | Listed with reasons in section 11 | Active |
 
 ## Code that still assumes dev
 
