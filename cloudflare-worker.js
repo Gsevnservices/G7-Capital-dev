@@ -8048,6 +8048,23 @@ async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
 /* An Opus try that cost money but gave nothing usable is allowed twice a day.
    A try that Anthropic refused (outage) costs nothing and isn't counted. */
 var REFRESH_WAIT_MS = 7 * 86400000;
+/* After a refresh that worked, a firm that got fewer than 5 leads on each of the last 2
+   mornings waits only 2 days. A refresh that failed always waits 7: trying again costs money.
+     (an hour less, as runs don't start at exactly the same minute). Leads the owner deleted
+   still count as received. If the count can't be read, the normal 7 days apply. */
+async function refreshWaitMs(env, firmCode, day, last) {
+  if (!env.DB || !last.worked) return REFRESH_WAIT_MS;
+  try {
+    for (var back = 1; back <= 2; back++) {
+      var d = new Date(new Date(day + 'T00:00:00Z').getTime() - back * 86400000).toISOString().slice(0, 10);
+      var got = await env.DB.prepare(
+        "SELECT COUNT(*) as c FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ?"
+      ).bind(firmCode, d).first();
+      if (!got || got.c >= 5) return REFRESH_WAIT_MS;
+    }
+    return 2 * 86400000 - 3600000;
+  } catch (e) { return REFRESH_WAIT_MS; }
+}
 async function opusTriesUsedUp(env, firmCode, day) {
   return !!env.DB && await addCount(env, 'opusbad:' + day + ':' + firmCode, 0, 172800) >= 2;
 }
@@ -8404,9 +8421,9 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     var _refreshKey = 'scout:refresh:' + firmCode, _rfLeft = 1, _rfBad = null;
     try {
       var _refreshData = await env.G7_KV.get(_refreshKey, 'json');
-      /* A failed refresh waits 7 days: each try is a paid Opus call */
+      /* Not too often: each try is a paid Opus call */
       var _rfTry = _refreshData ? await getFirmSetting(env, firmCode, 'refreshFailedAt') : null;
-      if (_refreshData && !(_rfTry && Date.now() - new Date(_rfTry.at).getTime() < REFRESH_WAIT_MS)) {
+      if (_refreshData && !(_rfTry && Date.now() - new Date(_rfTry.at).getTime() < await refreshWaitMs(env, firmCode, day, _rfTry))) {
         _rfBad = await addCount(env, 'opusbad:' + day + ':' + firmCode, 0, 172800);
         _rfLeft = (profileJson.searchQueue || []).length - (profileJson._queuePtr || 0);
         await saveFirmSetting(env, firmCode, 'refreshFailedAt', { at: new Date().toISOString() });
@@ -8417,8 +8434,9 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
           _rfBad = null;
           await env.G7_KV.delete(_refreshKey);
           /* If the owner has most of the new groups off, they run out in a day or two.
-             Keep the 7-day wait then, or we would pay for a refresh almost daily. */
-          if (_rfProfile.routes.filter(function(r) { return r.enabled !== false; }).length > 2) await saveFirmSetting(env, firmCode, 'refreshFailedAt', null);
+             Keep the wait then, or we would pay for a refresh almost daily. */
+          var _rfOn = _rfProfile.routes.filter(function(r) { return r.enabled !== false; }).length;
+          await saveFirmSetting(env, firmCode, 'refreshFailedAt', _rfOn > 2 ? null : { at: new Date().toISOString(), worked: true });
           console.log(JSON.stringify({ v2RefreshDone: firmCode, newRoutes: _rfProfile.routes.length, newQueue: (_rfProfile.searchQueue || []).length }));
         }
       }
