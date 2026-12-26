@@ -6,9 +6,9 @@
 <title>Today's Leads — Scout</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
-<script src="../assets/env.js?v=1"></script>
+<script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=55"></script>
+<script src="../assets/scout.js?v=56"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -639,14 +639,14 @@ function renderLeads(leads, containerId) {
       html += '<div class="lead-msg" contenteditable="true" id="msg-' + esc(l.id) + '">' + esc(dm) + '</div>';
       html += '<div class="ch-btns">';
       if (l.profileUrl) {
-        html += '<a href="' + esc(l.profileUrl) + '" target="_blank" rel="noopener" class="ch-btn" style="border-color:rgba(155,89,182,0.5);color:#bb86fc" ' +
-          'onclick="markContacted(\'' + esc(l.id) + '\',\'dm\')">DM</a>';
+        html += '<a href="' + esc(scoutSafeUrl(l.profileUrl)) + '" target="_blank" rel="noopener" class="ch-btn" style="border-color:rgba(155,89,182,0.5);color:#bb86fc" ' +
+          act('markContacted', l.id, 'dm') + '>DM</a>';
       }
       if (l.email) {
         var cSubj = encodeURIComponent(emData.subject || 'Collaboration');
         var cBody = encodeURIComponent(emData.body || dm);
         html += '<a href="mailto:' + esc(l.email) + '?subject=' + cSubj + '&body=' + cBody + '" class="ch-btn email" ' +
-          'onclick="markContacted(\'' + esc(l.id) + '\',\'email\')">Email</a>';
+          act('markContacted', l.id, 'email') + '>Email</a>';
       }
       html += '</div>';
       /* Thread display */
@@ -661,11 +661,11 @@ function renderLeads(leads, containerId) {
         html += '</div>';
       }
       html += '<div class="lead-actions">';
-      html += '<button class="act-btn positive" onclick="openReplyModal(\'' + esc(l.id) + '\',\'' + esc(l.name || l.handle || '') + '\',\'' + esc(l.phone || '') + '\')">Replied</button>';
-      html += '<button class="act-btn" onclick="leadAction(\'' + esc(l.id) + '\',\'not_interested\')">Not interested</button>';
-      html += '<button class="act-btn" onclick="leadAction(\'' + esc(l.id) + '\',\'skip\')">Skip</button>';
-      html += '<button class="act-btn thumb" onclick="leadAction(\'' + esc(l.id) + '\',\'thumbs_up\')" title="Good fit">\uD83D\uDC4D</button>';
-      html += '<button class="act-btn thumb" onclick="leadAction(\'' + esc(l.id) + '\',\'thumbs_down\')" title="Bad fit">\uD83D\uDC4E</button>';
+      html += '<button class="act-btn positive" ' + act('openReplyModal', l.id, l.name || l.handle || '', l.phone || '') + '>Replied</button>';
+      html += '<button class="act-btn" ' + act('leadAction', l.id, 'not_interested') + '>Not interested</button>';
+      html += '<button class="act-btn" ' + act('leadAction', l.id, 'skip') + '>Skip</button>';
+      html += '<button class="act-btn thumb" ' + act('leadAction', l.id, 'thumbs_up') + ' title="Good fit">\uD83D\uDC4D</button>';
+      html += '<button class="act-btn thumb" ' + act('leadAction', l.id, 'thumbs_down') + ' title="Bad fit">\uD83D\uDC4E</button>';
       html += '</div>';
       html += '</div>';
       continue;
@@ -716,22 +716,22 @@ function renderLeads(leads, containerId) {
     if (channels.indexOf('whatsapp') !== -1 && phoneDig.length === 10) {
       var waMsg = encodeURIComponent(msg);
       html += '<a href="https://wa.me/91' + phoneDig + '?text=' + waMsg + '" target="_blank" rel="noopener" class="ch-btn wa" ' +
-        'onclick="markContacted(\'' + esc(l.id) + '\',\'whatsapp\')">WhatsApp</a>';
+        act('markContacted', l.id, 'whatsapp') + '>WhatsApp</a>';
     }
     if (channels.indexOf('call') !== -1 && phone) {
-      html += '<a href="tel:' + esc(phone) + '" class="ch-btn call" onclick="markContacted(\'' + esc(l.id) + '\',\'call\')">Call</a>';
+      html += '<a href="tel:' + esc(phone) + '" class="ch-btn call" ' + act('markContacted', l.id, 'call') + '>Call</a>';
     }
     if (channels.indexOf('email') !== -1 && enrichEmails.length > 0) {
       var emailSubj = encodeURIComponent('Quick introduction');
       var emailBody = encodeURIComponent(msg);
       html += '<a href="mailto:' + esc(enrichEmails[0]) + '?subject=' + emailSubj + '&body=' + emailBody + '" class="ch-btn email" ' +
-        'onclick="markContacted(\'' + esc(l.id) + '\',\'email\')">Email</a>';
+        act('markContacted', l.id, 'email') + '>Email</a>';
     }
     if (l.mapsUrl) {
-      html += '<a href="' + esc(l.mapsUrl) + '" target="_blank" rel="noopener" class="ch-btn maps">Maps</a>';
+      html += '<a href="' + esc(scoutSafeUrl(l.mapsUrl)) + '" target="_blank" rel="noopener" class="ch-btn maps">Maps</a>';
     }
     if (channels.indexOf('linkedin') !== -1 && l.enrichment && l.enrichment.linkedIn) {
-      html += '<a href="' + esc(l.enrichment.linkedIn) + '" target="_blank" rel="noopener" class="ch-btn li">LinkedIn</a>';
+      html += '<a href="' + esc(scoutSafeUrl(l.enrichment.linkedIn)) + '" target="_blank" rel="noopener" class="ch-btn li">LinkedIn</a>';
     }
     html += '</div>';
 
@@ -749,12 +749,12 @@ function renderLeads(leads, containerId) {
 
     /* Action buttons */
     html += '<div class="lead-actions">';
-    html += '<button class="act-btn positive" onclick="openReplyModal(\'' + esc(l.id) + '\',\'' + esc(l.name) + '\',\'' + esc(l.phone || '') + '\')">Replied</button>';
-    html += '<button class="act-btn" onclick="leadAction(\'' + esc(l.id) + '\',\'not_interested\')">Not interested</button>';
-    html += '<button class="act-btn" onclick="leadAction(\'' + esc(l.id) + '\',\'wrong_number\')">Wrong number</button>';
-    html += '<button class="act-btn" onclick="leadAction(\'' + esc(l.id) + '\',\'skip\')">Skip</button>';
-    html += '<button class="act-btn thumb" onclick="leadAction(\'' + esc(l.id) + '\',\'thumbs_up\')" title="Good fit">\uD83D\uDC4D</button>';
-    html += '<button class="act-btn thumb" onclick="leadAction(\'' + esc(l.id) + '\',\'thumbs_down\')" title="Bad fit">\uD83D\uDC4E</button>';
+    html += '<button class="act-btn positive" ' + act('openReplyModal', l.id, l.name, l.phone || '') + '>Replied</button>';
+    html += '<button class="act-btn" ' + act('leadAction', l.id, 'not_interested') + '>Not interested</button>';
+    html += '<button class="act-btn" ' + act('leadAction', l.id, 'wrong_number') + '>Wrong number</button>';
+    html += '<button class="act-btn" ' + act('leadAction', l.id, 'skip') + '>Skip</button>';
+    html += '<button class="act-btn thumb" ' + act('leadAction', l.id, 'thumbs_up') + ' title="Good fit">\uD83D\uDC4D</button>';
+    html += '<button class="act-btn thumb" ' + act('leadAction', l.id, 'thumbs_down') + ' title="Bad fit">\uD83D\uDC4E</button>';
     html += '</div>';
     html += '</div>';
   }
@@ -780,13 +780,13 @@ function renderReminders(reminders) {
     html += '<div class="reminder-btns">';
     if (channels.indexOf('whatsapp') !== -1 && phoneDig.length === 10) {
       html += '<a href="https://wa.me/91' + phoneDig + '?text=' + encodeURIComponent(msg) + '" target="_blank" rel="noopener" class="ch-btn wa" ' +
-        'onclick="sendReminder(\'' + esc(r.id) + '\',' + r.reminderNum + ')">Send WhatsApp</a>';
+        act('sendReminder', r.id, r.reminderNum) + '>Send WhatsApp</a>';
     }
     if (phone) {
-      html += '<a href="tel:' + esc(phone) + '" class="ch-btn call" onclick="sendReminder(\'' + esc(r.id) + '\',' + r.reminderNum + ')">Call</a>';
+      html += '<a href="tel:' + esc(phone) + '" class="ch-btn call" ' + act('sendReminder', r.id, r.reminderNum) + '>Call</a>';
     }
-    html += '<button class="act-btn positive" onclick="openReplyModal(\'' + esc(r.id) + '\',\'' + esc(r.name) + '\',\'' + esc(r.phone || '') + '\')">They replied</button>';
-    html += '<button class="act-btn negative" onclick="leadAction(\'' + esc(r.id) + '\',\'not_interested\')">No interest</button>';
+    html += '<button class="act-btn positive" ' + act('openReplyModal', r.id, r.name, r.phone || '') + '>They replied</button>';
+    html += '<button class="act-btn negative" ' + act('leadAction', r.id, 'not_interested') + '>No interest</button>';
     html += '</div>';
     html += '</div>';
   }

@@ -6,10 +6,10 @@
 <title>Scout Analysis — G7 Workspace</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
-<script src="../assets/env.js?v=1"></script>
+<script src="../assets/env.js?v=2"></script>
 <script src="../assets/scout-master-v1.js?v=20"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=55"></script>
+<script src="../assets/scout.js?v=56"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23E0922F'>G</text></svg>">
 <style>
@@ -2469,7 +2469,7 @@ function buildMessageCardHTML(msg, idx) {
   }
   h += '</div>';
   if (meta) h += '<div class="message-card-channel">' + escHtml(meta) + '</div>';
-  h += '</div><button class="copy-btn" onclick="copyMessage(\'' + cardId + '\', this)">Copy</button><button class="copy-btn" onclick="waSendFromCard(\'' + cardId + '\', this, \'' + escAttr(msg.icp || '') + '\')">Send on WhatsApp</button></div>';
+  h += '</div><button class="copy-btn" ' + act('copyMessage', cardId, ACT_EL) + '>Copy</button><button class="copy-btn" ' + act('waSendFromCard', cardId, ACT_EL, msg.icp || '') + '>Send on WhatsApp</button></div>';
   h += '<div class="message-text" data-text="' + escAttr(body) + '">' + escHtml(body) + '</div>';
   if (isRetired && msg.retiredReason) {
     h += '<div class="patch-reason">' + escHtml(msg.retiredReason) + '</div>';
@@ -2481,7 +2481,7 @@ function buildMessageCardHTML(msg, idx) {
     var id3 = 'msgcard_fu3_' + idx;
     h += '<div class="message-card" id="' + id3 + '" style="margin-left:20px;border-left:2px solid rgba(224,146,47,0.3)">';
     h += '<div class="message-card-header"><div><div class="message-card-label">Follow-up Day 3 — ' + escHtml(msg.icp || '') + '</div></div>';
-    h += '<button class="copy-btn" onclick="copyMessage(\'' + id3 + '\', this)">Copy</button><button class="copy-btn" onclick="waSendFromCard(\'' + id3 + '\', this, \'' + escAttr(msg.icp || '') + '\')">Send on WhatsApp</button></div>';
+    h += '<button class="copy-btn" ' + act('copyMessage', id3, ACT_EL) + '>Copy</button><button class="copy-btn" ' + act('waSendFromCard', id3, ACT_EL, msg.icp || '') + '>Send on WhatsApp</button></div>';
     h += '<div class="message-text" data-text="' + escAttr(msg.followupDay3) + '">' + escHtml(msg.followupDay3) + '</div>';
     h += '</div>';
   }
@@ -2489,7 +2489,7 @@ function buildMessageCardHTML(msg, idx) {
     var id7 = 'msgcard_fu7_' + idx;
     h += '<div class="message-card" id="' + id7 + '" style="margin-left:20px;border-left:2px solid rgba(224,146,47,0.2)">';
     h += '<div class="message-card-header"><div><div class="message-card-label">Follow-up Day 7 — ' + escHtml(msg.icp || '') + '</div></div>';
-    h += '<button class="copy-btn" onclick="copyMessage(\'' + id7 + '\', this)">Copy</button><button class="copy-btn" onclick="waSendFromCard(\'' + id7 + '\', this, \'' + escAttr(msg.icp || '') + '\')">Send on WhatsApp</button></div>';
+    h += '<button class="copy-btn" ' + act('copyMessage', id7, ACT_EL) + '>Copy</button><button class="copy-btn" ' + act('waSendFromCard', id7, ACT_EL, msg.icp || '') + '>Send on WhatsApp</button></div>';
     h += '<div class="message-text" data-text="' + escAttr(msg.followupDay7) + '">' + escHtml(msg.followupDay7) + '</div>';
     h += '</div>';
   }
@@ -2730,7 +2730,7 @@ function renderTab3JSON(tab3, data) {
     html += '<div class="day-card" id="dayCard_' + idx + '" style="display:block">';
     /* Checkbox + day name row */
     html += '<div class="day-check-wrapper">';
-    html += '<input type="checkbox" class="day-checkbox" id="dayChk_' + idx + '" onchange="toggleDayComplete(\'' + dayKey + '\',' + idx + ',this.checked)">';
+    html += '<input type="checkbox" class="day-checkbox" id="dayChk_' + idx + '" ' + actChange('toggleDayComplete', dayKey, idx, ACT_CHECKED) + '>';
     html += '<span class="day-name">' + escHtml(day.day || '') + '</span>';
     if (day.timeRequired) html += '<span class="day-time">' + escHtml(day.timeRequired) + '</span>';
     html += '</div>';
@@ -2908,7 +2908,7 @@ function renderWhatsAppCalendar(cal) {
       html += '<div class="wac-msg-date">' + escHtml(dateLabel) + (msg.time ? ' · ' + escHtml(msg.time) : '') + '</div>';
       html += '<div class="wac-msg-list">Send to: ' + escHtml(msg.listName || msg.sendTo || '') + '</div>';
       html += '</div>';
-      html += '<button class="ref-copy-btn" onclick="refCopy(\'' + calId + '\',this)">Copy</button><button class="ref-copy-btn" onclick="waSendFromEl(\'' + calId + '\',this)">Send on WhatsApp</button>';
+      html += '<button class="ref-copy-btn" ' + act('refCopy', calId, ACT_EL) + '>Copy</button><button class="ref-copy-btn" ' + act('waSendFromEl', calId, ACT_EL) + '>Send on WhatsApp</button>';
       html += '</div>';
 
       /* Body */
@@ -2990,7 +2990,7 @@ function renderLostCustomerRecovery(lcr) {
       html += '<div class="lcr-seg-rate">Recovery rate: ' + escHtml(seg.expectedRecoveryRate) + '</div>';
     }
     html += '</div>';
-    html += '<button class="ref-copy-btn" onclick="refCopy(\'' + segId + '\',this)">Copy</button><button class="ref-copy-btn" onclick="waSendFromEl(\'' + segId + '\',this)">Send on WhatsApp</button>';
+    html += '<button class="ref-copy-btn" ' + act('refCopy', segId, ACT_EL) + '>Copy</button><button class="ref-copy-btn" ' + act('waSendFromEl', segId, ACT_EL) + '>Send on WhatsApp</button>';
     html += '</div>';
 
     /* Body */
@@ -3018,7 +3018,7 @@ function renderLostCustomerRecovery(lcr) {
     }
     html += '<div class="lcr-winback-row">';
     html += '<div class="lcr-winback-sublabel">Offer message</div>';
-    html += '<button class="ref-copy-btn" onclick="refCopy(\'' + wbId + '\',this)">Copy</button><button class="ref-copy-btn" onclick="waSendFromEl(\'' + wbId + '\',this)">Send on WhatsApp</button>';
+    html += '<button class="ref-copy-btn" ' + act('refCopy', wbId, ACT_EL) + '>Copy</button><button class="ref-copy-btn" ' + act('waSendFromEl', wbId, ACT_EL) + '>Send on WhatsApp</button>';
     html += '</div>';
     html += '<div class="lcr-winback-text" id="' + wbId + '">' + escHtml(wb.offerMessage || '') + '</div>';
     html += '</div>';
@@ -3202,10 +3202,10 @@ function renderTab4JSON(tab4, biz) {
               html += '<div class="ref-msg-row">';
               html += '<div class="ref-msg-text" id="' + elId + '">' + escHtml(m.whatToSay) + '</div>';
               /* Copy on every moment */
-              html += '<button class="ref-copy-btn" onclick="refCopy(\'' + elId + '\',this)">Copy</button>';
+              html += '<button class="ref-copy-btn" ' + act('refCopy', elId, ACT_EL) + '>Copy</button>';
               /* WhatsApp button only for whatsapp channel */
               if (isWa) {
-                html += '<button class="ref-copy-btn" onclick="waSendFromEl(\'' + elId + '\',this)">Send on WhatsApp</button>';
+                html += '<button class="ref-copy-btn" ' + act('waSendFromEl', elId, ACT_EL) + '>Send on WhatsApp</button>';
               }
               html += '</div></div>';
             }
@@ -3338,7 +3338,7 @@ function renderTab5JSON(tab5) {
       var wcId = 'festcard_' + wpi;
       html += '<div class="festival-week-card">';
       html += '<div class="festival-week-label"><span>' + escHtml(wd.label) + '</span>';
-      html += '<button class="copy-btn" onclick="copyMessage(\'' + wcId + '\', this)">Copy</button><button class="copy-btn" onclick="waSendFromCard(\'' + wcId + '\', this)">Send on WhatsApp</button></div>';
+      html += '<button class="copy-btn" ' + act('copyMessage', wcId, ACT_EL) + '>Copy</button><button class="copy-btn" ' + act('waSendFromCard', wcId, ACT_EL) + '>Send on WhatsApp</button></div>';
       html += '<div class="festival-msg message-text" id="' + wcId + '" data-text="' + escAttr(msg) + '">' + escHtml(msg) + '</div>';
       html += '</div>';
     });
@@ -3576,12 +3576,12 @@ function renderTab2(content) {
         html += '<div class="message-card-channel">' + escHtml([channel, lang].filter(Boolean).join(' · ')) + '</div>';
       }
       html += '</div>';
-      html += '<button class="copy-btn" onclick="copyMessageAB(\'' + cardId + '\', this)">Copy</button>';
+      html += '<button class="copy-btn" ' + act('copyMessageAB', cardId, ACT_EL) + '>Copy</button>';
       html += '</div>';
       /* A/B tab toggle */
       html += '<div class="ab-toggle-wrap">';
-      html += '<button class="ab-tab-btn active" onclick="switchAB(\'' + cardId + '\',\'a\',this)">Version A</button>';
-      html += '<button class="ab-tab-btn" onclick="switchAB(\'' + cardId + '\',\'b\',this)">Version B</button>';
+      html += '<button class="ab-tab-btn active" ' + act('switchAB', cardId, 'a', ACT_EL) + '>Version A</button>';
+      html += '<button class="ab-tab-btn" ' + act('switchAB', cardId, 'b', ACT_EL) + '>Version B</button>';
       html += '</div>';
       /* Version panels */
       html += '<div class="message-text ab-ver" id="' + cardId + '_a" data-text="' + escAttr(verA) + '">' + escHtml(verA) + '</div>';
@@ -3600,7 +3600,7 @@ function renderTab2(content) {
       html += '<div class="message-card-channel">' + escHtml([channel, lang].filter(Boolean).join(' · ')) + '</div>';
     }
     html += '</div>';
-    html += '<button class="copy-btn" onclick="copyMessage(\'' + cardId + '\', this)">Copy</button><button class="copy-btn" onclick="waSendFromCard(\'' + cardId + '\', this)">Send on WhatsApp</button>';
+    html += '<button class="copy-btn" ' + act('copyMessage', cardId, ACT_EL) + '>Copy</button><button class="copy-btn" ' + act('waSendFromCard', cardId, ACT_EL) + '>Send on WhatsApp</button>';
     html += '</div>';
     html += '<div class="message-text" data-text="' + escAttr(rawBody) + '">' + escHtml(rawBody) + '</div>';
     html += '</div>';
@@ -4051,7 +4051,7 @@ function renderTab5(content) {
         html += '<div class="festival-week-card">';
         html += '<div class="festival-week-label">';
         html += '<span>' + escHtml(wp.label) + '</span>';
-        html += '<button class="copy-btn" onclick="copyMessage(\'' + wcId + '\', this)">Copy</button><button class="copy-btn" onclick="waSendFromCard(\'' + wcId + '\', this)">Send on WhatsApp</button>';
+        html += '<button class="copy-btn" ' + act('copyMessage', wcId, ACT_EL) + '>Copy</button><button class="copy-btn" ' + act('waSendFromCard', wcId, ACT_EL) + '>Send on WhatsApp</button>';
         html += '</div>';
         html += '<div class="festival-msg message-text" id="' + wcId + '" data-text="' + escAttr(msg) + '">' + escHtml(msg) + '</div>';
         html += '</div>';
@@ -4751,6 +4751,7 @@ function escAttr(str) {
   if (!str) return '';
   return String(str)
     .replace(/&/g,'&amp;')
+    .replace(/</g,'&lt;').replace(/>/g,'&gt;')
     .replace(/"/g,'&quot;')
     .replace(/'/g,'&#39;');
 }
@@ -4981,7 +4982,7 @@ function displayReferralResults(rawOutput, customers) {
     if (msg) {
       html += '<div class="referral-msg-label">Activation Message</div>';
       html += '<div class="referral-msg-text" id="' + cardId + '" data-text="' + escAttr(msg) + '">' + escHtml(msg) + '</div>';
-      html += '<button class="copy-btn" onclick="copyMessage(\'' + cardId + '\', this)">Copy</button>';
+      html += '<button class="copy-btn" ' + act('copyMessage', cardId, ACT_EL) + '>Copy</button>';
     }
     html += '</div>';
   });

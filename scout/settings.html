@@ -6,9 +6,9 @@
 <title>Settings — G7 Scout</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
-<script src="../assets/env.js?v=1"></script>
+<script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=55"></script>
+<script src="../assets/scout.js?v=56"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -323,7 +323,6 @@ window.addEventListener('DOMContentLoaded', async function() {
 /* ── Helpers ── */
 function flashSaved(id){var el=document.getElementById(id);if(!el)return;el.style.display='';clearTimeout(el._t);el._t=setTimeout(function(){el.style.display='none'},2000)}
 function flashErr(id,msg){var el=document.getElementById(id);if(!el)return;el.textContent=msg;el.style.display='';clearTimeout(el._t);el._t=setTimeout(function(){el.style.display='none'},4000)}
-function escHtml(s){return String(s||'').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;')}
 
 /* ═══════════════════════════════════════
    1. CUSTOMER FINDER
@@ -646,13 +645,16 @@ async function renderMyLink() {
     var v = urlEl.value.trim();
     if (v === (cur.url || '')) return;
     try {
-      await fetch(SCOUT_WORKER + '/scout/my-link', {
+      var sr = await fetch(SCOUT_WORKER + '/scout/my-link', {
         method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
         body: JSON.stringify({ url: v })
       });
-    } catch(e) {}
+      var sj = await sr.json();
+      if (!sr.ok) { alert(sj.error || 'Could not save the link.'); return; }
+      cur.url = sj.url || '';
+      urlEl.value = cur.url;
+    } catch(e) { alert('Could not save the link. Check your connection.'); return; }
     flashSaved('myLinkSaved');
-    cur.url = v;
   };
 
   /* Toggle on/off */
@@ -896,7 +898,7 @@ async function renderPlan() {
   } catch(e) { el.innerHTML = '<div class="s-note">Could not load plan.</div>'; }
 }
 
-function _escH(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function _escH(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 async function cancelPlan() {
   if (!confirm('Cancel your plan? You will keep access until the end of your current period.')) return;

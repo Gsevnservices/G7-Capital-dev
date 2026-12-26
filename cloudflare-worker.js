@@ -30,9 +30,9 @@
 //   POST /data/save              — Save firm data to KV (session-protected)
 //   GET  /data/load              — Load firm data from KV (session-protected)
 //   POST /admin/create-firm      — Create a new firm account (admin-protected)
-//   GET  /admin/list-firms       — List all firm accounts (admin-protected)
+//   POST /admin/list-firms       — List all firm accounts (admin-protected)
 //   POST /admin/reset-password   — Reset a firm's password (admin-protected)
-//   GET  /admin/firm-usage       — Get deal usage count for a firm (admin-protected)
+//   POST /admin/firm-usage       — Get deal usage count for a firm (admin-protected)
 //   POST /admin/reset-usage      — Reset deal usage counter for a firm (admin-protected)
 //   POST /email/send-founder-questions — Send Alex questions to founder via email
 //   GET  /places/search              — Google Places proxy (session-protected, cached)
@@ -40,7 +40,7 @@
 //   GET  /inbound/stats              — Get link codes + click counts (session-protected)
 //   GET  /i/{CODE}                   — Public inbound redirect: logs click, 302 → wa.me (no CORS applied)
 //   POST /log/client-error           — Browser error reports (rate-limited per IP, no auth required)
-//   GET  /admin/errors               — Today+yesterday errors from D1 (admin-protected)
+//   POST /admin/errors               — Today+yesterday errors from D1 (admin-protected)
 //
 // Health check:
 //   GET /                        → { status: 'G7 Proxy is running' }
@@ -639,6 +639,81 @@ async function sharedBudgetCheck(env, day) {
   var spent = await getCostForDay(env, day, 'SHARED');
   if (spent >= cap) return { ok: false, spent: spent, cap: cap };
   return { ok: true, spent: spent };
+}
+
+/* ── Exact counters (D1) ──
+   Adds `by` to a counter and returns the new total. The count restarts
+   ttlSec after it first began. Safe when many requests arrive at once. */
+async function addCount(env, key, by, ttlSec) {
+  var now = Math.floor(Date.now() / 1000);
+  var row = await env.DB.prepare(
+    "INSERT INTO counters (key, n, expires_at) VALUES (?1, ?2, ?3) ON CONFLICT (key) DO UPDATE SET " +
+    "n = CASE WHEN expires_at <= ?4 THEN ?2 ELSE n + ?2 END, " +
+    "expires_at = CASE WHEN expires_at <= ?4 THEN ?3 ELSE expires_at END RETURNING n"
+  ).bind(key, by, now + ttlSec, now).first();
+  return row ? row.n : by;
+}
+
+/* ── Login limits: per account and per internet address ──
+   The address limit is higher because many phones in India share one address. */
+var LOGIN_WINDOW_S = 900;
+var LOGIN_MAX_FIRM = 10;
+var LOGIN_MAX_IP = 20;
+
+/* ── Links we send people to ──
+   Returns a clean https address, or '' if it is not one. */
+function cleanHttpsUrl(u) {
+  var t = String(u || '').trim();
+  if (!t) return '';
+  if (!/^[a-z][a-z0-9+.-]*:/i.test(t)) t = 'https://' + t;
+  t = t.replace(/^http:\/\//i, 'https://');
+  try {
+    var x = new URL(t);
+    if (x.protocol !== 'https:' || x.username || x.password || x.hostname.indexOf('.') === -1) return '';
+    return x.href;
+  } catch (e) { return ''; }
+}
+
+/* Well-known places a local business sends customers. Anything else shows a
+   "you are leaving" page first, so our links can't disguise a scam site. */
+var TRUSTED_LINK_HOSTS = ['google.com', 'google.co.in', 'g.page', 'goo.gl', 'instagram.com', 'facebook.com', 'wa.me', 'whatsapp.com',
+  'youtube.com', 'zomato.com', 'swiggy.com', 'justdial.com', 'practo.com', 'bookmyshow.com', 'gsevnservices.in'];
+function isTrustedLink(env, href) {
+  var x = new URL(href);
+  var site = '';
+  try { site = new URL(env.SITE_URL).hostname; } catch (e) {}
+  /* Google pages that forward anywhere are not trusted */
+  if (/(^|\.)google\.(com|co\.in)$/.test(x.hostname) && /^\/(url|amp)\b/.test(x.pathname)) return false;
+  return x.hostname === site || TRUSTED_LINK_HOSTS.some(function(h) { return x.hostname === h || x.hostname.endsWith('.' + h); });
+}
+function leavingPage(href) {
+  var host = escEmail(new URL(href).hostname);
+  return new Response('<!DOCTYPE html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex"><title>You are leaving Scout</title></head>' +
+    '<body style="margin:0;background:#080808;color:#FAFAF8;font-family:Arial,sans-serif;display:flex;min-height:100vh;align-items:center;justify-content:center"><div style="max-width:420px;padding:32px 24px;text-align:center">' +
+    '<p style="font-size:14px;line-height:1.7;color:#8A8880">This link goes to another website:</p><p style="font-size:20px;word-break:break-all">' + host + '</p>' +
+    '<p style="font-size:13px;line-height:1.7;color:#8A8880">Only continue if you know this business. Never enter a password or card PIN you were not expecting to.</p>' +
+    '<a href="' + escEmail(href) + '" rel="noopener noreferrer nofollow" style="display:inline-block;margin-top:12px;background:#C9A84C;color:#080808;padding:12px 28px;text-decoration:none">Continue to ' + host + '</a></div></body></html>',
+    { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer', 'Content-Security-Policy': "default-src 'none'; style-src 'unsafe-inline'" } });
+}
+
+/* ── Changing a firm's email ──
+   The one place that moves the email → firm index used by email login.
+   Returns an error message, or '' when done. Call before saving the user. */
+async function moveEmailIndex(env, firmCode, oldEmail, newEmail) {
+  newEmail = String(newEmail || '').trim().toLowerCase();
+  oldEmail = String(oldEmail || '').trim().toLowerCase();
+  var owner = await env.G7_KV.get('auth:email:' + newEmail);
+  if (owner && owner !== firmCode) return 'This email is already used by another account.';
+  await kvPut(env, 'auth:email:' + newEmail, firmCode);
+  if (oldEmail && oldEmail !== newEmail && await env.G7_KV.get('auth:email:' + oldEmail) === firmCode) {
+    await env.G7_KV.delete('auth:email:' + oldEmail);
+  }
+  return '';
+}
+
+/* Read a JSON body without failing. Admin routes take the password only here, never in the URL. */
+async function readJsonBody(request) {
+  try { return await request.json() || {}; } catch (e) { return {}; }
 }
 
 /* ── Admin rate limiting — block IP after 5 wrong passwords in 15 min ───── */
@@ -1793,6 +1868,7 @@ async function saveFirmSetting(env, firmCode, key, value) {
 /* Get or create a tracked /go/ link for a specific lead.
    Returns the full go-URL string, or '' if DB unavailable. */
 async function getOrCreateLeadLink(env, firmCode, leadId, destUrl) {
+  destUrl = cleanHttpsUrl(destUrl);
   if (!env.DB || !destUrl) return '';
   /* Check for existing link */
   try {
@@ -1935,11 +2011,17 @@ async function getLeadProfile(env, firmCode) {
 
 /* Save lead profile to both D1 and KV (dual-write during transition). */
 async function saveLeadProfile(env, firmCode, profile) {
+  /* A v2 profile (routes, from the paid analysis) is never replaced by an older-style one */
+  if (profile.version !== 2) {
+    var _slpNow = await getLeadProfile(env, firmCode);
+    if (_slpNow && _slpNow.version === 2) return _slpNow;
+  }
   var json = JSON.stringify(profile);
   await kvPut(env, 'scout:leadprofile:' + firmCode, json);
   if (env.DB) {
     try { await saveFirmSetting(env, firmCode, 'leadprofile', profile); } catch (e) {}
   }
+  return profile;
 }
 
 /* Returns true when an error is a confirmed credit/billing problem (not
@@ -2369,7 +2451,7 @@ function emailPrefs(user) {
 /* Escape anything from the web before it goes into email HTML. */
 function escEmail(s) {
   return String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;')
-    .replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+    .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 /* ── HMAC helpers for signed links (morning email unsubscribe) ── */
@@ -10379,10 +10461,13 @@ export default {
         });
       }
 
-      /* 302 redirect */
+      /* https only. Unknown websites get a "you are leaving" page, known ones a direct redirect. */
+      var _goHref = cleanHttpsUrl(_goLink.url);
+      if (!_goHref) return new Response('Not found', { status: 404 });
+      if (!isTrustedLink(env, _goHref)) return leavingPage(_goHref);
       return new Response(null, {
         status: 302,
-        headers: { 'Location': _goLink.url, 'Cache-Control': 'no-store' }
+        headers: { 'Location': _goHref, 'Cache-Control': 'no-store' }
       });
     }
 
@@ -10512,10 +10597,24 @@ export default {
         _loginViaEmail = true;
         var _emailLower = normalizedCode.toLowerCase();
         var _emailFirm = await env.G7_KV.get('auth:email:' + _emailLower);
-        if (!_emailFirm) return jsonResponse({ error: 'Invalid credentials' }, 401);
-        normalizedCode = _emailFirm;
+        /* Unknown email: carry on so it is counted and answered like a wrong password */
+        normalizedCode = _emailFirm || _emailLower;
       } else {
         normalizedCode = normalizedCode.toUpperCase();
+      }
+
+      /* Count this try before checking the password, so parallel guesses are counted too */
+      var _liIpKey = 'login:ip:' + (request.headers.get('cf-connecting-ip') || 'unknown');
+      var _liFirmKey = 'login:firm:' + normalizedCode.slice(0, 100);
+      if (env.DB) {
+        var _liIpN = 0, _liFirmN = 0;
+        try {
+          _liIpN = await addCount(env, _liIpKey, 1, LOGIN_WINDOW_S);
+          if (_liIpN <= LOGIN_MAX_IP) _liFirmN = await addCount(env, _liFirmKey, 1, LOGIN_WINDOW_S);
+        } catch (e) { console.error('login counter failed:', e && e.message); } /* a database fault must not lock everyone out */
+        if (_liIpN > LOGIN_MAX_IP || _liFirmN > LOGIN_MAX_FIRM) {
+          return jsonResponse({ error: 'Too many wrong passwords. Wait 15 minutes, or use "Forgot password".' }, 429);
+        }
       }
 
       // Look up the firm in KV
@@ -10551,6 +10650,14 @@ export default {
       const check = await verifyPassword(password, user.passwordHash);
       if (!check.ok) {
         return jsonResponse({ error: 'Invalid credentials' }, 401);
+      }
+
+      /* Right password: clear this account's count and take this try off the address */
+      if (env.DB) {
+        try {
+          await env.DB.prepare("DELETE FROM counters WHERE key = ?").bind(_liFirmKey).run();
+          await env.DB.prepare("UPDATE counters SET n = n - 1 WHERE key = ? AND n > 0").bind(_liIpKey).run();
+        } catch (e) {}
       }
 
       /* Old-format hash verified — rewrite it as PBKDF2 now. */
@@ -10629,7 +10736,11 @@ export default {
         passwordSetByUser: true,
         passwordChangedAt: Date.now()
       });
-      if (recoveryEmail) updated.recoveryEmail = recoveryEmail;
+      if (recoveryEmail) {
+        var _cpErr = await moveEmailIndex(env, session.firmCode, user.recoveryEmail, recoveryEmail);
+        if (_cpErr) return jsonResponse({ error: _cpErr }, 409);
+        updated.recoveryEmail = recoveryEmail;
+      }
 
       await kvPut(env,key, JSON.stringify(updated));
 
@@ -10725,6 +10836,8 @@ export default {
 
       // Revoke all existing sessions for this firm (password was reset)
       await kvPut(env, 'auth:revoke:' + rec.firmCode, String(Date.now()));
+      /* A reset also lifts a wrong-password block on this account */
+      if (env.DB) await env.DB.prepare("DELETE FROM counters WHERE key = ?").bind('login:firm:' + rec.firmCode).run();
 
       return jsonResponse({ success: true, firmCode: rec.firmCode, product: user.product || '' });
     }
@@ -10956,13 +11069,14 @@ export default {
     }
 
     // =========================================================================
-    // ROUTE 8 — GET /admin/list-firms
+    // ROUTE 8 — POST /admin/list-firms
     // Returns a list of all firm accounts in KV, enriched with cron/email/lastSeen data.
-    // Protected by ?adminPassword=xxx query parameter.
+    // Protected by adminPassword in the POST body.
     // =========================================================================
-    if (request.method === 'GET' && path === '/admin/list-firms') {
+    if (request.method === 'POST' && path === '/admin/list-firms') {
+      const _adBody = await readJsonBody(request);
 
-      const adminPassword = url.searchParams.get('adminPassword');
+      const adminPassword = _adBody.adminPassword;
 
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
         return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
@@ -11103,18 +11217,19 @@ export default {
       return jsonResponse({ success: true, firmCode: normalizedCode });
     }
 
-    // ── ROUTE 10 — GET /admin/firm-usage ──────────────────────────────────────
+    // ── ROUTE 10 — POST /admin/firm-usage ──────────────────────────────────────
     // Returns the deal usage count for a specific firm.
     // Query params: firmCode, adminPassword
-    if (request.method === 'GET' && path === '/admin/firm-usage') {
-      const adminPassword = url.searchParams.get('adminPassword');
+    if (request.method === 'POST' && path === '/admin/firm-usage') {
+      const _adBody = await readJsonBody(request);
+      const adminPassword = _adBody.adminPassword;
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
         return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
 
-      const firmCode = (url.searchParams.get('firmCode') || '').toUpperCase().trim();
+      const firmCode = String(_adBody.firmCode || '').toUpperCase().trim();
       if (!firmCode) {
-        return jsonResponse({ error: 'firmCode query parameter is required' }, 400);
+        return jsonResponse({ error: 'firmCode is required' }, 400);
       }
 
       const usageKey = 'usage:' + firmCode + ':deals';
@@ -11500,7 +11615,8 @@ export default {
       if (!body.adminPassword || body.adminPassword !== env.ADMIN_PASSWORD) {
         return _adminFailResponse(env, ctx, _adminIp);
       }
-      if (!body.firmCode || !body.url) return jsonResponse({ error: 'firmCode and url required' }, 400);
+      body.url = cleanHttpsUrl(body.url);
+      if (!body.firmCode || !body.url) return jsonResponse({ error: 'firmCode and an https url are required' }, 400);
       var _lcFirm = String(body.firmCode).toUpperCase().trim();
       var _lcKind = body.kind || 'general';
       /* Generate opaque code */
@@ -12447,7 +12563,10 @@ export default {
               var _lpSrcHash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(context.slice(0, 3000)));
               var _lpNewHash = Array.from(new Uint8Array(_lpSrcHash)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('').slice(0, 16);
               var _lpOldHash = await env.G7_KV.get(_lpSrcKey);
-              if (_lpNewHash !== _lpOldHash) {
+              /* Changed business text only refreshes an old-style profile of a paying firm.
+                 A v2 profile keeps its routes and the owner's on/off choices. */
+              var _lpNow = await getLeadProfile(env, session.firmCode);
+              if (_lpNewHash !== _lpOldHash && !(_lpNow && _lpNow.version === 2) && await isBillingActive(env, session.firmCode)) {
                 var _lpC = newCostAccum();
                 var _lpProf = await generateLeadProfile(env, session.firmCode, context, city, _lpC);
                 await saveLeadProfile(env, session.firmCode, _lpProf);
@@ -12699,13 +12818,14 @@ export default {
     }
 
     // =========================================================================
-    // ROUTE 16 — GET /admin/scout-stats
+    // ROUTE 16 — POST /admin/scout-stats
     // Returns Scout usage statistics for the admin dashboard.
     // Query params: adminPassword (required)
     // Returns: { totalAnalyses, last7Days, recentLog }
     // =========================================================================
-    if (request.method === 'GET' && path === '/admin/scout-stats') {
-      const adminPwd = url.searchParams.get('adminPassword');
+    if (request.method === 'POST' && path === '/admin/scout-stats') {
+      const _adBody = await readJsonBody(request);
+      const adminPwd = _adBody.adminPassword;
       if (!adminPwd || adminPwd !== env.ADMIN_PASSWORD) {
         return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
@@ -12829,16 +12949,17 @@ export default {
       return jsonResponse({ success: true, firmCode: normalizedCode });
     }
 
-    // ── ROUTE — GET /admin/scout-usage ────────────────────────────────────────
+    // ── ROUTE — POST /admin/scout-usage ────────────────────────────────────────
     // Returns a Scout firm's current limit counters (free lifetime + paid monthly).
-    if (request.method === 'GET' && path === '/admin/scout-usage') {
-      const adminPassword = url.searchParams.get('adminPassword');
+    if (request.method === 'POST' && path === '/admin/scout-usage') {
+      const _adBody = await readJsonBody(request);
+      const adminPassword = _adBody.adminPassword;
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
         return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
-      const firmCode = (url.searchParams.get('firmCode') || '').toUpperCase().trim();
+      const firmCode = String(_adBody.firmCode || '').toUpperCase().trim();
       if (!firmCode) {
-        return jsonResponse({ error: 'firmCode query parameter is required' }, 400);
+        return jsonResponse({ error: 'firmCode is required' }, 400);
       }
 
       const monthKey = new Date().toISOString().slice(0, 7); // 'YYYY-MM'
@@ -12858,10 +12979,11 @@ export default {
       });
     }
 
-    // ── ROUTE — GET /admin/analysis-failures ──────────────────────────────────
+    // ── ROUTE — POST /admin/analysis-failures ──────────────────────────────────
     // Returns the last 20 analysis failure records from KV.
-    if (request.method === 'GET' && path === '/admin/analysis-failures') {
-      const adminPassword = url.searchParams.get('adminPassword');
+    if (request.method === 'POST' && path === '/admin/analysis-failures') {
+      const _adBody = await readJsonBody(request);
+      const adminPassword = _adBody.adminPassword;
       if (!adminPassword || adminPassword !== env.ADMIN_PASSWORD) {
         return _adminFailResponse(env, ctx, _adminIp, 'Forbidden — invalid admin password');
       }
@@ -13995,9 +14117,10 @@ export default {
       return jsonResponse({ result: _glResult, cost: _glCost });
     }
 
-    // ── GET /admin/leads — today's leads overview for all firms ──
-    if (request.method === 'GET' && path === '/admin/leads') {
-      var _alPwd = url.searchParams.get('adminPassword');
+    // ── POST /admin/leads — today's leads overview for all firms ──
+    if (request.method === 'POST' && path === '/admin/leads') {
+      const _adBody = await readJsonBody(request);
+      var _alPwd = _adBody.adminPassword;
       if (!_alPwd || _alPwd !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       var _alDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
 
@@ -14288,6 +14411,8 @@ export default {
       if (!user.recoveryEmail) {
         if (!email) return jsonResponse({ error: 'Add an email address to get the morning brief.' }, 400);
         if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ error: 'That email address does not look right.' }, 400);
+        var _beErr = await moveEmailIndex(env, session.firmCode, '', email);
+        if (_beErr) return jsonResponse({ error: _beErr }, 409);
         user.recoveryEmail = email;
       }
       if (typeof body.on === 'boolean' && typeof body.actions !== 'boolean' && typeof body.news !== 'boolean') {
@@ -14705,21 +14830,12 @@ export default {
         if (!check.ok) return jsonResponse({ error: 'Password is incorrect.' }, 403);
       }
 
-      /* Email uniqueness check — another firm can't already have this email */
-      var _reExisting = await env.G7_KV.get('auth:email:' + newEmail);
-      if (_reExisting && _reExisting !== session.firmCode) {
-        return jsonResponse({ error: 'This email is already used by another account.' }, 409);
-      }
-
-      /* Remove old email index if changing */
-      if (oldEmail && oldEmail !== newEmail) {
-        try { await env.G7_KV.delete('auth:email:' + oldEmail.toLowerCase()); } catch (e) {}
-      }
+      /* One email, one account: also moves the email login index */
+      var _reErr = await moveEmailIndex(env, session.firmCode, oldEmail, newEmail);
+      if (_reErr) return jsonResponse({ error: _reErr }, 409);
 
       user.recoveryEmail = newEmail;
       await kvPut(env, key, JSON.stringify(user));
-      /* Write email→firm index for email login */
-      await kvPut(env, 'auth:email:' + newEmail, session.firmCode);
 
       // Revoke all other sessions (recovery email change is security-sensitive)
       var revokeNow = Date.now();
@@ -14844,7 +14960,11 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       var _mlCur = await getFirmSetting(env, session.firmCode, 'myLink') || { url: '', on: false };
-      if (typeof body.url === 'string') _mlCur.url = body.url.trim().slice(0, 500);
+      if (typeof body.url === 'string') {
+        var _mlUrl = cleanHttpsUrl(body.url.slice(0, 500));
+        if (body.url.trim() && !_mlUrl) return jsonResponse({ error: 'That link does not look right. It should start with https://' }, 400);
+        _mlCur.url = _mlUrl;
+      }
       if (typeof body.on === 'boolean') _mlCur.on = body.on;
       await saveFirmSetting(env, session.firmCode, 'myLink', _mlCur);
       return jsonResponse(_mlCur);
@@ -15129,8 +15249,8 @@ export default {
       let body;
       try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid request.' }, 400); }
       var _tlKind = String(body.kind || 'general').slice(0, 40);
-      var _tlUrl = String(body.url || '').trim().slice(0, 1000);
-      if (!_tlUrl) return jsonResponse({ error: 'url required' }, 400);
+      var _tlUrl = cleanHttpsUrl(String(body.url || '').slice(0, 1000));
+      if (!_tlUrl) return jsonResponse({ error: 'Enter a full web address that starts with https://' }, 400);
       /* Check for existing */
       var _tlExisting = null;
       try {
@@ -15586,10 +15706,11 @@ export default {
       return jsonResponse({ ok: true });
     }
 
-    // ── ROUTE — GET /admin/errors ───────────────────────────────────────────
+    // ── ROUTE — POST /admin/errors ───────────────────────────────────────────
     // Returns today's and yesterday's errors sorted by count. Admin-protected.
-    if (request.method === 'GET' && path === '/admin/errors') {
-      var _aePwd = url.searchParams.get('adminPassword');
+    if (request.method === 'POST' && path === '/admin/errors') {
+      const _adBody = await readJsonBody(request);
+      var _aePwd = _adBody.adminPassword;
       if (!_aePwd || _aePwd !== env.ADMIN_PASSWORD) return _adminFailResponse(env, ctx, _adminIp);
       if (!env.DB) return jsonResponse({ error: 'No D1 database' }, 501);
       var _aeToday = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
