@@ -2289,7 +2289,8 @@ function parseAndRender(rawOutput, biz) {
     /* Write ICP names to localStorage so check-in page can label blocks correctly */
     try {
       var _icpArr = (data.tab1 && data.tab1.icps) ? data.tab1.icps : [];
-      localStorage.setItem(scoutKey('scout_icp_names'), JSON.stringify(
+      /* Without a plan the names are held back: never save stand-ins over the real ones */
+      if (_icpArr.some(function(icp) { return icp && icp.name; })) localStorage.setItem(scoutKey('scout_icp_names'), JSON.stringify(
         _icpArr.slice(0, 3).map(function(icp, idx) { return icp.name || ('ICP ' + (idx + 1)); })
       ));
     } catch(_eIcp) {}

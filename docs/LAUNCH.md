@@ -231,12 +231,33 @@ source .env.local && npx wrangler deploy
 
 ## 10. Re-enable prod pushes
 
-Check with `git remote -v`. On 26 December 2026 the `prod (push)` line showed the real prod address, so prod pushes were NOT blocked in git. If the line shows something else, re-enable with:
+Since 27 December 2026 prod pushes are blocked on this Mac: the push address of `prod` is set to the word `DISABLED`, so `git push prod ...` fails. Reading from prod still works. `git remote -v` shows:
+
+```
+prod	https://github.com/Gsevnservices/G7-Capital.git (fetch)
+prod	DISABLED (push)
+```
+
+**On launch day**, first put the real push address back (the `--push` part is needed: without it the block stays):
 
 ```bash
-git remote set-url prod https://github.com/Gsevnservices/G7-Capital.git
+git remote set-url --push prod https://github.com/Gsevnservices/G7-Capital.git
+git remote -v
+```
+
+The `prod (push)` line must now show the real address. Then push. This makes the new pages live on gsevnservices.in:
+
+```bash
 git push prod main
 ```
+
+After the launch, block it again:
+
+```bash
+git remote set-url --push prod DISABLED
+```
+
+The block is a setting on this Mac only. A new copy of the repo does not have it.
 
 Then set up GitHub Pages for `gsevnservices.in` custom domain in the repo settings.
 
@@ -250,7 +271,7 @@ The `scout/` HTML pages (landing, today, setup, settings, pipeline, terms, priva
 
 **Workflow:**
 1. All development happens on `main` branch locally
-2. When prod pushes are re-enabled: `git push prod main`
+2. After prod pushes are re-enabled (section 10): `git push prod main`
 3. GitHub Pages auto-deploys all scout/ pages to `gsevnservices.in`
 4. `assets/env.js` routes `gsevnservices.in` hostname to the prod Worker URL
 
