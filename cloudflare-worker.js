@@ -1301,19 +1301,35 @@ async function yearlyRunning(env, firmCode, bill) {
 }
 
 /* The 7-day full refund is once per account and covers the first payment only.
-   Returns { ok, until } or { ok: false, error }. */
+   Allowed only when our records prove it: nothing was ever refunded, the plan rests on
+   the first payment we recorded, and that payment is the moment this firm first paid.
+   Firms from before payments were recorded, firms without a payment ID and firms
+   switched on by hand can't prove that: refused, and a person decides (unsure: true).
+   Returns { ok, until } or { ok: false, error, unsure }. */
 async function refundCheck(env, firmCode, bill) {
   if (!bill) return { ok: false, error: 'No billing record' };
   if (bill.refunded_at) return { ok: false, error: 'Already refunded' };
-  if (!bill.first_paid_at) return { ok: false, error: 'No payment on record' };
   var once = 'The 7-day refund is once per account and covers only your first payment.';
-  var rows = (await env.DB.prepare("SELECT payment_id, created_at FROM billing_payments WHERE firm_code = ? AND applied = 1 ORDER BY created_at, rowid").bind(firmCode).all()).results || [];
   if (bill.razorpay_refund_id) return { ok: false, error: once };
-  /* Some older firms have no payment ID saved: then a single payment is the first one */
-  if (rows.length && (bill.razorpay_payment_id ? rows[0].payment_id !== bill.razorpay_payment_id : rows.length > 1)) return { ok: false, error: once };
-  var paidAt = rows.length ? new Date(rows[0].created_at.replace(' ', 'T') + 'Z').getTime() : new Date(bill.first_paid_at).getTime();
-  if (Date.now() - paidAt > 7 * 86400000) return { ok: false, error: 'Refund window (7 days) has passed' };
+  if (!bill.first_paid_at) return { ok: false, error: 'No payment on record' };
+  var rows = (await env.DB.prepare("SELECT payment_id, amount, created_at FROM billing_payments WHERE firm_code = ? AND applied = 1 ORDER BY created_at, rowid").bind(firmCode).all()).results || [];
+  var late = { ok: false, error: 'Refund window (7 days) has passed' };
+  var unsure = { ok: false, unsure: true, error: 'We could not confirm automatically that this is your first payment. We have told our team, and a person will check it and email you.' };
+  var firstPaid = new Date(bill.first_paid_at).getTime();
+  if (!rows.length) return Date.now() - firstPaid > 7 * 86400000 ? late : unsure;
+  var paidAt = new Date(rows[0].created_at.replace(' ', 'T') + 'Z').getTime();
+  if (bill.razorpay_payment_id && rows[0].payment_id !== bill.razorpay_payment_id) return { ok: false, error: once };
+  if (Date.now() - paidAt > 7 * 86400000) return late;
+  /* No amount = copied in when the payments table was made, not seen live */
+  if (!bill.razorpay_payment_id || !rows[0].amount || !(Math.abs(firstPaid - paidAt) <= 86400000)) return unsure;
   return { ok: true, until: new Date(paidAt + 7 * 86400000).toISOString() };
+}
+
+/* May a page offer "first payment refundable" to this firm? Only if it has never paid. */
+async function neverPaid(env, firmCode, bill) {
+  if (!bill) return true;
+  if (bill.first_paid_at || bill.refunded_at || bill.razorpay_refund_id || bill.razorpay_payment_id) return false;
+  return !(await env.DB.prepare("SELECT 1 FROM billing_payments WHERE firm_code = ? LIMIT 1").bind(firmCode).first());
 }
 
 /* Switch a firm on for a payment we have checked.
@@ -1349,7 +1365,12 @@ async function activateFirm(env, ctx, firmCode, p) {
     razorpay_subscription_id: p.plan === 'monthly' ? (p.subscriptionId || null) : null
   };
   if (p.paymentId) fields.razorpay_payment_id = p.paymentId;
-  if (!before || !before.first_paid_at) fields.first_paid_at = new Date().toISOString();
+  if (!before || !before.first_paid_at) {
+    /* A firm that already had a plan but no payment date is an old one: its real first
+       payment is unknown, so this one must not look like the first */
+    var hadPlan = before && (before.razorpay_payment_id || before.current_period_end);
+    fields.first_paid_at = hadPlan ? '2020-01-01T00:00:00.000Z' : new Date().toISOString();
+  }
   await upsertBilling(env, firmCode, fields);
   if (p.paymentId) await env.DB.prepare("UPDATE billing_payments SET applied = 1 WHERE payment_id = ?").bind(p.paymentId).run();
 
@@ -1374,7 +1395,8 @@ async function activateFirm(env, ctx, firmCode, p) {
     var first = await env.DB.prepare("INSERT OR IGNORE INTO email_log (firm_code, day, kind, resend_id) VALUES (?, ?, ?, '')").bind(firmCode, today, 'paid_' + p.plan).run();
     if (first.meta.changes) {
       var state = await env.G7_KV.get('firms:' + firmCode + ':scout_state', 'json');
-      var mail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: p.plan, firstPayment: !!(await refundCheck(env, firmCode, await getBilling(env, firmCode))).ok, isQuickPath: state && state.businessData && state.businessData.quickPath });
+      var canRefund = await refundCheck(env, firmCode, await getBilling(env, firmCode));
+      var mail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: p.plan, firstPayment: canRefund.ok, noRefundLine: !!canRefund.unsure, isQuickPath: state && state.businessData && state.businessData.quickPath });
       ctx.waitUntil(sendEmail(env, user.recoveryEmail, mail.subject, mail.text, mail.html, {}, { fromName: 'Scout by G7', firmCode: firmCode }));
     }
   }
@@ -1463,9 +1485,9 @@ async function handleRazorpayEvent(env, ctx, type, event) {
     var rb = await env.DB.prepare("SELECT * FROM billing WHERE razorpay_payment_id = ?").bind(refund.payment_id).first();
     if (!rb) return { skipped: 'not_a_current_payment' };
     if (refund.amount < BILLING_PRICE_PAISE[rb.plan]) return { firm: rb.firm_code, skipped: 'partial_refund' };
-    await upsertBilling(env, rb.firm_code, { status: 'refunded', refunded_at: rb.refunded_at || new Date().toISOString() });
+    await upsertBilling(env, rb.firm_code, { status: 'refunded', refunded_at: rb.refunded_at || new Date().toISOString(), razorpay_refund_id: rb.razorpay_refund_id || refund.id || null });
     await sendBillingNotice(env, ctx, rb.firm_code, {
-      subject: 'Your refund has been processed', heading: 'Your refund is on its way.',
+      refund: true, subject: 'Your refund has been processed', heading: 'Your refund is on its way.',
       line: 'The full amount will be credited to your account within 5–7 business days.', grey: 'Your plan access has ended.', button: 'View Account'
     });
     return { firm: rb.firm_code };
@@ -1516,6 +1538,8 @@ async function handleRazorpayEvent(env, ctx, type, event) {
 async function sendBillingNotice(env, ctx, firmCode, n) {
   var user = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
   if (!user.recoveryEmail) return;
+  /* These are about money, so a paused firm still gets them. A deleted one only hears about its refund. */
+  if (user.deleted_at && !n.refund) return;
   var site = (env.SITE_URL || 'https://gsevnservices.in').replace(/\/$/, '');
   var m = emailShell({
     siteUrl: site, headerLabel: 'Scout',
@@ -1764,7 +1788,7 @@ async function _isFirmActiveForEmail(env, firmCode) {
 }
 
 /* ── REDACT SCOUT OUTPUT FOR FREE USERS ──
-   Keeps: economics, business name, location, date, top 3 ICP names,
+   Keeps: economics, business name, location, date,
    competitor watch headline, headline scores.
    Replaces everything else with placeholder text of similar length.
    Input: parsed JSON object (the analysis output).
@@ -1816,10 +1840,10 @@ function redactScoutOutput(full) {
     momentumNote: placeholderText(60)
   };
 
-  /* Tab 1: keep top 3 ICP names only */
+  /* Tab 1: how many customer groups there are, never their names */
   var icps = (full.tab1 && full.tab1.icps) || [];
-  var redactedIcps = icps.slice(0, 3).map(function(icp) {
-    return { name: icp.name || '', redacted: true, placeholder: placeholderText(200) };
+  var redactedIcps = icps.slice(0, 3).map(function() {
+    return { name: '', redacted: true, placeholder: placeholderText(200) };
   });
   r.tab1 = {
     honestAssessment: placeholderText((full.tab1 && full.tab1.honestAssessment || '').length || 400),
@@ -2273,8 +2297,20 @@ async function getLeadProfile(env, firmCode) {
     }
   }
   /* Strip locality names from keywords on every load */
-  if (profile) sanitiseProfileKeywords(profile);
+  if (profile) { sanitiseProfileKeywords(profile); reviveGroups(profile); }
   return profile;
+}
+
+/* A firm must always search for someone. An old Settings button could switch every group
+   off, which stopped all leads: switch them back on and start the search list again
+   (places already found and searches that gave nothing new are skipped, not paid again). */
+function reviveGroups(profile) {
+  var allOff = function(list) { return Array.isArray(list) && list.length > 0 && list.every(function(g) { return g.enabled === false; }); };
+  var routesOff = allOff(profile.routes);
+  [profile.groups, profile.routes].forEach(function(list) {
+    if (allOff(list)) list.forEach(function(g) { g.enabled = true; });
+  });
+  if (routesOff && profile._queuePtr) profile._queuePtr = 0;
 }
 
 /* Can leads be searched with this profile? A profile that only holds the owner's
@@ -2324,7 +2360,7 @@ function resetBaseUrl(request) {
    which never passes the result to the caller, and the dev-only test route. */
 async function sendPasswordReset(env, request, code) {
   const user = await env.G7_KV.get('auth:users:' + code, 'json');
-  if (!user || !user.recoveryEmail) return { sent: false };
+  if (!user || !user.recoveryEmail || user.deleted_at) return { sent: false };
 
   const tokenBytes = crypto.getRandomValues(new Uint8Array(32));
   const token = Array.from(tokenBytes).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('');
@@ -3223,13 +3259,14 @@ function buildWelcomeEmail(opts) {
 function emailQuote(text) { return '<div style="border-left:3px solid #e6e2d8;padding:8px 14px;margin:6px 0;font-size:13px;color:#555;line-height:1.6">' + escEmail(text) + '</div>'; }
 
 /* Build the free-nudge email (2 days after free analysis, still free).
-   opts: { siteUrl, firstName, firmCode, n, groupName } — firstName/firmCode raw. */
+   opts: { siteUrl, firstName, firmCode, n, refundOffer } — firstName/firmCode raw.
+   Goes to firms without a plan, so it never names a customer group. */
 function buildFreeNudgeEmail(opts) {
   var _esc = escEmail;
   var rawFirst = (opts.firstName || '').trim();
   var hiName = rawFirst ? _esc(rawFirst) : 'there';
   var n = opts.n || 0;
-  var gName = _esc(opts.groupName || 'businesses');
+  var price = 'Unlock all of them: ₹3,000/month.' + (opts.refundOffer ? ' First payment fully refundable within 7 days.' : '');
   var siteUrl = opts.siteUrl;
 
   var headline = n + ' businesses near you are still waiting';
@@ -3243,13 +3280,13 @@ function buildFreeNudgeEmail(opts) {
     textGreeting: 'Hi ' + (rawFirst || 'there') + ', ' + headline.toLowerCase() + '\n\n',
     htmlParts: [
       emailRow(bodyLine),
-      emailRow('Your first match is a <strong>' + gName + '</strong> — name, number, and a ready message are waiting for you.'),
-      emailGreyRow('Unlock all of them: ₹3,000/month. First payment fully refundable within 7 days.')
+      emailRow('Your first match is ready: name, number, and a message to send.'),
+      emailGreyRow(price)
     ],
     textParts: [
       (n >= 5 ? 'Scout found ' + n + ' businesses near you that could become your customers.' : 'Scout found ' + n + ' strong matches near you.') +
-      '\n\nYour first match is a ' + (opts.groupName || 'business') + ' — name, number, and a ready message are waiting for you.' +
-      '\n\nUnlock all of them: ₹3,000/month. First payment fully refundable within 7 days.'
+      '\n\nYour first match is ready: name, number, and a message to send.' +
+      '\n\n' + price
     ],
     mainButton: { url: siteUrl + '/scout/pricing.html', label: 'Unlock All ' + n + ' Businesses' },
     footerLine: 'Your leads are waiting.'
@@ -3261,12 +3298,13 @@ function tapWord(n) { return n === 1 ? '1 tap' : n + ' taps'; }
 
 /* Build the payment-received email. Used by both /billing/webhook and
    /admin/billing/activate. Returns { subject, html, text, isQuick }.
-   opts: { siteUrl, plan, firstPayment, isQuickPath } */
+   opts: { siteUrl, plan, firstPayment, noRefundLine, isQuickPath } */
 function buildPaymentEmail(opts) {
   var siteUrl = (opts.siteUrl || 'https://gsevnservices.in').replace(/\/$/, '');
   var price = opts.plan === 'yearly' ? '₹28,800/year' : '₹3,000/month';
   var isQuick = !!opts.isQuickPath;
-  var refundLine = opts.firstPayment
+  /* Switched on by hand, or an old firm we can't be sure about: say nothing about refunds */
+  var refundLine = opts.noRefundLine ? 'Questions about your plan? Just reply to this email.' : opts.firstPayment
     ? 'Your first payment is fully refundable within 7 days, once per account.'
     : 'The 7-day refund covers only an account\u2019s first payment, so this payment is not refundable.';
   var hp, tp, btn;
@@ -3727,7 +3765,14 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
 
 /* ── Weekly proof email — sent on Mondays with last week's stats.
    Plain D1 numbers: found, contacted, replied, won.
-   No AI call. Skip if nothing was found or contacted. */
+   No AI call. Skip if nothing happened. */
+/* When each customer was first won (firm code bound twice). Someone added straight
+   as Won before we logged that counts from the day they were added. */
+var WON_ONCE = "SELECT customer_id, MIN(at) as at FROM (" +
+  "SELECT customer_id, at FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage IN ('won','joined') UNION ALL " +
+  "SELECT id, REPLACE(created_at, ' ', 'T') FROM customers c WHERE firm_code = ? AND stage IN ('won','joined') AND deleted_at IS NULL " +
+  "AND NOT EXISTS (SELECT 1 FROM customer_events e WHERE e.firm_code = c.firm_code AND e.customer_id = c.id AND e.to_stage IN ('won','joined'))" +
+  ") GROUP BY customer_id";
 async function sendWeeklyEmail(env, firmCode, opts) {
   var dryRun = !!(opts && opts.dryRun);
   if (dryRun) env = dryRunEnv(env);
@@ -3748,6 +3793,11 @@ async function sendWeeklyEmail(env, firmCode, opts) {
   /* Guard: deleted/inactive firm */
   var _weActive = await _isFirmActiveForEmail(env, firmCode);
   if (!_weActive) return { status: 'firm_inactive' };
+
+  /* Mondays only, inside the morning window. Checked here as well, because a queued job
+     can run hours late: then this week is skipped. */
+  var _weTime = ((await getFirmSetting(env, firmCode, 'morningEmail')) || {}).time || '08:00';
+  if (!dryRun && !_weeklyDue(now.toISOString().slice(11, 16), _weTime)) return { status: 'outside_monday_window' };
 
   /* User email */
   var user = await env.G7_KV.get('auth:users:' + firmCode, 'json');
@@ -3783,20 +3833,20 @@ async function sendWeeklyEmail(env, firmCode, opts) {
 
     /* Contacted: customer_events type='stage_change' to_stage='contacted' this week */
     var contactedR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'contacted' AND at >= ? AND at < ?"
+      "SELECT COUNT(DISTINCT customer_id) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'contacted' AND at >= ? AND at < ?"
     ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
     stats.contacted = (contactedR && contactedR.c) || 0;
 
     /* Replied: customer_events type='stage_change' to_stage='replied' this week */
     var repliedR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'replied' AND at >= ? AND at < ?"
+      "SELECT COUNT(DISTINCT customer_id) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'replied' AND at >= ? AND at < ?"
     ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
     stats.replied = (repliedR && repliedR.c) || 0;
 
-    /* Won: customer_events type='stage_change' to_stage='won' this week */
+    /* Won: each customer once, in the week they first became one */
     var wonR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage IN ('won','joined') AND at >= ? AND at < ?"
-    ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
+      "SELECT COUNT(*) as c FROM (" + WON_ONCE + ") WHERE at >= ? AND at < ?"
+    ).bind(firmCode, firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
     stats.won = (wonR && wonR.c) || 0;
 
     /* Previous week for comparison */
@@ -3806,27 +3856,28 @@ async function sendWeeklyEmail(env, firmCode, opts) {
     prevStats.found = (prevFoundR && prevFoundR.c) || 0;
 
     var prevContactedR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'contacted' AND at >= ? AND at < ?"
+      "SELECT COUNT(DISTINCT customer_id) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'contacted' AND at >= ? AND at < ?"
     ).bind(firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
     prevStats.contacted = (prevContactedR && prevContactedR.c) || 0;
 
     var prevRepliedR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'replied' AND at >= ? AND at < ?"
+      "SELECT COUNT(DISTINCT customer_id) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'replied' AND at >= ? AND at < ?"
     ).bind(firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
     prevStats.replied = (prevRepliedR && prevRepliedR.c) || 0;
 
     var prevWonR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage IN ('won','joined') AND at >= ? AND at < ?"
-    ).bind(firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
+      "SELECT COUNT(*) as c FROM (" + WON_ONCE + ") WHERE at >= ? AND at < ?"
+    ).bind(firmCode, firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
     prevStats.won = (prevWonR && prevWonR.c) || 0;
 
     /* Top wins/replies this week (up to 3) */
     var winsR = await env.DB.prepare(
-      "SELECT c.name FROM customers c INNER JOIN customer_events e ON c.firm_code = e.firm_code AND c.id = e.customer_id " +
+      "SELECT c.name, MIN(e.rank) as rank, MAX(e.at) as at FROM customers c INNER JOIN (" +
+      "SELECT customer_id, at, 0 as rank FROM (" + WON_ONCE + ") UNION ALL " +
+      "SELECT customer_id, at, 1 as rank FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'replied') e ON c.id = e.customer_id " +
       "WHERE c.firm_code = ? AND c.deleted_at IS NULL AND (json_extract(c.data, '$.test') IS NULL OR json_extract(c.data, '$.test') != 1) " +
-      "AND e.type = 'stage_change' AND e.to_stage IN ('won','joined','replied') " +
-      "AND e.at >= ? AND e.at < ? ORDER BY CASE WHEN e.to_stage IN ('won','joined') THEN 0 ELSE 1 END, e.at DESC LIMIT 3"
-    ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').all();
+      "AND e.at >= ? AND e.at < ? GROUP BY c.id ORDER BY rank, at DESC LIMIT 3"
+    ).bind(firmCode, firmCode, firmCode, firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').all();
     topWins = ((winsR && winsR.results) || []).map(function(r) { return r.name; });
   } catch (e) {
     try { await recordError(env, { source: 'worker', route: 'weekly-email', firmCode: firmCode, kind: 'db_query', message: String(e.message || e) }); } catch(e2) {}
@@ -3834,7 +3885,7 @@ async function sendWeeklyEmail(env, firmCode, opts) {
   }
 
   /* Skip if nothing happened */
-  if (stats.found === 0 && stats.contacted === 0) return { status: 'nothing_to_report', stats: stats };
+  if (stats.found === 0 && stats.contacted === 0 && stats.replied === 0 && stats.won === 0) return { status: 'nothing_to_report', stats: stats };
 
   /* Rates */
   var reachRate = stats.found > 0 ? Math.round(stats.contacted / stats.found * 100) : 0;
@@ -4481,6 +4532,15 @@ async function findLocalCreators(env, firmCode, profile, city, lang, cost) {
   return out.slice(0, 5);
 }
 
+/* Plain collab message for a creator, used when the AI can't write one */
+function creatorTemplate(bizName, lang) {
+  var n = bizName === 'our business' ? '' : bizName, dm;
+  if (/^hindi/i.test(lang || '')) dm = 'नमस्ते, हम ' + (n ? n + ' से' : 'आपके पास के एक स्थानीय व्यवसाय से') + ' हैं। हमें आपका काम पसंद है और हम आपके साथ मिलकर कुछ करना चाहेंगे। क्या हम इस बारे में बात कर सकते हैं?';
+  else if (/^english/i.test(lang || '')) dm = 'Hi, this is ' + (n || 'a local business near you') + '. We like your work and would love to do a collab with you. Can we talk about it?';
+  else dm = 'Hi, hum ' + (n || 'aapke paas ke ek local business') + ' se hain. Humein aapka kaam pasand hai aur hum aapke saath ek collab karna chahte hain. Kya hum is baare mein baat kar sakte hain?';
+  return { dm: dm, email_subject: 'Collab with ' + (n || 'a local business'), email_body: dm };
+}
+
 /* Run creator outreach for a firm: find creators, dedup, save, generate messages */
 async function runCreatorsForFirm(env, firmCode, day, cost) {
   var profileJson = await getLeadProfile(env, firmCode);
@@ -4587,6 +4647,12 @@ async function runCreatorsForFirm(env, firmCode, day, cost) {
       } catch (e) {}
     }
   } catch (e) {}
+  /* The AI is down or skipped someone: a plain message, never an empty one */
+  if (!Array.isArray(messages)) messages = [];
+  messages = newCreators.map(function(c, i) {
+    var m = messages[i] || {}, t = creatorTemplate(businessName, lang);
+    return { dm: m.dm || t.dm, email_subject: m.email_subject || t.email_subject, email_body: m.email_body || t.email_body };
+  });
 
   /* Save to D1 */
   var savedCount = 0;
@@ -6939,6 +7005,37 @@ async function getMarketContext(env, firmCode) {
   return await rebuildMarketContext(env, firmCode);
 }
 
+/* A lead profile without any AI: known partner types for the business, else the
+   customer groups its own analysis found, else a safe default. */
+async function plainLeadProfile(env, firmCode, context, city) {
+  var line = function(k) { return ((String(context || '').match(new RegExp('^' + k + ':\\s*(.+)', 'm')) || [])[1] || '').trim(); };
+  var about = (line('TYPE') + ' ' + line('SELLS') + ' ' + (((String(context || '').match(/BUSINESS:\s*[^|]+\|\s*([^|]+)/) || [])[1]) || '')).toLowerCase();
+  var kind = Object.keys(B2C_PARTNER_MAP).filter(function(k) { return k !== '_default' && about.indexOf(k) !== -1; })[0];
+  var names = kind ? B2C_PARTNER_MAP[kind] : [];
+  if (!names.length) try {
+    var full = JSON.parse((await env.G7_KV.get('scout:fullanalysis:' + firmCode) || '').replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim());
+    names = ((full.tab1 && full.tab1.icps) || []).map(function(i) { return i.name; }).filter(Boolean);
+  } catch (e) {}
+  names = names.concat(B2C_PARTNER_MAP._default).filter(function(n, i, a) { return a.indexOf(n) === i && n !== 'complementary businesses'; });
+  var profile = {
+    groups: names.slice(0, 6).map(function(n) {
+      n = String(n).slice(0, 60);
+      return { name: n.charAt(0).toUpperCase() + n.slice(1), why: '', offer: '', placesTypes: [], queries: [n], minReviews: 0, maxReviews: 200,
+        trigger: 'Located nearby', channel: 'message', enabled: true };
+    }),
+    areas: [String(city || '').split(',')[0].trim()].filter(Boolean), radiusKm: 5, exclude: [], ownTypes: kind ? [kind] : []
+  };
+  /* The owner may already have picked their Google listing */
+  var own = await getLeadProfile(env, firmCode);
+  if (own) PROFILE_OWNER_FIELDS.forEach(function(k) { if (own[k] !== undefined) profile[k] = own[k]; });
+  if (profile.ownPrimaryType) profile.ownTypes.push(profile.ownPrimaryType);
+  if (profile.ownLocation && profile.ownLocation.lat && profile.areas[0]) {
+    profile.areaCoords = {};
+    profile.areaCoords[profile.areas[0]] = { lat: profile.ownLocation.lat, lng: profile.ownLocation.lng };
+  }
+  return applyGroupTypeRules(correctProfileTypes(profile));
+}
+
 /* ── Self-healing: rebuild lead profile from analysis if missing ─────
    Calls generateLeadProfile, preserving any group renames from the
    existing D1 customer data. */
@@ -7902,8 +7999,9 @@ async function setProfileAreas(env, firmCode, profile, names, city, cost, mayLoo
     var key = Object.keys(coords).filter(function(k) { return same(k, name); })[0];
     var at = key && coords[key].lat ? coords[key] : await env.G7_KV.get('scout:areaat:' + firmCode + ':' + name.toLowerCase(), 'json');
     if (!at) {
-      if (allowed === null) allowed = !mayLookUp || await mayLookUp();
-      if (!allowed) return { error: 'limit' };
+      /* mayLookUp says no with its own reason: no plan, paused, or today's limit */
+      if (allowed === null) allowed = mayLookUp ? await mayLookUp() : { ok: true };
+      if (!allowed.ok) return { error: 'refused', response: allowed.response };
       at = await geocodeAddress(env, name + ', ' + String(city || '').split(',').pop().trim());
       if (cost) cost.usd += GEOCODE_COST;
       if (!at) return { error: 'area_not_found', area: name };
@@ -7979,8 +8077,24 @@ function profileForBrowser(profile, paid) {
 function previewForBrowser(p) {
   if (!p) return p;
   p = Object.assign({}, p);
+  var names = (p.groups || []).concat((p.blurredRows || []).map(function(b) { return b.group; }), [p.unlockedLead && p.unlockedLead.group]).filter(Boolean);
   delete p.groups;
+  if (p.blurredRows) p.blurredRows = p.blurredRows.map(function(b) { return { distance: b.distance }; });
+  if (p.unlockedLead) {
+    var l = p.unlockedLead = Object.assign({}, p.unlockedLead);
+    delete l.group;
+    if (names.some(function(n) { return String(l.fitReason || '').toLowerCase().indexOf(String(n).toLowerCase()) !== -1; })) {
+      l.fitReason = 'Located nearby' + (l.distance ? ' (' + l.distance + ' km)' : '');
+    }
+  }
   return p;
+}
+
+/* Saved browser data that names customer groups. Held back until the firm has a plan. */
+var GROUP_STATE_KEYS = ['scout_icp_names', 'scout_pipeline', 'scout_pipeline_anon', 'scout_history', 'scout_last_targets',
+  'scout_weekly_insight', 'scout_week_checklist', 'scout_daily_snapshot', 'scout_pinned'];
+function isGroupStateKey(k, firmCode) {
+  return GROUP_STATE_KEYS.some(function(g) { return k === g || k === g + '_' + firmCode; });
 }
 
 /* Count one thing a customer did ('contacted', 'replied', 'won', 'thumbs_up',
@@ -8617,6 +8731,9 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
       _rbErrMsg = String(_rbErr.message || _rbErr).slice(0, 300);
       console.log(JSON.stringify({ rebuildProfileError: firmCode, error: _rbErrMsg }));
     }
+    /* Last try of the morning and the AI is still down: search for the usual partners
+       of this kind of business. The next morning run replaces it with the full profile. */
+    if (!profileJson && !(opts && opts.retryLater)) profileJson = await plainLeadProfile(env, firmCode, context, city);
     if (!profileJson) return { status: 'profile_failed', reason: _rbErrMsg || 'rebuild returned null', firmCode: firmCode };
   }
 
@@ -11601,6 +11718,12 @@ export default {
         return jsonResponse({ success: true, merged: true });
       }
 
+      /* A firm without a plan was never sent these, so a full save must not wipe them */
+      if (type === 'scout_state' && data && typeof data === 'object' && !(await isBillingActive(env, session.firmCode))) {
+        var kept = await env.G7_KV.get(key, 'json') || {};
+        for (var kk in kept) if (isGroupStateKey(kk, session.firmCode) && data[kk] === undefined) data[kk] = kept[kk];
+      }
+
       // Full save — no TTL on firm data, it persists until explicitly deleted
       await kvPut(env,key, JSON.stringify(data));
 
@@ -11643,19 +11766,23 @@ export default {
       if (type === 'scout_state' && raw && typeof raw === 'object') {
         var _dlActive = await isBillingActive(env, session.firmCode);
         if (!_dlActive) {
-          var prKey = 'scout_pending_result';
-          var prVal = raw[prKey];
-          if (prVal) {
+          Object.keys(raw).forEach(function(k) { if (isGroupStateKey(k, session.firmCode)) delete raw[k]; });
+          for (var prKey of ['scout_pending_result', 'scout_pending_result_' + session.firmCode]) {
+            var prVal = raw[prKey];
+            if (!prVal) continue;
             try {
               var prObj = typeof prVal === 'string' ? JSON.parse(prVal) : prVal;
               if (prObj && prObj.scoutOutput) {
-                var soObj = typeof prObj.scoutOutput === 'string'
-                  ? JSON.parse(prObj.scoutOutput.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim())
-                  : prObj.scoutOutput;
+                var soObj;
+                try {
+                  soObj = typeof prObj.scoutOutput === 'string'
+                    ? JSON.parse(prObj.scoutOutput.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim())
+                    : prObj.scoutOutput;
+                } catch (_) { soObj = {}; }
                 prObj.scoutOutput = JSON.stringify(redactScoutOutput(soObj));
                 raw[prKey] = typeof prVal === 'string' ? JSON.stringify(prObj) : prObj;
               }
-            } catch (_) { /* leave as-is if can't parse */ }
+            } catch (_) { delete raw[prKey]; /* can't be read, so it can't be checked */ }
           }
         }
       }
@@ -12391,7 +12518,7 @@ export default {
       var _tnSiteUrl = (env.SITE_URL || '').replace(/\/$/, '');
       var _tnMail = buildFreeNudgeEmail({
         siteUrl: _tnSiteUrl, firstName: _tnBody.testName || 'Test',
-        firmCode: 'TESTNUDGE', n: _tnBody.n || 14, groupName: _tnBody.groupName || 'Coworking space'
+        firmCode: 'TESTNUDGE', n: _tnBody.n || 14, refundOffer: true
       });
       var _tnRes = await sendEmail(env, _tnTo, _tnMail.subject, _tnMail.text, _tnMail.html, {}, { fromName: 'Scout by G7', firmCode: 'TESTNUDGE' });
       return jsonResponse({ ok: _tnRes.ok, resendId: _tnRes.id || null });
@@ -13615,6 +13742,10 @@ export default {
         /* Apply group toggles if provided */
         if (Array.isArray(_lpBody.enabledGroups)) {
           var _enSet = new Set(_lpBody.enabledGroups);
+          var _enWasOff = (_lpExisting.routes || []).filter(function(r) { return r.enabled === false; });
+          if (!(_lpExisting.groups || []).some(function(g) { return _enSet.has(g.name); })) {
+            return jsonResponse({ error: 'no_groups', message: _lpPaid ? 'Keep at least one customer group on.' : 'Start your plan to choose your customer groups.' }, 400);
+          }
           _lpExisting.groups.forEach(function(g) { g.enabled = _enSet.has(g.name); });
           /* v2 profiles store the same list twice, and the lead search reads
              routes, not groups. Without this, switching a route off did nothing. */
@@ -13622,6 +13753,9 @@ export default {
             var _enTwin = _lpExisting.groups.filter(function(g) { return r.id && g.id === r.id; })[0];
             r.enabled = _enTwin ? _enTwin.enabled : _enSet.has(r.name);
           });
+          /* Searches of a route that was off were passed over: go back for them */
+          if (_enWasOff.some(function(r) { return r.enabled; })) _lpExisting._queuePtr = 0;
+          reviveGroups(_lpExisting);
         }
         /* Apply group edits: when queries or placesTypes change, regenerate the group name via Haiku */
         if (Array.isArray(_lpBody.groupEdits)) {
@@ -13676,13 +13810,13 @@ export default {
           try {
             _arRes = await setProfileAreas(env, _lpSess2.firmCode, _lpExisting, _lpBody.areas,
               ((await getMarketContext(env, _lpSess2.firmCode)) || {}).city || (_lpExisting._areas && _lpExisting._areas.home) || '', _arCost,
-              async function() { return (await spendGuard(env, ctx, _lpSess2.firmCode, 'validate-area')).ok; });
+              function() { return spendGuard(env, ctx, _lpSess2.firmCode, 'validate-area'); });
           } catch (e) { _arRes = { error: 'search_failed' }; }
           if (_arCost.usd > 0) await flushCost(env, new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10) + ':lookup', _lpSess2.firmCode, _arCost);
+          if (_arRes.response) return _arRes.response;
           if (_arRes.error) return jsonResponse({ error: _arRes.error, message:
             _arRes.error === 'area_not_found' ? 'Scout could not find \u201C' + _arRes.area + '\u201D on the map.' :
             _arRes.error === 'no_areas' ? 'Keep at least one area.' :
-            _arRes.error === 'limit' ? 'You\u2019ve reached today\u2019s limit for new areas. Try again tomorrow.' :
             'Google Maps isn\u2019t answering right now. Please try again in a few minutes.' }, _arRes.error === 'search_failed' ? 503 : 400);
         }
         await saveLeadProfile(env, _lpSess2.firmCode, _lpExisting);
@@ -15830,10 +15964,12 @@ export default {
             if (!before && existing) wonNow.push(d);
           }
           // Write event if stage changed
-          if (existing && existing.stage && existing.stage !== newStage) {
+          // or if a new customer was added straight as Won (counted from the day they were added)
+          const addedWon = !existing && newStage === 'joined' && !row.deleted_at;
+          if (addedWon || (existing && existing.stage && existing.stage !== newStage)) {
             stmts.push(env.DB.prepare(
               'INSERT INTO customer_events (firm_code, customer_id, type, from_stage, to_stage, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)'
-            ).bind(session.firmCode, row.id, 'stage_change', existing.stage, newStage, row._note || '', now));
+            ).bind(session.firmCode, row.id, 'stage_change', addedWon ? '' : existing.stage, newStage, row._note || '', addedWon ? String(row.created_at || now).replace(' ', 'T') : now));
           }
         }
         if (stmts.length > 0) await env.DB.batch(stmts);
@@ -16790,17 +16926,15 @@ export default {
       if (!_brSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _brBill = await getBilling(env, _brSess.firmCode);
       var _brOk = await refundCheck(env, _brSess.firmCode, _brBill);
+      if (_brOk.unsure) {
+        await alertBillingProblem(env, ctx, 'refund_' + _brSess.firmCode, _brSess.firmCode, 'Firm ' + _brSess.firmCode + ' asked for a refund, but our records do not prove that this is its first payment. ' +
+          'Nothing was refunded. Please look up the firm\u2019s payments in the Razorpay Dashboard, refund it there if it is due, and write to the customer.');
+      }
       if (!_brOk.ok) return jsonResponse({ error: _brOk.error }, 400);
 
       /* Issue refund via Razorpay API */
-      /* Older monthly firms may have no payment ID saved: ask Razorpay for it */
-      if (!_brBill.razorpay_payment_id && _brBill.razorpay_subscription_id) {
-        var _brInv = await razorpayApi(env, 'GET', 'invoices?subscription_id=' + _brBill.razorpay_subscription_id);
-        var _brPaid = ((_brInv.body && _brInv.body.items) || []).filter(function(i) { return i.status === 'paid' && i.payment_id; })[0];
-        if (_brPaid) _brBill.razorpay_payment_id = _brPaid.payment_id;
-      }
-      if (!_brBill.razorpay_payment_id || !env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
-        return jsonResponse({ error: 'Cannot process refund — missing payment info' }, 400);
+      if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
+        return jsonResponse({ error: 'Refunds are not available right now. Please contact support.' }, 503);
       }
       var _brAuth = 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET);
       var _brRefRes = await fetch('https://api.razorpay.com/v1/payments/' + _brBill.razorpay_payment_id + '/refund', {
@@ -16834,7 +16968,7 @@ export default {
       var _bsSess = await validateSession(request, env);
       if (!_bsSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _bsBill = await getBilling(env, _bsSess.firmCode);
-      if (!_bsBill) return jsonResponse({ status: 'none', isActive: false });
+      if (!_bsBill) return jsonResponse({ status: 'none', isActive: false, refundOffer: true });
       var _bsActive = await isBillingActive(env, _bsSess.firmCode);
       return jsonResponse({
         status: _bsBill.status,
@@ -16844,6 +16978,7 @@ export default {
         cancelAtPeriodEnd: !!_bsBill.cancel_at_period_end,
         firstPaidAt: _bsBill.first_paid_at,
         refundUntil: (await refundCheck(env, _bsSess.firmCode, _bsBill)).until || null,
+        refundOffer: await neverPaid(env, _bsSess.firmCode, _bsBill),
         refundedAt: _bsBill.refunded_at
       });
     }
@@ -16921,9 +17056,11 @@ export default {
       var _abaEnd = _abaPlan === 'yearly'
         ? new Date(Date.now() + 365 * 86400000).toISOString()
         : new Date(Date.now() + 30 * 86400000).toISOString();
+      /* Keep the first payment date we have: the refund rule depends on it */
+      var _abaBefore = await getBilling(env, _abaFirm);
       await upsertBilling(env, _abaFirm, {
         plan: _abaPlan, status: 'active',
-        current_period_end: _abaEnd, first_paid_at: _abaNow,
+        current_period_end: _abaEnd, first_paid_at: (_abaBefore && _abaBefore.first_paid_at) || _abaNow,
         cancel_at_period_end: 0, refunded_at: null
       });
       await logBillingEvent(env, 'admin_activate_' + _abaFirm + '_' + Date.now(), 'admin.activate', _abaFirm, { by: 'admin' });
@@ -16936,7 +17073,7 @@ export default {
         if (_abaTo) {
           var _abaState = await env.G7_KV.get('firms:' + _abaFirm + ':scout_state', 'json');
           var _abaIsQuick = _abaState && _abaState.businessData && _abaState.businessData.quickPath;
-          var _abaMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _abaPlan, firstPayment: true, isQuickPath: _abaIsQuick });
+          var _abaMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _abaPlan, noRefundLine: true, isQuickPath: _abaIsQuick });
           var _abaRes = await sendEmail(env, _abaTo, _abaMail.subject, _abaMail.text, _abaMail.html, {}, { fromName: 'Scout by G7', firmCode: _abaFirm });
           _abaEmailId = (_abaRes && _abaRes.id) || '';
         }
@@ -17740,6 +17877,7 @@ export default {
         ).all();
         for (var _bri = 0; _bri < ((_billingRemRows && _billingRemRows.results) || []).length; _bri++) {
           var _brr = _billingRemRows.results[_bri];
+          if (!await _isFirmActiveForEmail(env, _brr.firm_code)) continue; /* paused or deleted */
           var _brDedupeKey = 'billing:reminder:' + _brr.firm_code + ':' + _brr.current_period_end.slice(0, 10);
           if (await env.G7_KV.get(_brDedupeKey)) continue;
           await kvPut(env, _brDedupeKey, '1', { expirationTtl: 7 * 86400 });
@@ -17788,11 +17926,10 @@ export default {
           if (_nUser.cronPaused) { _nudgeReport.push({ firm: _nFirm, status: 'paused' }); continue; }
           if (_nUser.emailOptOut) { _nudgeReport.push({ firm: _nFirm, status: 'unsubscribed' }); continue; }
           var _nFirstName = (_nUser.contactName || '').split(' ')[0];
-          var _nGroupName = (_nPreview.unlockedLead && _nPreview.unlockedLead.group) || (_nPreview.groups && _nPreview.groups[0]) || 'business';
           var _nMail = buildFreeNudgeEmail({
             siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
             firstName: _nFirstName, firmCode: _nFirm,
-            n: _nPreview.n || 0, groupName: _nGroupName
+            n: _nPreview.n || 0, refundOffer: await neverPaid(env, _nFirm, await getBilling(env, _nFirm))
           });
           var _nRes = await sendEmail(env, _nUser.recoveryEmail, _nMail.subject, _nMail.text, _nMail.html, {}, { fromName: 'Scout by G7', firmCode: _nFirm });
           await markEmailSent(env, _nFirm, 'forever', 'freenudge', _nRes.id);

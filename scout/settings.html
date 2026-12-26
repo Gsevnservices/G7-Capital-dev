@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=57"></script>
+<script src="../assets/scout.js?v=58"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -378,7 +378,9 @@ async function renderFinder() {
   html += '<div id="finderAreaMsg" style="font-size:10px;color:var(--grey2);margin-top:4px;min-height:16px"></div>';
   html += '</div>';
 
-  if (!p.confirmedAt) {
+  if (p.locked) {
+    /* No plan: leads don't run, and the groups aren't on this page to confirm */
+  } else if (!p.confirmedAt) {
     html += '<button class="s-btn" id="finderConfirmBtn" style="background:var(--gold);border-color:var(--gold);color:var(--black)">Confirm &mdash; start finding leads</button>';
   } else {
     html += '<div style="font-size:11px;color:var(--grey2)">Active since ' + new Date(p.confirmedAt).toLocaleDateString() + '</div>';
@@ -400,13 +402,18 @@ async function renderFinder() {
         if (b.getAttribute('data-on') === 'true') enabled.push(_profile.groups[parseInt(b.getAttribute('data-gidx'))].name);
       });
       if (enabled.length === 0) { btn.setAttribute('data-on', 'true'); btn.textContent = 'On'; btn.className = 's-toggle on'; return; }
+      var gr = null;
       try {
-        await fetch(SCOUT_WORKER + '/scout/lead-profile', {
+        gr = await fetch(SCOUT_WORKER + '/scout/lead-profile', {
           method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
           body: JSON.stringify({ action: 'confirm', enabledGroups: enabled })
         });
-        flashSaved('finderSaved');
       } catch(e) {}
+      if (gr && gr.ok) { flashSaved('finderSaved'); return; }
+      /* Not saved: put the switch back and say why */
+      btn.setAttribute('data-on', String(isOn)); btn.textContent = isOn ? 'On' : 'Off'; btn.className = 's-toggle ' + (isOn ? 'on' : 'off');
+      var ge = {}; try { ge = await gr.json(); } catch(e) {}
+      document.getElementById('finderAreaMsg').textContent = ge.message || 'Could not save. Please try again.';
     };
   });
 

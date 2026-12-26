@@ -440,6 +440,12 @@ async function loadScoutStateFromServer() {
 }
 
 
+/* The "first payment refundable" promise, only for an account that has never paid.
+   Everyone else gets the other text. Call scoutCheckBilling() first. */
+function scoutRefundText(offer, other) {
+  return _billingCache && _billingCache.refundOffer ? offer : (other || '');
+}
+
 // ─────────────────────────────────────────────────────────────
 // FUNCTION 1 — callScout(businessContext)
 //
@@ -2400,7 +2406,7 @@ async function scoutCheckBilling() {
       });
       if (r.ok) {
         var d = await r.json();
-        _billingCache = { isPaid: !!d.isActive, status: d.status || 'none', plan: d.plan || 'free' };
+        _billingCache = { isPaid: !!d.isActive, status: d.status || 'none', plan: d.plan || 'free', refundOffer: d.refundOffer === true };
         return _billingCache;
       }
       /* 5xx — retry */
