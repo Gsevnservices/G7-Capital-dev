@@ -33,6 +33,25 @@ enabled = true
 binding = "G7_KV"
 id = "df5fd3fe75ef4e619c861237df4fc83b"
 
+# ── Production D1 (created 26 Dec 2026, migrations 0001-0017 applied) ──
+[[d1_databases]]
+binding = "DB"
+database_name = "g7-scout-prod"
+database_id = "7e70dd55-f976-48ac-af1a-dbc6870dbdce"
+
+# ── Production queue — one job per firm; failed jobs go to the DLQ after 3 retries ──
+[[queues.producers]]
+queue = "g7-cron-prod"
+binding = "CRON_QUEUE"
+
+[[queues.consumers]]
+queue = "g7-cron-prod"
+max_retries = 3
+dead_letter_queue = "g7-cron-prod-dlq"
+max_batch_size = 1
+max_batch_timeout = 0
+max_concurrency = 10
+
 [vars]
 WORKER_URL = "https://g7-proxy.gsevnservices.workers.dev"
 SITE_URL = "https://gsevnservices.in"
