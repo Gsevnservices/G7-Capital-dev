@@ -1638,15 +1638,16 @@ window.addEventListener('DOMContentLoaded', async function() {
     /* Free user — trigger free lead run, then show preview */
     var _tok = localStorage.getItem('g7_session_token') || '';
     try {
-      await fetch(SCOUT_WORKER + '/scout/free-lead-run', {
+      var _runR = await fetch(SCOUT_WORKER + '/scout/free-lead-run', {
         method: 'POST', headers: { 'Authorization': 'Bearer ' + _tok }
       });
+      var _runD = await _runR.json().catch(function() { return {}; });
       var _prevR = await fetch(SCOUT_WORKER + '/scout/free-preview', {
         headers: { 'Authorization': 'Bearer ' + _tok }
       });
       var _prevD = await _prevR.json();
       if (_prevD.paid) { /* upgraded between calls — show paid view */ }
-      else if (_prevD.noPreview || _prevD.error) { showFreeUnlockOnAllTabs(0); }
+      else if (_prevD.noPreview || _prevD.error) { showFreeUnlockOnAllTabs(0, !!(_runD && _runD.retry)); }
       else { showFreePreview(_prevD); }
     } catch (_) { showFreeUnlockOnAllTabs(0); }
   } else {
@@ -1870,7 +1871,8 @@ function projectionLine(avg, economics) {
 ═══════════════════════════════════════════ */
 
 /* Fallback for free users when no preview data — hide paid elements, show unlock */
-function showFreeUnlockOnAllTabs(n) {
+/* canRetry: Google Maps was down, so offer another free try */
+function showFreeUnlockOnAllTabs(n, canRetry) {
   /* Hide paid-only elements */
   var metricCards = document.querySelector('.metric-cards');
   if (metricCards) metricCards.style.display = 'none';
@@ -1896,6 +1898,8 @@ function showFreeUnlockOnAllTabs(n) {
   oppPanel.innerHTML =
     '<div class="free-hero">' +
     '<div class="free-headline">Your analysis is ready.</div>' +
+    (canRetry ? '<div class="free-unlock-note" id="previewRetry" style="margin:0 0 20px">Google Maps did not answer just now, so your free preview is not ready yet.<br>' +
+      '<button onclick="location.reload()" class="free-unlock-btn" style="border:none;cursor:pointer;margin-top:12px">Try again</button></div>' : '') +
     '<div class="free-unlock-cta">' +
       '<div class="free-unlock-title">Unlock your leads</div>' +
       '<div class="free-unlock-price">\u20b93,000/month</div>' +

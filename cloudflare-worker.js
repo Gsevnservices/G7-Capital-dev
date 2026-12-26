@@ -1237,21 +1237,47 @@ async function runBillingJob(env, job) {
   if (!await _isFirmActiveForEmail(env, job.firmCode)) return;
   var profile = await getLeadProfile(env, job.firmCode);
   if (!profile || profile.source !== 'sonnet_preview') return;
+  var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
   /* Two events can queue this twice. Only one may spend; a stuck lock expires in 15 minutes. */
   var lockId = 'opus_upgrade_' + job.firmCode;
   await env.DB.prepare("DELETE FROM billing_events WHERE event_id = ? AND at < datetime('now', '-15 minutes')").bind(lockId).run();
   var lock = await env.DB.prepare("INSERT OR IGNORE INTO billing_events (event_id, type, firm_code, payload_json) VALUES (?, 'opus.upgrade', ?, '{}')").bind(lockId, job.firmCode).run();
   if (!lock.meta.changes) return;
   var cost = newCostAccum(), upgraded = null;
-  var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
   try {
+    if (await opusTriesUsedUp(env, job.firmCode, day)) return;
     upgraded = await upgradeToIntelligenceProfile(env, job.firmCode, profile, cost);
+    if (upgraded) await saveFirmSetting(env, job.firmCode, 'opusWaitingSince', null);
   } finally {
+    if (!upgraded && cost.usd > 0) await countBadOpusTry(env, job.firmCode, day);
     await flushCost(env, day + ':activation', job.firmCode, cost);
     await env.DB.prepare("DELETE FROM billing_events WHERE event_id = ?").bind(lockId).run();
   }
   if (!upgraded) throw new Error('Opus upgrade returned no profile');
   console.log(JSON.stringify({ opusUpgrade: job.firmCode, routes: (upgraded.routes || []).length, costUsd: cost.usd.toFixed(4) }));
+}
+
+/* Every cron run: paid firms still on the free preview profile get their full
+   (Opus) profile queued again until it works. After 24 hours the admin is told. */
+async function retryWaitingUpgrades(env, ctx, activeFirms) {
+  if (!env.DB) return 0;
+  var active = new Set(activeFirms.map(function(f) { return f.firmCode; }));
+  var rows = await env.DB.prepare("SELECT firm_code FROM firm_settings WHERE key = 'leadprofile' AND json_extract(value_json, '$.source') = 'sonnet_preview'").all();
+  var queued = 0;
+  for (var row of rows.results || []) {
+    if (!active.has(row.firm_code)) continue;
+    var w = await getFirmSetting(env, row.firm_code, 'opusWaitingSince');
+    if (!w || !w.at) {
+      w = { at: new Date().toISOString() };
+      await saveFirmSetting(env, row.firm_code, 'opusWaitingSince', w);
+    } else if (Date.now() - new Date(w.at).getTime() > 86400000) {
+      await alertBillingProblem(env, ctx, 'opus_' + row.firm_code, row.firm_code,
+        'Firm ' + row.firm_code + ' has paid, but its full customer analysis has kept failing for more than 24 hours (since ' + w.at + '). Scout keeps trying every 30 minutes. Check the Anthropic credit and the error log.');
+    }
+    await enqueueBillingJob(env, ctx, { type: 'opus_upgrade', firmCode: row.firm_code });
+    queued++;
+  }
+  return queued;
 }
 
 /* Cancel at Razorpay and check the answer. "Already ended" counts as done. */
@@ -1303,7 +1329,10 @@ async function activateFirm(env, ctx, firmCode, p) {
     try { await saveFirmSetting(env, firmCode, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
   }
   var profile = await getLeadProfile(env, firmCode);
-  if (profile && profile.source === 'sonnet_preview') await enqueueBillingJob(env, ctx, { type: 'opus_upgrade', firmCode: firmCode });
+  if (profile && profile.source === 'sonnet_preview') {
+    await saveFirmSetting(env, firmCode, 'opusWaitingSince', { at: new Date().toISOString() });
+    await enqueueBillingJob(env, ctx, { type: 'opus_upgrade', firmCode: firmCode });
+  }
 
   /* Payment-received email: once per firm per day, however many events arrive */
   var user = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
@@ -2181,13 +2210,23 @@ async function getLeadProfile(env, firmCode) {
   return profile;
 }
 
+/* Can leads be searched with this profile? A profile that only holds the owner's
+   Google listing has no customer groups yet, so the business is not set up. */
+function profileIsReady(profile) {
+  return !!profile && Array.isArray(profile.groups) && profile.groups.length > 0;
+}
+
+/* The owner's own answers inside the profile. A new analysis never wipes them. */
+var PROFILE_OWNER_FIELDS = ['ownPlaceId', 'ownName', 'ownLocation', 'ownPrimaryType', 'keySearches', 'shortName', 'regularsConfig', 'deliveryPlatforms'];
+
 /* Save lead profile to both D1 and KV (dual-write during transition). */
 async function saveLeadProfile(env, firmCode, profile) {
+  var _slpNow = await getLeadProfile(env, firmCode);
   /* A v2 profile (routes, from the paid analysis) is never replaced by an older-style one */
-  if (profile.version !== 2) {
-    var _slpNow = await getLeadProfile(env, firmCode);
-    if (_slpNow && _slpNow.version === 2) return _slpNow;
-  }
+  if (profile.version !== 2 && _slpNow && _slpNow.version === 2) return _slpNow;
+  if (_slpNow) PROFILE_OWNER_FIELDS.forEach(function(k) {
+    if (profile[k] === undefined && _slpNow[k] !== undefined) profile[k] = _slpNow[k];
+  });
   var json = JSON.stringify(profile);
   await kvPut(env, 'scout:leadprofile:' + firmCode, json);
   if (env.DB) {
@@ -3293,6 +3332,9 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
         return { name: p.name, phone: p.phone, group: p.group, fitReason: p.fitReason, fitScore: p.fitScore };
       });
     } catch (e) { _leadGenStatus = 'error'; }
+  } else if (leads.length === 0 && !_leadGenStatus && opts && _leadsNeedRetry(opts.leadsStatus)) {
+    /* The caller tried a moment ago and could not: don't try twice in a row */
+    _leadGenStatus = opts.leadsStatus;
   } else if (leads.length === 0 && !_leadGenStatus) {
     var cost = newCostAccum();
     var _costBucket = (opts && opts.adminCost) ? 'ADMIN' : firmCode;
@@ -3386,6 +3428,12 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
       _zeroLeadsNote = true;
     }
   }
+
+  /* Paid, but the business is not set up yet: there is nothing to report */
+  if (_zeroLeadsNote && _leadGenStatus === 'no_context') return { status: 'not_set_up' };
+  /* Google or the AI was down: say so instead of "no new businesses" */
+  var _outageNote = leads.length === 0 && _leadGenStatus !== 'no_context' && _leadsNeedRetry(_leadGenStatus);
+  if (_outageNote) _zeroLeadsNote = false;
 
   /* ── Build unsubscribe URL ── */
   var unsubUrl = await morningUnsubUrl(env, firmCode);
@@ -3551,6 +3599,13 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
     htmlParts.push(emailHeading('No new businesses today'));
     htmlParts.push(emailRow('Scout is widening your search area. New leads will arrive soon.'));
     textParts.push('No new businesses today; Scout is widening your search area.');
+  }
+
+  if (_outageNote) {
+    sections.push('leads_delayed');
+    htmlParts.push(emailHeading('Your leads are late today'));
+    htmlParts.push(emailRow('Scout could not finish this morning\u2019s search. Open Today and it will try again.'));
+    textParts.push('YOUR LEADS ARE LATE TODAY\n  Scout could not finish this morning\'s search. Open Today and it will try again.');
   }
 
   /* ── Subject ── */
@@ -4162,7 +4217,7 @@ async function runGroupSearch(env, firmCode, groupName, cost) {
   }
 
   /* Generate messages */
-  top = await generateLeadMessages(env, top, profileJson, context, lang, cost, city);
+  top = await leadMessagesOrTemplate(env, top, profileJson, context, lang, cost, city);
 
   /* Save to D1 + add to today's KV cache */
   var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
@@ -6387,6 +6442,40 @@ function classifyIndianPhone(phone) {
   return (first >= '6' && first <= '9') ? 'mobile' : 'landline';
 }
 
+/* Plain messages for when the AI is down or skips a place.
+   No lead is ever saved or shown with an empty message. */
+function templateMessages(bizName, lang) {
+  var n = cleanBusinessName(bizName || '');
+  var t;
+  if (/^hindi/i.test(lang || '')) {
+    t = [(n ? 'नमस्ते, हम ' + n + ' से हैं।' : 'नमस्ते, हम आपके पास का एक स्थानीय व्यवसाय हैं।') + ' हम आपसे जुड़ना चाहेंगे। क्या अभी बात करने का सही समय है?',
+      'नमस्ते, हमने पहले आपको संदेश भेजा था। क्या हम थोड़ी देर बात कर सकते हैं?',
+      'नमस्ते, यह हमारा आखिरी संदेश है। जब भी समय हो, हमें बताइए।',
+      (n ? 'नमस्ते, हम ' + n + ' से हैं।' : 'नमस्ते, हम पास से ही हैं।') + ' हम यहीं पास में काम करते हैं और आपसे मिलना चाहते थे।'];
+  } else if (/^english/i.test(lang || '')) {
+    t = ['Hi, this is ' + (n || 'a local business near you') + '. We would love to connect. Is this a good time to talk?',
+      'Hi, just following up on our earlier message. Can we talk for a few minutes?',
+      'Hi, this is our last follow-up. Do let us know whenever it suits you.',
+      'Hello, this is ' + (n || 'a local business near you') + '. We work close by and wanted to introduce ourselves.'];
+  } else {
+    t = ['Hi, hum ' + (n || 'aapke paas ke ek local business') + ' se hain. Hum aapse connect karna chahte hain. Kya abhi baat karne ka sahi time hai?',
+      'Hi, humne pehle aapko message kiya tha. Kya hum thodi der baat kar sakte hain?',
+      'Hi, yeh hamara last follow-up hai. Jab bhi time ho, humein bataiye.',
+      'Namaste, hum ' + (n || 'aapke paas ke ek local business') + ' se hain. Hum paas mein hi kaam karte hain aur aapse milna chahte the.'];
+  }
+  return { first: t[0], reminder1: t[1], reminder2: t[2], visitPitch: t[3], lang: lang || 'Hinglish', template: true };
+}
+
+/* Write the messages; try twice, then use the plain template. Never throws. */
+async function leadMessagesOrTemplate(env, leads, profile, businessContext, lang, cost, city) {
+  for (var tries = 0; tries < 2; tries++) {
+    try { return await generateLeadMessages(env, leads, profile, businessContext, lang, cost, city); }
+    catch (e) { console.log(JSON.stringify({ leadMessagesFailed: String(e.message || e).slice(0, 200), attempt: tries + 1 })); }
+  }
+  leads.forEach(function(l) { l.messages = templateMessages(resolveBusinessName(profile, businessContext), lang); });
+  return leads;
+}
+
 /* ── Generate messages with Haiku ── */
 async function generateLeadMessages(env, leads, profile, businessContext, lang, cost, city) {
   if (leads.length === 0) return leads;
@@ -6461,6 +6550,8 @@ async function generateLeadMessages(env, leads, profile, businessContext, lang, 
 
   for (var i = 0; i < leads.length; i++) {
     var m = msgMap[i + 1] || {};
+    /* The AI skipped this place: plain template instead of an empty message */
+    if (!String(m.first_message || '').trim()) { leads[i].messages = templateMessages(bizName, lang); continue; }
     /* Contact details allowed in a message: the owner's own and this place's own */
     var _ok = placeContacts(leads[i]) + ' \n ' + (businessContext || '') + ' \n ' + bizName;
     leads[i].messages = {
@@ -6827,7 +6918,8 @@ async function runFreeLeadPreview(env, firmCode, cost) {
   /* Load or rebuild lead profile — retry once, then fallback to analysis groups */
   var profileJson = await getLeadProfile(env, firmCode);
   if (profileJson) { correctProfileTypes(profileJson); applyGroupTypeRules(profileJson); }
-  if (!profileJson) {
+  if (!profileIsReady(profileJson)) {
+    profileJson = null;
     try {
       profileJson = await rebuildLeadProfile(env, firmCode, bizContext, city, cost);
     } catch (e1) {
@@ -6986,7 +7078,7 @@ async function runFreeLeadPreview(env, firmCode, cost) {
         } catch (e) {}
 
         /* Generate messages (1 lead) */
-        var msgs = await generateLeadMessages(env, [leadObj], profileJson, bizContext, lang, cost, city);
+        await leadMessagesOrTemplate(env, [leadObj], profileJson, bizContext, lang, cost, city);
 
         unlockedLead = {
           name: top.name,
@@ -7168,7 +7260,8 @@ async function generateSonnetPreviewProfile(env, firmCode, bizInfo, cost) {
   });
 
   /* Geocode home area */
-  var _spHomeGeo = await geocodeAddress(env, bizInfo.area, cost);
+  var _spHomeGeo = null; /* Google down: the area is filled in by the first lead run */
+  try { _spHomeGeo = await geocodeAddress(env, bizInfo.area); cost.usd += GEOCODE_COST; } catch (_ge) {}
   var _spLocalities = [];
   if (_spHomeGeo) _spLocalities.push({ name: bizInfo.area, lat: _spHomeGeo.lat, lng: _spHomeGeo.lng, isHome: true, distanceKm: 0 });
 
@@ -7532,18 +7625,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
   _ipLocalities = _ipLocalities.filter(function(l) { return l.isHome || l.distanceKm <= _ipMaxDist; });
 
   /* ── Build search queue: route × locality, ordered by effective score ── */
-  var _ipQueue = [];
-  for (var _ri = 0; _ri < _ipRouteObjs.length; _ri++) {
-    for (var _li = 0; _li < _ipLocalities.length; _li++) {
-      var _locMult = _ipLocalities[_li].isHome ? 1.0 : Math.max(0.5, 1.0 - (_ipLocalities[_li].distanceKm / Math.max(_ipMaxDist, 1)) * 0.5);
-      _ipQueue.push({
-        routeId: _ipRouteObjs[_ri].id,
-        localityIdx: _li,
-        effectiveScore: parseFloat((_ipRouteObjs[_ri].score * _locMult).toFixed(2))
-      });
-    }
-  }
-  _ipQueue.sort(function(a, b) { return b.effectiveScore - a.effectiveScore; });
+  var _ipQueue = buildSearchQueue(_ipRouteObjs, _ipLocalities, _ipMaxDist);
 
   /* ── Assemble v2 profile ── */
   var _ipAreaCoords = {};
@@ -7649,21 +7731,68 @@ async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
   return null;
 }
 
+/* An Opus try that cost money but gave nothing usable is allowed twice a day.
+   A try that Anthropic refused (outage) costs nothing and isn't counted. */
+async function opusTriesUsedUp(env, firmCode, day) {
+  return !!env.DB && await addCount(env, 'opusbad:' + day + ':' + firmCode, 0, 172800) >= 2;
+}
+async function countBadOpusTry(env, firmCode, day) {
+  if (env.DB) await addCount(env, 'opusbad:' + day + ':' + firmCode, 1, 172800);
+}
+
 /* ── Scheduled profile upgrade / route refresh with its own cost bucket ──
    The Opus cost goes to cost_daily under day '{day}:intelligence', never the
    plain {day} that budgetCheck reads, so it can't use up the firm's daily cap.
    Payment-time upgrades use '{day}:activation' instead.
    Recorded in finally: a failed upgrade has still spent money. */
 async function runIntelligenceUpgrade(env, firmCode, day, oldProfile, reason) {
-  var intelCost = newCostAccum();
+  var intelCost = newCostAccum(), made = null;
+  if (await opusTriesUsedUp(env, firmCode, day)) return null;
   try {
-    return await upgradeToIntelligenceProfile(env, firmCode, oldProfile, intelCost);
+    made = await upgradeToIntelligenceProfile(env, firmCode, oldProfile, intelCost);
+    return made;
   } finally {
+    if (!made && intelCost.usd > 0) await countBadOpusTry(env, firmCode, day);
     try { await flushCost(env, day + ':intelligence', firmCode, intelCost); } catch (e) {
       console.log(JSON.stringify({ intelligenceCostFlushError: firmCode, usd: intelCost.usd }));
     }
     console.log(JSON.stringify({ intelligenceCost: firmCode, bucket: day + ':intelligence', reason: reason, usd: intelCost.usd }));
   }
+}
+
+/* Is this error Google being down or refusing us (try later), and not one bad search? */
+function _isOutage(e) { return !/ 40[04]\b/.test(String((e && e.message) || e)); }
+
+/* Search order: every route in every area, best first (nearer areas score higher) */
+function buildSearchQueue(routes, localities, maxDist) {
+  var q = [];
+  routes.forEach(function(r) {
+    localities.forEach(function(l, li) {
+      var mult = l.isHome ? 1 : Math.max(0.5, 1 - ((l.distanceKm || 0) / Math.max(maxDist, 1)) * 0.5);
+      q.push({ routeId: r.id, localityIdx: li, effectiveScore: parseFloat((r.score * mult).toFixed(2)) });
+    });
+  });
+  return q.sort(function(a, b) { return b.effectiveScore - a.effectiveScore; });
+}
+
+/* Put the home area into a profile that has none. Throws while Google is down. */
+async function addHomeLocality(env, profile, cost) {
+  var home = (profile._areas && profile._areas.home) || (profile.areas && profile.areas[0]) || '';
+  var at = profile.ownLocation && profile.ownLocation.lat ? profile.ownLocation : null;
+  if (!at && home) {
+    at = await geocodeAddress(env, home);
+    if (cost) cost.usd += GEOCODE_COST;
+  }
+  if (!at) return false;
+  var km = (profile._areas && profile._areas.customerTravelKm) || profile.radiusKm || 5;
+  home = home || 'Home';
+  profile._areas = { home: home, customerTravelKm: km, localities: [{ name: home, lat: at.lat, lng: at.lng, isHome: true, distanceKm: 0 }] };
+  profile.areas = [home];
+  profile.areaCoords = {};
+  profile.areaCoords[home] = { lat: at.lat, lng: at.lng };
+  profile.searchQueue = buildSearchQueue(profile.routes || [], profile._areas.localities, km * 2);
+  profile._queuePtr = 0;
+  return true;
 }
 
 /* ── V2 lead run: queue-based search with IDs-only pre-check ── */
@@ -7703,6 +7832,15 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   } else {
     /* Dry run: only report that a real run would rebuild the routes first */
     _dryWouldRefresh = !!(await env.G7_KV.get('scout:refresh:' + firmCode));
+  }
+
+  /* Google was down when the profile was made: it has no places to search yet. Add the home area now. */
+  if (!dryRun && !((profileJson._areas && profileJson._areas.localities) || []).length && Object.keys(profileJson.areaCoords || {}).length === 0) {
+    try {
+      if (await addHomeLocality(env, profileJson, cost)) await saveLeadProfile(env, firmCode, profileJson);
+    } catch (_hlErr) {
+      return { status: 'search_failed', reason: String(_hlErr.message || _hlErr).slice(0, 200), found: 0, leads: [] };
+    }
   }
 
   var routes = (profileJson.routes || []).filter(function(r) { return r.enabled !== false; });
@@ -7826,7 +7964,8 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   var _v2GC = _v2PickResult.gc;
 
   /* ── Fill loop: if picked < 5, search for routes not yet capped ── */
-  while (_v2Picked.length < PICK && _v2Ptr < _v2Queue.length && _v2TextSearches < MAX_V2_SEARCHES) {
+  var _v2Outage = ''; /* Google down: stop, keep our place in the queue, try later */
+  while (_v2Picked.length < PICK && _v2Ptr < _v2Queue.length && _v2TextSearches < MAX_V2_SEARCHES && !_v2Outage) {
     /* Find uncapped route IDs */
     var _cappedRoutes = new Set();
     Object.keys(_v2GC).forEach(function(rn) { if (_v2GC[rn] >= GCAP) _cappedRoutes.add(rn); });
@@ -7904,6 +8043,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         if (_qNew > 0) await writePool(env, firmCode, _qFiltered.candidates, _poolOpts);
         pool = pool.concat(_qFiltered.candidates);
       } catch (_qErr) {
+        if (_isOutage(_qErr)) { _v2Outage = String(_qErr.message || _qErr).slice(0, 200); break; }
         _v2TextSearches++;
         _v2SearchLog.push({ route: _qRoute.name, area: _qLoc.name, error: String(_qErr.message || _qErr).slice(0, 100) });
       }
@@ -7941,6 +8081,11 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   if (_v2QueueMoved && !dryRun) {
     profileJson._queuePtr = _v2Ptr;
     try { await saveLeadProfile(env, firmCode, profileJson); } catch (_e) {}
+  }
+
+  if (_v2Outage && (_v2Picked.length === 0 || (opts && opts.retryLater))) {
+    recordPlacesCost(cost, _v2TextSearches, 0);
+    return { status: 'search_failed', reason: _v2Outage, found: 0, leads: [], textSearchCalls: _v2TextSearches, searchLog: _v2SearchLog };
   }
 
   /* Queue nearly exhausted or fully exhausted → refresh or supply_exhausted */
@@ -8030,15 +8175,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   if (_v2Picked.length > 5) _v2Picked = _v2Picked.slice(0, 5);
 
   /* ── Generate messages (Haiku) ── */
-  try {
-    _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson._areas && profileJson._areas.home) || (profileJson.areas && profileJson.areas[0]) || '');
-  } catch (_mg1) {
-    try { _v2Picked = await generateLeadMessages(env, _v2Picked, profileJson, context, lang, cost, (profileJson._areas && profileJson._areas.home) || (profileJson.areas && profileJson.areas[0]) || ''); } catch (_mg2) {
-      for (var _mi2 = 0; _mi2 < _v2Picked.length; _mi2++) {
-        if (!_v2Picked[_mi2].messages) _v2Picked[_mi2].messages = { first: '', reminder1: '', reminder2: '', visitPitch: '', lang: lang };
-      }
-    }
-  }
+  _v2Picked = await leadMessagesOrTemplate(env, _v2Picked, profileJson, context, lang, cost, (profileJson._areas && profileJson._areas.home) || (profileJson.areas && profileJson.areas[0]) || '');
 
   /* ── Remove promoted from pool ── */
   var _v2PromoIds = _v2Picked.map(function(p) { return p.placeId; }).filter(Boolean);
@@ -8108,6 +8245,23 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
 
 /* ── Main lead generation — pool-first, max 1-2 Text Search/day ── */
 async function runLeadsForFirm(env, firmCode, day, cost, opts) {
+  var res = null, failed = null;
+  try { res = await _runLeadsOnce(env, firmCode, day, cost, opts); } catch (e) { failed = e; }
+  var status = failed ? 'error' : res && res.status;
+  if (!(opts && opts.dryRun) && _leadsNeedRetry(status)) {
+    /* No real run happened: free the day again so a later run can try */
+    try {
+      await env.DB.prepare("DELETE FROM lead_runs WHERE firm_code = ?1 AND day = ?2 AND NOT EXISTS (SELECT 1 FROM customers WHERE firm_code = ?1 AND " +
+        LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ?2)").bind(firmCode, day).run();
+    } catch (e) {}
+    if (status !== 'no_context' && status !== 'budget_exceeded') {
+      await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'lead_run_' + status, message: String((failed && failed.message) || (res && res.reason) || status) });
+    }
+  }
+  if (failed) throw failed;
+  return res;
+}
+async function _runLeadsOnce(env, firmCode, day, cost, opts) {
   var dryRun = !!(opts && opts.dryRun);
   /* Wrapped before the first read: getLeadProfile can write when it migrates */
   if (dryRun) env = dryRunEnv(env);
@@ -8116,6 +8270,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var scheduled = opts && opts.scheduled;
   var allDrops = []; /* collects drop reasons across all stages */
   var profileJson = await getLeadProfile(env, firmCode);
+  if (!profileIsReady(profileJson)) profileJson = null;
   if (profileJson) { correctProfileTypes(profileJson); applyGroupTypeRules(profileJson); }
 
   /* ── Dedup via D1 lead_runs: INSERT OR IGNORE claims this day.
@@ -8202,13 +8357,20 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   var city = (saved && saved.city) || '';
 
   /* Self-healing: rebuild lead profile from analysis if missing (requires context) */
+  var _triedUpgrade = false;
   if (!profileJson) {
     if (!context) return { status: 'no_context' };
     /* Dry run: rebuilding needs a paid AI call and a profile save */
     if (dryRun) return { status: 'would_rebuild_profile', dryRun: true, found: 0, picks: [], wouldSearch: [],
       wouldRebuildProfile: true, textSearchCalls: 0, detailsCalls: 0, blocked: env._dryBlocked };
     var _rbErrMsg = '';
-    try {
+    /* Paid firm, first run: build the full profile straight away */
+    if (scheduled) {
+      _triedUpgrade = true;
+      try { profileJson = await runIntelligenceUpgrade(env, firmCode, day, null, 'first_run'); }
+      catch (_frErr) { console.log(JSON.stringify({ firstRunProfileError: firmCode, error: String(_frErr.message || _frErr).slice(0, 200) })); }
+    }
+    if (!profileJson) try {
       profileJson = await rebuildLeadProfile(env, firmCode, context, city, cost);
     } catch (_rbErr) {
       _rbErrMsg = String(_rbErr.message || _rbErr).slice(0, 300);
@@ -8225,7 +8387,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   if (dryRun) {
     /* Upgrade is a paid AI call plus a profile save: report it, preview the old path */
     _dryWouldUpgrade = !profileJson.version;
-  } else if (scheduled && !profileJson.version) {
+  } else if (scheduled && !profileJson.version && !_triedUpgrade) {
     try {
       var _upgProfile = await runIntelligenceUpgrade(env, firmCode, day, profileJson, 'upgrade');
       if (_upgProfile && _upgProfile.version === 2) {
@@ -8354,6 +8516,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
 
   var textSearchCalls = 0;
   var detailsCalls = 0;
+  var _failedSearches = 0, _searchOutage = ''; /* Google down: not billed, tried again later */
   var shortfallReasons = [];
   var droppedByType = 0;
   var droppedByFit = 0;
@@ -8403,7 +8566,12 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
         return Object.assign({}, c, { fitScore: null, fitReason: 'Not scored (dry run skips the AI fit check)' });
       });
     }
-    return scoreLeadFit(env, cands, profileJson, groupName, context, cost);
+    try { return await scoreLeadFit(env, cands, profileJson, groupName, context, cost); }
+    catch (e) {
+      /* The AI is down. Try again on the next slot if there is one, else keep the places unscored. */
+      if (opts && opts.retryLater) throw e;
+      return cands.map(function(c) { return Object.assign({}, c, { fitScore: 6, fitReason: 'Located nearby' }); });
+    }
   }
 
   async function _searchOneGroup(gIdx, aIdx) {
@@ -8533,6 +8701,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
       return newCount;
     } catch (e) {
       textSearchCalls++; /* Count failed searches toward limit to prevent infinite retry */
+      if (_isOutage(e)) { _failedSearches++; _searchOutage = String(e.message || e).slice(0, 200); }
       shortfallReasons.push('search_failed:' + g.name + ':' + String(e.message || e).slice(0, 100));
       await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'places_search', message: String(e.message || e) });
       return 0;
@@ -8823,7 +8992,11 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   }
 
   /* Record ALL Places text search cost exactly once (after main + safety searches) */
-  recordPlacesCost(cost, textSearchCalls, 0);
+  recordPlacesCost(cost, textSearchCalls - _failedSearches, 0);
+
+  if (_searchOutage && (picked.length === 0 || (picked.length < 5 && opts && opts.retryLater))) {
+    return { status: 'search_failed', reason: _searchOutage, found: 0, leads: [], textSearchCalls: textSearchCalls };
+  }
 
   if (pool.length === 0 && picked.length === 0) {
     shortfallReasons.push('no_candidates_after_pool_and_search');
@@ -8897,36 +9070,8 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
   /* Safety cap — PICK_TARGET is already 5, but guard against edge cases */
   if (picked.length > 5) picked = picked.slice(0, 5);
 
-  /* Generate messages — retry once on total failure, never discard paid leads */
-  try {
-    picked = await generateLeadMessages(env, picked, profileJson, context, lang, cost, city);
-  } catch (_msgErr1) {
-    /* First attempt failed — retry once */
-    try {
-      picked = await generateLeadMessages(env, picked, profileJson, context, lang, cost, city);
-    } catch (_msgErr2) {
-      /* Both attempts failed — save leads with empty messages.
-         The regen batch will fill them in later; "Writing message…" shows on Today. */
-      console.log(JSON.stringify({ leads_msg_fail: firmCode, error: String(_msgErr2.message || _msgErr2).slice(0, 200) }));
-      for (var _ei = 0; _ei < picked.length; _ei++) {
-        if (!picked[_ei].messages) {
-          picked[_ei].messages = { first: '', reminder1: '', reminder2: '', visitPitch: '', lang: lang || 'Hinglish' };
-        }
-      }
-    }
-  }
-
-  /* If messages came back for only some leads, regen just the missing ones */
-  var _emptyLeads = picked.filter(function(p) { return !p.messages || !p.messages.first; });
-  if (_emptyLeads.length > 0 && _emptyLeads.length < picked.length) {
-    try {
-      _emptyLeads = await generateLeadMessages(env, _emptyLeads, profileJson, context, lang, cost, city);
-      /* Merge back into picked — _emptyLeads are the same objects, so messages are set in-place */
-    } catch (_msgPartialErr) {
-      /* Partial regen failed — leave them empty for regen batch */
-      console.log(JSON.stringify({ leads_partial_fail: firmCode, missing: _emptyLeads.length }));
-    }
-  }
+  /* Generate messages — never discard paid leads, never leave a message empty */
+  picked = await leadMessagesOrTemplate(env, picked, profileJson, context, lang, cost, city);
 
   /* ── STEP 7: Remove promoted leads from pool ── */
   var promotedIds = picked.map(function(p) { return p.placeId; }).filter(Boolean);
@@ -10227,29 +10372,51 @@ function _slotToMinutes(slot) {
   return parseInt(p[0], 10) * 60 + parseInt(p[1], 10);
 }
 
-/* collectActiveFirms — every firm with a lead profile, minus deleted and
-   not-paying ones: [{ firmCode, emailTime, emailOn }]. Same on dev and prod. */
+/* collectActiveFirms — every paying firm: [{ firmCode, emailTime, emailOn }].
+   Taken from the lead profiles AND the billing table, so a firm that has paid
+   but has no lead profile yet is included (its first run builds the profile).
+   Leaves out deleted and not-paying firms. Same on dev and prod. */
 async function _collectActiveFirms(env) {
   var prefix = 'scout:leadprofile:';
-  var firms = [];
+  var codes = new Set();
   var cursor;
   do {
     var pg = await env.G7_KV.list({ prefix: prefix, cursor: cursor });
     for (var k of pg.keys) {
-      if (k.name.indexOf(':src:') !== -1) continue;
-      var fc = k.name.slice(prefix.length);
-      if (!fc || fc.length < 3) continue;
-      var u = await env.G7_KV.get('auth:users:' + fc, 'json');
-      if (u && u.deleted_at) continue;
-      var active = await isBillingActive(env, fc);
-      if (!active) continue;
-      var mePref = await getFirmSetting(env, fc, 'morningEmail');
-      if (!mePref) mePref = { on: true, time: '08:00' };
-      firms.push({ firmCode: fc, emailTime: mePref.time || '08:00', emailOn: mePref.on !== false });
+      if (k.name.indexOf(':src:') === -1) codes.add(k.name.slice(prefix.length));
     }
     cursor = pg.list_complete ? undefined : pg.cursor;
   } while (cursor);
+  if (env.DB) {
+    try {
+      var paid = await env.DB.prepare("SELECT firm_code FROM billing WHERE status IN ('active', 'past_due', 'cancelled')").all();
+      (paid.results || []).forEach(function(b) { codes.add(b.firm_code); });
+    } catch (e) {
+      await recordError(env, { source: 'worker', route: 'cron', kind: 'billing_list', message: String(e.message || e) });
+    }
+  }
+  var firms = [];
+  for (var fc of codes) {
+    if (!fc || fc.length < 3) continue;
+    var u = await env.G7_KV.get('auth:users:' + fc, 'json');
+    if (!u || u.deleted_at) continue;
+    if (!await isBillingActive(env, fc)) continue;
+    var mePref = await getFirmSetting(env, fc, 'morningEmail');
+    if (!mePref) mePref = { on: true, time: '08:00' };
+    firms.push({ firmCode: fc, emailTime: mePref.time || '08:00', emailOn: mePref.on !== false });
+  }
   return firms;
+}
+
+/* Lead runs that ended without a real try (Google or the AI was down, or the
+   business was not set up yet). They are run again on the next cron slot. */
+var LEAD_RETRY = ['search_failed', 'profile_failed', 'no_context', 'budget_exceeded', 'error'];
+function _leadsNeedRetry(status) { return LEAD_RETRY.indexOf(status) !== -1; }
+/* A stored prep counts as finished only when its leads part is finished too */
+function _prepDone(prep) { return !!prep && !_leadsNeedRetry(prep.leadsStatus); }
+/* Is there another cron slot before this firm's email goes out? */
+function _slotBefore(slot, emailTime) {
+  return /^\d\d:\d\d$/.test(slot || '') && /^\d\d:\d\d$/.test(emailTime || '') && _slotToMinutes(slot) < _slotToMinutes(emailTime);
 }
 
 /* prepareForFirm — build news + Scout's Move, store in prep:{firm}:{day} */
@@ -10284,8 +10451,15 @@ async function _prepareForFirm(env, firmCode, day, currentSlot, prepOpts) {
     return result;
   }
 
-  var saved = await getMarketContext(env, firmCode);
-  if (saved && saved.context) {
+  /* A second try only repeats what is missing: news and move are kept */
+  var before = await env.G7_KV.get('prep:' + firmCode + ':' + day, 'json');
+  var keep = before && before.newsStatus && before.newsStatus !== 'no_context';
+  if (keep) result = before;
+
+  var saved = keep ? null : await getMarketContext(env, firmCode);
+  if (keep) {
+    /* nothing to build */
+  } else if (saved && saved.context) {
     /* News */
     var user = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
     var newsPrefs;
@@ -10320,7 +10494,8 @@ async function _prepareForFirm(env, firmCode, day, currentSlot, prepOpts) {
   var lt0 = Date.now();
   var lCost = newCostAccum();
   try {
-    var lResult = await runLeadsForFirm(env, firmCode, day, lCost, { scheduled: true });
+    delete result.leadsReason; delete result.leadsError;
+    var lResult = await runLeadsForFirm(env, firmCode, day, lCost, { scheduled: true, retryLater: !!(prepOpts && prepOpts.retryLater) });
     await flushCost(env, day, firmCode, lCost);
     result.leadsStatus = lResult.status;
     result.leadsFound = lResult.found || 0;
@@ -10416,7 +10591,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
   /* 2. Morning email */
   var met0 = Date.now();
   try {
-    var meResult = await sendMorningLeadsEmail(env, firmCode, day, { move: move, dryRun: dryRun, dryLeads: result.dryLeads });
+    var meResult = await sendMorningLeadsEmail(env, firmCode, day, { move: move, dryRun: dryRun, dryLeads: result.dryLeads, leadsStatus: result.leadsStatus });
     result.morningEmailStatus = meResult.status;
     result.morningEmailResendId = meResult.resendId || null;
     if (meResult.leadCount != null) result.leadCount = meResult.leadCount;
@@ -13542,8 +13717,9 @@ export default {
         await flushCost(env, _lgDay, _lgSess.firmCode, _lgCost);
         var _lgMs = Date.now() - _lgT0;
 
-        /* Mark lock as done */
-        await kvPut(env, _lgLockKey, 'done', { expirationTtl: 600 });
+        /* Mark lock as done, unless nothing could be tried (then the next visit may try again) */
+        if (_leadsNeedRetry(_lgResult.status)) await env.G7_KV.delete(_lgLockKey);
+        else await kvPut(env, _lgLockKey, 'done', { expirationTtl: 600 });
 
         return jsonResponse({
           ok: true, status: _lgResult.status || 'ok',
@@ -14778,7 +14954,7 @@ export default {
       /* Once per firm — check if already done (allow re-run if previous was sonnet_preview and now paid) */
       var _qaExisting = await getLeadProfile(env, _qaSess.firmCode);
       var _qaIsPaid = await isBillingActive(env, _qaSess.firmCode);
-      if (_qaExisting && !(_qaExisting.source === 'sonnet_preview' && _qaIsPaid)) {
+      if (profileIsReady(_qaExisting) && !(_qaExisting.source === 'sonnet_preview' && _qaIsPaid)) {
         return jsonResponse({ error: 'already_done', message: 'Quick analysis already completed.' }, 409);
       }
 
@@ -14978,6 +15154,11 @@ export default {
       try {
         var _flResult = await runFreeLeadPreview(env, _flSess.firmCode, _flCost);
         await flushCost(env, _flDay, _flSess.firmCode, _flCost);
+        /* Google was down: nothing was found or saved, so this try does not count */
+        if (_flResult && _flResult.error === 'search_failed') {
+          await addCount(env, 'use:' + _flDay + ':' + _flSess.firmCode + ':free-lead-run', -1, 172800);
+          return jsonResponse({ error: 'search_failed', retry: true });
+        }
         return jsonResponse(_flResult);
       } catch (e) {
         await flushCost(env, _flDay, _flSess.firmCode, _flCost);
@@ -17024,6 +17205,11 @@ export default {
     /* 3. Collect active firms */
     var _allFirms = await _collectActiveFirms(env);
 
+    /* 3b. Paid firms still waiting for their full analysis */
+    try { report.upgradesQueued = await retryWaitingUpgrades(env, ctx, _allFirms); } catch (e) {
+      await recordError(env, { source: 'worker', route: 'cron/upgrades', kind: 'opus_retry', message: String(e.message || e) });
+    }
+
     /* 4. Pipeline: queue or inline */
     if (env.CRON_QUEUE) {
       /* Queue path — enqueue one message per firm per phase */
@@ -17135,9 +17321,9 @@ export default {
       for (var _fpri = 0; _fpri < _fbPrepFirms.length; _fpri++) {
         if (Date.now() - _t0 > WALL_BUDGET) { _inlinePrepPending = _fbPrepFirms.slice(_fpri).map(function(f) { return f.firmCode; }); break; }
         var _fprFirm = _fbPrepFirms[_fpri].firmCode;
-        if (await env.G7_KV.get('prep:' + _fprFirm + ':' + day)) { _prepReport.skipped++; report.firms.push({ firm: _fprFirm, action: 'prep_skipped' }); continue; }
+        if (_prepDone(await env.G7_KV.get('prep:' + _fprFirm + ':' + day, 'json'))) { _prepReport.skipped++; report.firms.push({ firm: _fprFirm, action: 'prep_skipped' }); continue; }
         try {
-          var _fprResult = await _prepareForFirm(env, _fprFirm, day, _slot);
+          var _fprResult = await _prepareForFirm(env, _fprFirm, day, _slot, { retryLater: _slotBefore(_slot, _fbPrepFirms[_fpri].emailTime) });
           _prepReport.processed++;
           report.firms.push({ firm: _fprFirm, action: 'prepared', ms: _fprResult.totalMs, newsStatus: _fprResult.newsStatus, moveStatus: _fprResult.moveStatus });
         } catch (e) {
@@ -17483,12 +17669,12 @@ export default {
 
         if (job.type === 'prepare') {
           /* Skip if already prepared (idempotent) */
-          if (!job.dryRun && await env.G7_KV.get('prep:' + job.firmCode + ':' + job.day)) {
+          if (!job.dryRun && _prepDone(await env.G7_KV.get('prep:' + job.firmCode + ':' + job.day, 'json'))) {
             console.log(JSON.stringify({ queue_skip: 'already_prepared', firm: job.firmCode }));
             msg.ack();
             continue;
           }
-          var _qpR = await _prepareForFirm(env, job.firmCode, job.day, job.slot, { dryRun: !!job.dryRun });
+          var _qpR = await _prepareForFirm(env, job.firmCode, job.day, job.slot, { dryRun: !!job.dryRun, retryLater: _slotBefore(job.slot, job.emailTime) });
           if (job.dryRun) console.log(JSON.stringify({ queue_dry_run: 'prepare', firm: job.firmCode, newsStatus: _qpR.newsStatus, moveStatus: _qpR.moveStatus, leads: dryLeadSummary(_qpR.dryLeads) }));
           msg.ack();
 
