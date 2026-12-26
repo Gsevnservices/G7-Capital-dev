@@ -1,6 +1,6 @@
 # G7 Scout — Production Launch Runbook
 
-**Last updated: 25 December 2026**
+**Last updated: 26 December 2026**
 
 ---
 
@@ -20,7 +20,7 @@
 
 ## 1. Create the prod D1 database
 
-Prod currently has **no D1 binding**. All 20 tables (customers, billing, leads, etc.) must be created.
+**Done 26 Dec 2026.** `g7-scout-prod` exists and is in `wrangler.toml`. The running prod worker does not use it until the next prod deploy. For reference, this is how it was made:
 
 ```bash
 source .env.local && npx wrangler d1 create g7-scout-prod
@@ -32,10 +32,12 @@ Copy the returned `database_id` and add to `wrangler.toml` **top-level** (not un
 [[d1_databases]]
 binding = "DB"
 database_name = "g7-scout-prod"
-database_id = "<paste-id-here>"
+database_id = "7e70dd55-f976-48ac-af1a-dbc6870dbdce"
 ```
 
 ## 2. Run all migrations (0001-0017)
+
+**Done 26 Dec 2026.** All 17 applied, and the tables match dev exactly. Run this again only if a migration newer than 0017 is added:
 
 ```bash
 source .env.local && npx wrangler d1 migrations apply g7-scout-prod --remote
@@ -68,7 +70,7 @@ Verify:
 source .env.local && npx wrangler d1 execute g7-scout-prod --remote --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
 ```
 
-Expected: 20 tables + `d1_migrations`.
+Expected: 19 tables + `d1_migrations` = 20 in total.
 
 ## 3. Set prod secrets
 
@@ -109,6 +111,8 @@ Already in `wrangler.toml` top-level `[vars]`:
 - `COST_CAP_SHARED` defaults to `$0.30` — covers shared news feed generation (industry + category feeds, generated once per industry/city per day, cached in KV). Charged to the `SHARED` cost bucket.
 
 ## 5. Prod Cloudflare Queues
+
+**Done 26 Dec 2026.** Both queues exist and are in `wrangler.toml`. They connect to the worker at the next prod deploy.
 
 Dev uses Cloudflare Queues for one-firm-per-message processing. Prod needs the same setup.
 
@@ -383,7 +387,7 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 |------|------|-----|
 | Worker name | `g7-proxy` | `g7-proxy-dev` |
 | KV namespace | `df5fd3fe...` | `25f358b1...` |
-| D1 database | `g7-scout-prod` (to create) | `g7-scout-dev` |
+| D1 database | `g7-scout-prod` (created, not yet deployed) | `g7-scout-dev` |
 | `SITE_URL` | `https://gsevnservices.in` | `https://gsevnservices.github.io/G7-Capital-dev` |
 | `WORKER_URL` | `https://g7-proxy.gsevnservices.workers.dev` | `https://g7-proxy-dev.gsevnservices.workers.dev` |
 | `ENVIRONMENT` | undefined | `"dev"` |
@@ -544,7 +548,7 @@ Free plan: 100 emails/day, 3,000/month. For N paying firms:
 
 ## Risks
 
-1. **No prod D1 yet.** Until step 1-2 are done, any route that touches D1 returns null or skips silently. Billing, leads, customers, errors, link tracking all depend on D1.
+1. **Prod D1 not connected yet.** The database is ready, but until the new worker is deployed, any route that touches D1 returns null or skips silently. Billing, leads, customers, errors, link tracking all depend on D1.
 
 2. **Prod cron runs full schedule.** First deploy will trigger news generation, digest, creators, rank, expire cycles immediately on the next 30-min mark. If no firms exist in prod KV, these are no-ops, but monitor the first few runs.
 
