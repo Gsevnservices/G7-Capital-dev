@@ -105,21 +105,19 @@ async function anthropicFetch(url, init, callerRoute) {
   }
   if (!r.ok && _env) {
     var _errRoute = callerRoute || 'anthropic';
-    /* Detect credit/billing errors — 400 with "credit balance" or 402 */
-    var _isCreditErr = r.status === 402;
-    if (r.status === 400 && !_isCreditErr) {
-      /* Peek at the body to check for credit error without consuming the stream */
-      var _cloned = r.clone();
-      try {
-        var _peekBody = await _cloned.text();
-        if (/credit balance/i.test(_peekBody) || /billing/i.test(_peekBody)) _isCreditErr = true;
-      } catch (_) {}
-    }
-    if (_isCreditErr) {
-      await recordError(_env, { source: 'worker', route: _errRoute, kind: 'anthropic_credit', message: 'Anthropic credit/billing error ' + r.status + ' (' + _anthropicColo + ')' });
+    /* Anthropic says in the body what is wrong; read a copy so the caller can still use r */
+    var _why = '';
+    try {
+      var _errBody = await r.clone().text();
+      try { _why = String(JSON.parse(_errBody).error.message || ''); } catch (_) { _why = _errBody; }
+    } catch (_) {}
+    _why = _why.slice(0, 200);
+    /* Credit/billing errors: 402, or 400 that mentions the credit balance or billing */
+    if (r.status === 402 || (r.status === 400 && /credit balance|billing/i.test(_why))) {
+      await recordError(_env, { source: 'worker', route: _errRoute, kind: 'anthropic_credit', message: 'Anthropic ' + r.status + ': ' + _why });
       await sendCreditAlert(_env, r.status, _errRoute);
     } else {
-      await recordError(_env, { source: 'worker', route: _errRoute, kind: 'api_' + r.status, message: 'Anthropic returned ' + r.status + ' (' + _anthropicColo + ')' });
+      await recordError(_env, { source: 'worker', route: _errRoute, kind: 'api_' + r.status, message: 'Anthropic ' + r.status + ' (' + _anthropicColo + '): ' + _why });
     }
   }
   return r;
