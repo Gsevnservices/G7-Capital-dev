@@ -202,6 +202,9 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
     <div style="font-size:12px;color:var(--amber);letter-spacing:.03em" id="regenText">Updating messages&hellip;</div>
   </div>
 
+  <!-- Short of leads because only 1 or 2 customer groups are on (text comes from the server) -->
+  <div id="fewGroupsNote" style="display:none;background:rgba(224,146,47,0.06);border:1px solid var(--border);border-radius:8px;padding:14px 20px;margin-bottom:24px;font-size:13px;color:var(--white);line-height:1.7"></div>
+
   <!-- Carry-over leads from previous days -->
   <div id="carryoverSection" style="display:none">
     <div class="section-label" id="carryoverLabel">From yesterday</div>
@@ -373,6 +376,11 @@ async function loadToday() {
     return;
   }
 
+  /* Few customer groups on and short of leads today: say so, with a link to Settings */
+  var fewNote = document.getElementById('fewGroupsNote');
+  fewNote.style.display = _todayData.fewGroupsNote ? '' : 'none';
+  fewNote.innerHTML = escHtml(_todayData.fewGroupsNote || '').replace('Settings', '<a href="settings.html#customer-finder" style="color:var(--amber)">Settings</a>');
+
   /* ── State 2: generating with NO leads — call POST to generate in-request ── */
   if (_todayData.generating && leads.length === 0) {
     document.getElementById('pageSub').textContent = '';
@@ -387,7 +395,7 @@ async function loadToday() {
   /* ── State 3: generation ran but produced zero leads (not still generating) ── */
   if (_todayData.generatedAt && leads.length === 0 && !_todayData.generating) {
     document.getElementById('emptyState').style.display = '';
-    document.getElementById('pageSub').textContent = "Couldn\u2019t find leads right now. Retrying in an hour.";
+    document.getElementById('pageSub').textContent = _todayData.fewGroupsNote ? 'No new leads today.' : "Couldn\u2019t find leads right now. Retrying in an hour.";
     return;
   }
 
@@ -536,7 +544,7 @@ function finishRenderLeads(data) {
   }
 
   /* ── Shortfall banner: fewer than 5 new leads today ── */
-  if (todayLeads.length > 0 && todayLeads.length < 5 && data.shortfall) {
+  if (todayLeads.length > 0 && todayLeads.length < 5 && data.shortfall && !data.fewGroupsNote) {
     var shortDiv = document.createElement('div');
     shortDiv.style.cssText = 'font-size:11px;color:var(--grey1);text-align:center;padding:16px 0;letter-spacing:.05em';
     shortDiv.textContent = 'Scout found only ' + todayLeads.length +
