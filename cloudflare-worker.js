@@ -34,7 +34,6 @@
 //   POST /admin/reset-password   — Reset a firm's password (admin-protected)
 //   POST /admin/firm-usage       — Get deal usage count for a firm (admin-protected)
 //   POST /admin/reset-usage      — Reset deal usage counter for a firm (admin-protected)
-//   POST /email/send-founder-questions — Send Alex questions to founder via email
 //   GET  /places/search              — Google Places proxy (session-protected, cached)
 //   POST /inbound/create             — Create inbound short links bio/google/status (session-protected, idempotent)
 //   GET  /inbound/stats              — Get link codes + click counts (session-protected)
@@ -406,6 +405,8 @@ var OPUS_MODEL = 'claude-opus-5-5';
 const COST_TABLE = {
   'claude-opus-5-5':            { input: 4.00, output: 20.00, search: 0.01 },
   'claude-sonnet-5-5':          { input: 2.00, output: 10.00, search: 0.01 },
+  'claude-sonnet-5-6':          { input: 2.00, output: 10.00, search: 0.01 },
+  'claude-sonnet-4-6':          { input: 3.00, output: 15.00, search: 0.01 },  /* G7 Workspace (Alex) */
   'claude-haiku-5-5':           { input: 0.10, output:  0.50, search: 0.01 }
 };
 var GEOCODE_COST = 0.005; /* Google Geocoding API: $5 per 1000 = $0.005 each */
@@ -440,7 +441,11 @@ function recordCost(cost, model, data) {
   cost.output_tokens += out;
   cost.web_search_requests += srch;
   var t = COST_TABLE[model] || COST_TABLE['claude-sonnet-5-5'];
-  var callUsd = (inp / 1e6) * t.input + (out / 1e6) * t.output + srch * t.search;
+  /* Cached prompt text is reported separately: writing costs 1.25x, reading at most 0.1x */
+  var cacheW = u.cache_creation_input_tokens || 0, cacheR = u.cache_read_input_tokens || 0;
+  /* Haiku 5.5 costs 5x for prompts over 100,000 tokens */
+  var big = /haiku-5-5/.test(model) && inp + cacheW + cacheR > 100000 ? 5 : 1;
+  var callUsd = (((inp + cacheW * 1.25 + cacheR * 0.1) / 1e6) * t.input + (out / 1e6) * t.output) * big + srch * t.search;
   cost.usd += callUsd;
   /* Bucket into per-source breakdown */
   if (cost.src) {
@@ -631,6 +636,132 @@ async function budgetCheck(env, day, firmCode, opts) {
     return { ok: false, reason: 'firm', firmSpent: firmSpent, cap: firmCap };
   }
   return { ok: true, firmSpent: firmSpent, cap: firmCap };
+}
+
+/* ── Spending guard ──
+   Every route that calls Google Places or Claude for a signed-in firm asks
+   here first: paid plan, a daily number of uses (exact, even when requests
+   arrive at the same moment) and the firm's daily $ cap.
+   Returns { ok: true } or { ok: false, reason, response }.
+   opts.free = also open to firms without a plan.
+   Look-ups typed in Settings are booked under '{day}:lookup', so they show in
+   the cost report but never use up the money for the day's leads.
+   If the database can't be reached the answer is no: never spend uncounted. */
+var SPEND_LIMITS = {
+  'listing-search': 15, 'validate-area': 10, 'rank-check': 3, 'reply-draft': 30,
+  'regen-batch': 40, 'profile-generate': 3, 'profile-rename': 10, 'key-searches': 3,
+  'leads-generate': 10, 'group-search': 3, 'places-lookup': 40, 'quick-analyse': 3,
+  'free-lead-run': 5, 'news': 8, 'move': 5, 'briefing': 15, 'analyse': 3, 'checkin': 8
+};
+async function spendGuard(env, ctx, firmCode, name, opts) {
+  opts = opts || {};
+  var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  var limit = SPEND_LIMITS[name];
+  try {
+    var active = await isBillingActive(env, firmCode);
+    if (!active && !opts.free) {
+      return { ok: false, reason: 'billing', response: limitResponse(name, 'none', 0, 0, 'day', 'Start your plan to use this.', 'billing') };
+    }
+    var used = await addCount(env, 'use:' + day + ':' + firmCode + ':' + name, 1, 172800);
+    if (used > limit) {
+      return { ok: false, reason: 'feature', response: limitResponse(name, active ? 'active' : 'free', limit, limit, 'day', 'You\u2019ve reached today\u2019s limit for this. It resets at midnight.', 'feature') };
+    }
+    var bc = await budgetCheck(env, day, firmCode, opts);
+    if (!bc.ok) {
+      ctx.waitUntil(sendBudgetEmail(env, day, firmCode, bc.firmSpent, bc.cap));
+      return { ok: false, reason: 'budget', response: limitResponse(name, active ? 'active' : 'free', used, limit, 'day', 'Scout\u2019s daily budget is used up. It resets at midnight.', 'budget') };
+    }
+    return { ok: true, active: active };
+  } catch (e) {
+    console.error('spendGuard failed:', name, e && e.message);
+    return { ok: false, reason: 'error', response: jsonResponse({ error: 'service_busy', message: 'Scout is busy right now. Please try again in a few minutes.', detail: 'Scout is busy right now. Please try again in a few minutes.' }, 503) };
+  }
+}
+
+/* ── Daily $ pools ──
+   Books the likely cost before spending, so parallel requests can't all slip
+   under the cap, then settleSpend() swaps it for the real cost.
+   pools: [{ key, cap }]. Returns false when any pool would go over. */
+async function reserveSpend(env, pools, usd) {
+  for (var i = 0; i < pools.length; i++) {
+    if (await addCount(env, pools[i].key, usd, 172800) > pools[i].cap) {
+      for (var j = 0; j <= i; j++) await addCount(env, pools[j].key, -usd, 172800);
+      return false;
+    }
+  }
+  return true;
+}
+async function settleSpend(env, pools, reservedUsd, actualUsd) {
+  for (var i = 0; i < pools.length; i++) await addCount(env, pools[i].key, actualUsd - reservedUsd, 172800);
+}
+/* One shared daily total for everything firms without a plan cost us */
+function freePool(env) {
+  var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  return [{ key: 'spend:free:' + day, cap: parseFloat(env.FREE_SIGNUP_CAP_USD || '5') }];
+}
+var FREE_RUN_EST_USD = 0.25; /* booked while a free analysis runs */
+var FREE_FULL_MSG = 'Free previews are full for today. Please try again tomorrow, or start your plan now.';
+
+/* One job at a time per firm. Returns false if one is already running. */
+async function takeLock(env, name, ttlSec) {
+  return await addCount(env, 'lock:' + name, 1, ttlSec) === 1;
+}
+async function dropLock(env, name) {
+  try { await env.DB.prepare('DELETE FROM counters WHERE key = ?').bind('lock:' + name).run(); } catch (e) {}
+}
+
+/* ── G7 Workspace (Alex) AI calls: POST /api/message ──
+   Only accounts created as Workspace accounts, only the models below, a limit
+   on answer length, and a daily $ cap per account and in total. */
+var WORKSPACE_MODELS = ['claude-sonnet-4-6', 'claude-sonnet-5-5', 'claude-sonnet-5-6', 'claude-haiku-5-5'];
+var WORKSPACE_MAX_TOKENS = 8000;
+async function messageGuard(env, firmCode, raw) {
+  var no = function(msg, status) { return { response: jsonResponse({ error: msg }, status) }; };
+  if (!env.DB) return no('Not available right now.', 503);
+  var user = await env.G7_KV.get('auth:users:' + firmCode, 'json');
+  if (!user || user.deleted_at || user.product !== 'alex') return no('This account does not have access to G7 Workspace.', 403);
+  if (WORKSPACE_MODELS.indexOf(raw.model) === -1) return no('This model is not allowed.', 400);
+  var maxTok = Number(raw.max_tokens);
+  if (!(maxTok >= 1 && maxTok <= WORKSPACE_MAX_TOKENS)) return no('max_tokens must be between 1 and ' + WORKSPACE_MAX_TOKENS + '.', 400);
+  if (!Array.isArray(raw.messages) || !raw.messages.length) return no('messages is required', 400);
+
+  /* Count the size, and allow only text, pasted pictures and search results */
+  var chars = 0, images = 0, bad = false;
+  (function walk(v) {
+    if (typeof v === 'string') { chars += v.length; return; }
+    if (!v || typeof v !== 'object') return;
+    if (Array.isArray(v)) { v.forEach(walk); return; }
+    if (v.type === 'document' || v.ttl) { bad = true; return; }
+    if (v.type === 'image') { if (!v.source || v.source.type !== 'base64') bad = true; images++; return; }
+    Object.keys(v).forEach(function(k) { walk(v[k]); });
+  })([raw.system, raw.messages]);
+  var tools = Array.isArray(raw.tools) ? raw.tools : [];
+  if (tools.some(function(t) { return !t || t.type !== 'web_search_20250305'; })) bad = true;
+  if (bad) return no('This request contains something that is not allowed.', 400);
+  if (chars > 1500000 || images > 40) return no('This request is too large.', 413);
+
+  /* Pass on only what we checked */
+  var body = { model: raw.model, max_tokens: maxTok, messages: raw.messages };
+  if (raw.system) body.system = raw.system;
+  if (tools.length) body.tools = tools.slice(0, 1).map(function(t) { return { type: t.type, name: 'web_search', max_uses: Math.max(1, Math.min(Number(t.max_uses) || 3, 3)) }; });
+
+  /* Likely cost, on the high side: 3 characters a token, all of it cached fresh */
+  var price = COST_TABLE[raw.model];
+  var est = ((chars / 3 + images * 1600) * 1.25 * price.input + maxTok * price.output) / 1e6 + (tools.length ? 0.15 : 0);
+  var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  var pools = [
+    { key: 'spend:ws:' + day + ':' + firmCode, cap: parseFloat(env.WORKSPACE_CAP_FIRM_USD || '5') },
+    { key: 'spend:ws:' + day + ':total', cap: parseFloat(env.WORKSPACE_CAP_TOTAL_USD || '20') }
+  ];
+  if (!await reserveSpend(env, pools, est)) return { response: jsonResponse({ error: 'daily_limit', message: 'Today\u2019s limit for Alex is used up. It resets at midnight IST.' }, 429) };
+  return { body: body, est: est, pools: pools, day: day };
+}
+
+/* Email address check for sign-ups and settings */
+function isValidEmail(e) {
+  e = String(e || '');
+  return e.length <= 254 && e.indexOf('..') === -1 &&
+    /^[a-z0-9_%+-]+(\.[a-z0-9_%+-]+)*@([a-z0-9]([a-z0-9-]*[a-z0-9])?\.)+[a-z]{2,24}$/i.test(e) && e.indexOf('@') <= 64;
 }
 
 /* Shared-news cost cap — checked before generating shared categories in cron. */
@@ -3960,6 +4091,7 @@ async function runGroupSearch(env, firmCode, groupName, cost) {
   var raw = [];
   try {
     raw = await placesTextSearch(env, q, biasLat, biasLng, biasRadius, 10);
+    recordPlacesCost(cost, 1, 0);
   } catch (e) {}
   if (raw.length === 0) return { leads: [], count: 0 };
 
@@ -5651,6 +5783,7 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
   } else if (city) {
     try {
       var _cityGeo = await placesTextSearch(env, city, 0, 0, 50000, 1);
+      recordPlacesCost(cost, 1, 0);
       if (_cityGeo.length > 0) { bizLat = _cityGeo[0].lat; bizLng = _cityGeo[0].lng; }
     } catch (e) {}
   }
@@ -5661,6 +5794,7 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
       var areaName = profile.areas[ai];
       try {
         var geoR = await placesTextSearch(env, areaName + (city ? ', ' + city : ''), 0, 0, 50000, 1);
+      recordPlacesCost(cost, 1, 0);
         if (geoR.length > 0) {
           var aLat = geoR[0].lat, aLng = geoR[0].lng;
           /* Check distance from business */
@@ -5686,6 +5820,7 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
   if (validAreas.length < 3 && bizLat && bizLng && env.GOOGLE_PLACES_KEY) {
     try {
       var _nearR = await placesTextSearch(env, 'neighbourhood ' + (city || ''), bizLat, bizLng, maxDistKm * 1000, 10);
+      recordPlacesCost(cost, 1, 0);
       var existingNames = new Set(validAreas.map(function(a) { return a.toLowerCase(); }));
       for (var ni = 0; ni < _nearR.length && validAreas.length < 3; ni++) {
         var nName = _nearR[ni].name || '';
@@ -8213,6 +8348,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
     if (!sLat && !sLng) {
       try {
         var geoR = await placesTextSearch(env, ar + (city ? ', ' + city : ''), 0, 0, 50000, 1);
+        recordPlacesCost(cost, 1, 0);
         /* Note: geocode is a 1-result lookup, not a lead search — don't count it */
         if (geoR.length > 0) {
           sLat = geoR[0].lat; sLng = geoR[0].lng;
@@ -8930,6 +9066,7 @@ async function runLeadsForFirm(env, firmCode, day, cost, opts) {
               if (profileJson.areaCoords[_soNbs[_gni]]) continue; /* already have coords */
               try {
                 var _gnRes = await placesTextSearch(env, _soNbs[_gni] + (city ? ', ' + city : ''), 0, 0, 50000, 1);
+                recordPlacesCost(cost, 1, 0);
                 /* Geocode call — does not count toward textSearchCalls (profile maintenance) */
                 if (_gnRes.length > 0 && _gnRes[0].lat && _gnRes[0].lng) {
                   profileJson.areaCoords[_soNbs[_gni]] = { lat: _gnRes[0].lat, lng: _gnRes[0].lng };
@@ -10001,10 +10138,10 @@ function _slotToMinutes(slot) {
   return parseInt(p[0], 10) * 60 + parseInt(p[1], 10);
 }
 
-/* collectActiveFirms — iterate a KV prefix, skip deleted/no-billing,
-   return [{ firmCode, emailTime, emailOn }].  Prefix is 'scout:leadprofile:'
-   for dev, 'market:ctx:' for prod. */
-async function _collectActiveFirms(env, prefix) {
+/* collectActiveFirms — every firm with a lead profile, minus deleted and
+   not-paying ones: [{ firmCode, emailTime, emailOn }]. Same on dev and prod. */
+async function _collectActiveFirms(env) {
+  var prefix = 'scout:leadprofile:';
   var firms = [];
   var cursor;
   do {
@@ -10514,21 +10651,9 @@ export default {
         }
       }
 
-      // WEB SEARCH ENFORCEMENT
-      // Currently disabled on frontend — callAlexDirect() sends no tools array.
-      // This enforcement remains in place in case search is re-enabled in future.
-      // Max searches when re-enabled: 3
-      // To re-enable on frontend: change callAlexDirect to callAlexWithSearch
-      // in workspace/submit.html submit handler.
-      if (body.tools && Array.isArray(body.tools)) {
-        body.tools = body.tools.map(tool => {
-          if (tool.type === 'web_search_20250305' || tool.name === 'web_search') {
-            // Respect the frontend's dynamic max_uses (1–3), hard cap at 3
-            return { ...tool, max_uses: Math.min(tool.max_uses || 3, 3) };
-          }
-          return tool;
-        });
-      }
+      /* Account, model, size and daily $ checks */
+      const _mg = await messageGuard(env, session.firmCode, body);
+      if (_mg.response) return _mg.response;
 
       // Forward to Anthropic — API key added here server-side,
       // never visible to the browser
@@ -10542,9 +10667,10 @@ export default {
             'anthropic-version': '2023-06-01',
             'anthropic-beta': 'prompt-caching-2024-07-31'
           },
-          body: JSON.stringify(body)
+          body: JSON.stringify(_mg.body)
         }, 'alex');
       } catch {
+        await settleSpend(env, _mg.pools, _mg.est, 0);
         return jsonResponse({ error: 'Failed to reach Anthropic API' }, 502);
       }
 
@@ -10565,7 +10691,16 @@ export default {
       // Replaces the previous await anthropicResponse.text() buffering approach,
       // which caused Cloudflare's 30-second wall-clock timeout at max_tokens=6000.
       // Streaming forwards bytes as they arrive — no timeout risk regardless of output length.
-      return new Response(anthropicResponse.body, {
+      // A second copy is read in the background to record the real cost.
+      const [_msgOut, _msgCopy] = anthropicResponse.body.tee();
+      ctx.waitUntil((async function() {
+        var text = await new Response(_msgCopy).text();
+        var c = newCostAccum();
+        if (anthropicResponse.ok) recordCost(c, _mg.body.model, JSON.parse(text));
+        await settleSpend(env, _mg.pools, _mg.est, c.usd);
+        await flushCost(env, _mg.day, session.firmCode, c);
+      })().catch(function(e) { console.error('alex cost not recorded:', e && e.message); })); /* the booked amount stays */
+      return new Response(_msgOut, {
         status: anthropicResponse.status,
         headers: { 'Content-Type': 'application/json', ...corsHeaders() }
       });
@@ -10720,7 +10855,7 @@ export default {
       if (newPassword === currentPassword) {
         return jsonResponse({ error: 'Choose a password different from the one you were given.' }, 400);
       }
-      if (recoveryEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(recoveryEmail)) {
+      if (recoveryEmail && !isValidEmail(recoveryEmail)) {
         return jsonResponse({ error: 'That email address does not look right.' }, 400);
       }
 
@@ -11315,7 +11450,7 @@ export default {
       var simReport = { day: simDay, simSlot: simSlot, phase: simPhase, dryRun: simDryRun, firms: [] };
 
       /* Collect active firms */
-      var simFirms = await _collectActiveFirms(env, 'scout:leadprofile:');
+      var simFirms = await _collectActiveFirms(env);
       simReport.totalFirms = simFirms.length;
 
       /* Optional firms filter (dev only) */
@@ -11991,70 +12126,6 @@ export default {
       return jsonResponse(last || { none: true });
     }
 
-    // ── ROUTE 12 — POST /email/send-founder-questions ────────────────────────
-    // Sends Alex's founder outreach questions to the founder via Mailchannels.
-    // Session-protected — requires valid g7_session_token.
-    if (request.method === 'POST' && path === '/email/send-founder-questions') {
-      let body;
-      try { body = await request.json(); } catch { return jsonResponse({ error: 'Invalid JSON body' }, 400); }
-
-      // Validate session — must pass the request object (not the token string)
-      // so validateSession can read the Authorization: Bearer header correctly
-      const session = await validateSession(request, env);
-      if (!session) return jsonResponse({ error: 'Unauthorised — invalid or expired session' }, 401);
-
-      // Validate required fields
-      const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-      if (!body.founderEmail || !emailRegex.test(body.founderEmail)) {
-        return jsonResponse({ error: 'founderEmail must be a valid email address' }, 400);
-      }
-      if (!body.emailBody || !body.emailBody.trim()) {
-        return jsonResponse({ error: 'emailBody cannot be empty' }, 400);
-      }
-      if (!body.companyName || !body.companyName.trim()) {
-        return jsonResponse({ error: 'companyName cannot be empty' }, 400);
-      }
-
-      const emailSubject = body.subject ||
-        ('Following up on ' + body.companyName +
-         ' — Questions from ' + (session.firmName || 'G7 Capital'));
-
-      const emailPayload = {
-        personalizations: [{
-          to: [{
-            email: body.founderEmail,
-            name:  body.founderName || body.companyName + ' Team'
-          }]
-        }],
-        from: {
-          email: 'alex@gsevnservices.com',
-          name:  'Alex — G7 Capital'
-        },
-        reply_to: {
-          email: 'hello@gsevnservices.com',
-          name:  session.firmName || 'G7 Capital'
-        },
-        subject: emailSubject,
-        content: [{
-          type:  'text/plain',
-          value: body.emailBody
-        }]
-      };
-
-      const sendResult = await fetch('https://api.mailchannels.net/tx/v1/send', {
-        method:  'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body:    JSON.stringify(emailPayload)
-      });
-
-      if (sendResult.status === 202 || sendResult.status === 200) {
-        return jsonResponse({ success: true, message: 'Email sent to ' + body.founderEmail });
-      } else {
-        const errText = await sendResult.text().catch(() => '');
-        return jsonResponse({ error: 'Email send failed', detail: sendResult.status, body: errText }, 500);
-      }
-    }
-
     // =========================================================================
     // ROUTE 13 — POST /scout/analyse
     // Scout initial business analysis. Session-protected.
@@ -12090,7 +12161,9 @@ export default {
       }
       // ---- end plan gate ----
 
-      /* Analysis exempt from firm cost cap — existing monthly limit gate above is sufficient. */
+      /* Analysis is exempt from the firm $ cap; the monthly limit above and a daily one apply. */
+      var _anG = await spendGuard(env, ctx, session.firmCode, 'analyse', { exemptFirm: true });
+      if (!_anG.ok) return _anG.response;
       var cost = newCostAccum();
 
       const anthropicResponse = await anthropicFetch('https://api.anthropic.com/v1/messages', {
@@ -12336,14 +12409,9 @@ export default {
         return limitResponse('ask', _fgB.plan, _fgB.used, _fgB.limit, 'day',
           "You\u2019ve used today\u2019s questions \u2014 back tomorrow.");
       }
-      var _bcB = await budgetCheck(env, _istBrief, session.firmCode);
+      var _bcB = await spendGuard(env, ctx, session.firmCode, 'briefing');
       if (!_bcB.ok) {
-        ctx.waitUntil(sendBudgetEmail(env, _istBrief, session.firmCode, _bcB.firmSpent, _bcB.cap));
-        return jsonResponse({
-          error: 'limit', reason: 'budget', message: "Scout\u2019s daily budget is used up \u2014 resets at midnight.",
-          feature: 'ask', plan: _fgB.plan, period: 'day', resetsAt: _istMidnight(),
-          used: _fgB.used, limit: _fgB.limit, paidLimit: (PAID_LIMITS.ask || {}).limit || null
-        }, 402);
+        return _bcB.response;
       }
       await featureIncrement(env, _fgB);
       var cost = newCostAccum();
@@ -12566,7 +12634,7 @@ export default {
               /* Changed business text only refreshes an old-style profile of a paying firm.
                  A v2 profile keeps its routes and the owner's on/off choices. */
               var _lpNow = await getLeadProfile(env, session.firmCode);
-              if (_lpNewHash !== _lpOldHash && !(_lpNow && _lpNow.version === 2) && await isBillingActive(env, session.firmCode)) {
+              if (_lpNewHash !== _lpOldHash && !(_lpNow && _lpNow.version === 2) && (await spendGuard(env, ctx, session.firmCode, 'profile-generate')).ok) {
                 var _lpC = newCostAccum();
                 var _lpProf = await generateLeadProfile(env, session.firmCode, context, city, _lpC);
                 await saveLeadProfile(env, session.firmCode, _lpProf);
@@ -12595,9 +12663,8 @@ export default {
       if (!context) return jsonResponse({ business: { items: [] }, sections: [], date: day });
 
       /* Firm money backstop */
-      var _bcM = await budgetCheck(env, day, session.firmCode);
+      var _bcM = await spendGuard(env, ctx, session.firmCode, 'news');
       if (!_bcM.ok) {
-        ctx.waitUntil(sendBudgetEmail(env, day, session.firmCode, _bcM.firmSpent, _bcM.cap));
         return jsonResponse({ business: { items: [] }, sections: [], date: day, budgetPaused: true });
       }
 
@@ -12669,13 +12736,8 @@ export default {
       // ---- end limit gate ----
 
       /* Firm money backstop (check-in already has its own monthly limit gate above). */
-      var _istCI = new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10);
-      var _bcCI = await budgetCheck(env, _istCI, session.firmCode);
-      if (!_bcCI.ok) {
-        ctx.waitUntil(sendBudgetEmail(env, _istCI, session.firmCode, _bcCI.firmSpent, _bcCI.cap));
-        return limitResponse('checkin', plan, checkinCount, 8, 'day',
-          "You\u2019ve reached today\u2019s limit \u2014 back tomorrow.", 'budget');
-      }
+      var _bcCI = await spendGuard(env, ctx, session.firmCode, 'checkin');
+      if (!_bcCI.ok) return _bcCI.response;
       var cost = newCostAccum();
 
       /* Validate messages — must have at least one message ending with user role */
@@ -13042,7 +13104,7 @@ export default {
             }
           });
           /* Rename groups whose queries/types changed, using one Haiku call */
-          if (_geNeedRename.length > 0) {
+          if (_geNeedRename.length > 0 && (await spendGuard(env, ctx, _lpSess2.firmCode, 'profile-rename')).ok) {
             var _geUnique = Array.from(new Set(_geNeedRename));
             var _gePrompt = 'Rename each group below to match its new searches. Output ONLY JSON: [{"idx":0,"name":"New Name"},…]\n\n';
             _geUnique.forEach(function(gi, i) {
@@ -13083,7 +13145,13 @@ export default {
         return jsonResponse({ ok: true, profile: _lpExisting });
       }
 
+      /* A v2 profile already exists: hand it back, nothing to generate */
+      var _lpHave = await getLeadProfile(env, _lpSess2.firmCode);
+      if (_lpHave && _lpHave.version === 2) return jsonResponse({ ok: true, profile: _lpHave });
+
       /* Generate new profile */
+      var _lpG = await spendGuard(env, ctx, _lpSess2.firmCode, 'profile-generate');
+      if (!_lpG.ok) return _lpG.response;
       var _lpSaved = await getMarketContext(env, _lpSess2.firmCode);
       if (!_lpSaved || !_lpSaved.context) return jsonResponse({ error: 'Run a business analysis first.' }, 400);
 
@@ -13112,7 +13180,10 @@ export default {
       var _vaBody;
       try { _vaBody = await request.json(); } catch (e) { return jsonResponse({ error: 'bad_json' }, 400); }
       var _vaArea = String(_vaBody.area || '').trim();
-      if (!_vaArea) return jsonResponse({ error: 'area is required' }, 400);
+      if (!_vaArea || _vaArea.length > 100) return jsonResponse({ error: 'area is required' }, 400);
+      var _vaG = await spendGuard(env, ctx, _vaSess.firmCode, 'validate-area');
+      if (!_vaG.ok) return _vaG.response;
+      var _vaCost = newCostAccum();
 
       var _vaProfile = await getLeadProfile(env, _vaSess.firmCode);
       var _vaSaved = await getMarketContext(env, _vaSess.firmCode);
@@ -13125,6 +13196,7 @@ export default {
       var _vaMaxKm = ((_vaProfile && _vaProfile.radiusKm) || 3) * 2;
 
       try {
+        recordPlacesCost(_vaCost, 1, 0);
         var _vaGeo = await placesTextSearch(env, _vaArea + (_vaCity ? ', ' + _vaCity : ''), 0, 0, 50000, 1);
         if (_vaGeo.length === 0) return jsonResponse({ valid: false, reason: 'not_found' });
         var _vaCoord = { lat: _vaGeo[0].lat, lng: _vaGeo[0].lng };
@@ -13135,6 +13207,7 @@ export default {
         /* Get 3 nearby suggestions */
         var _vaSugg = [];
         try {
+          recordPlacesCost(_vaCost, 1, 0);
           var _vaR = await placesTextSearch(env, 'neighbourhood ' + (_vaCity || ''), _vaCoord.lat, _vaCoord.lng, _vaMaxKm * 1000, 5);
           var _vaExisting = new Set((_vaProfile && _vaProfile.areas || []).map(function(a) { return a.toLowerCase(); }));
           _vaExisting.add(_vaArea.toLowerCase());
@@ -13143,6 +13216,8 @@ export default {
         return jsonResponse({ valid: true, coord: _vaCoord, suggestions: _vaSugg });
       } catch (e) {
         return jsonResponse({ valid: false, reason: 'error' });
+      } finally {
+        await flushCost(env, new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10) + ':lookup', _vaSess.firmCode, _vaCost);
       }
     }
 
@@ -13357,8 +13432,8 @@ export default {
       }
 
       /* Budget check */
-      var _lgBC = await budgetCheck(env, _lgDay, _lgSess.firmCode);
-      if (!_lgBC.ok) return jsonResponse({ ok: false, status: 'budget_exceeded' });
+      var _lgBC = await spendGuard(env, ctx, _lgSess.firmCode, 'leads-generate');
+      if (!_lgBC.ok) return _lgBC.reason === 'budget' ? jsonResponse({ ok: false, status: 'budget_exceeded' }) : _lgBC.response;
 
       /* Acquire lock */
       await kvPut(env, _lgLockKey, 'running', { expirationTtl: 300 });
@@ -13512,9 +13587,12 @@ export default {
       }
       _rdPrompt += '\n\nOutput ONLY the message text (2-3 sentences max, WhatsApp style). No quotes, no explanation.';
 
+      var _rdG = await spendGuard(env, ctx, _rdSess.firmCode, 'reply-draft');
+      if (_rdG.reason === 'billing') return _rdG.response;
       var _rdCost = newCostAccum();
       var _rdDraft = '';
-      try {
+      /* Over today's limit: use the ready-made reply below instead of AI */
+      if (_rdG.ok) try {
         var _rdR = await anthropicFetch(ANTHROPIC_ENDPOINT, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json', 'x-api-key': env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01' },
@@ -13797,7 +13875,7 @@ export default {
       /* Generate key searches if not already present */
       if (!_olProfile.keySearches || _olProfile.keySearches.length === 0) {
         var _olSaved = await getMarketContext(env, _olSess.firmCode);
-        if (_olSaved && _olSaved.context) {
+        if (_olSaved && _olSaved.context && (await spendGuard(env, ctx, _olSess.firmCode, 'key-searches', { free: true })).ok) {
           var _olCost = newCostAccum();
           try {
             _olProfile.keySearches = await generateKeySearches(env, _olSaved.context, _olSaved.city || '', _olCost);
@@ -13819,10 +13897,15 @@ export default {
 
       var _olsUrl = new URL(request.url);
       var _olsQuery = _olsUrl.searchParams.get('q') || '';
-      if (_olsQuery.length < 2) return jsonResponse({ error: 'Query too short' }, 400);
+      if (_olsQuery.length < 2 || _olsQuery.length > 200) return jsonResponse({ error: 'Type between 2 and 200 characters' }, 400);
+      var _olsG = await spendGuard(env, ctx, _olsSess.firmCode, 'listing-search');
+      if (!_olsG.ok) return _olsG.response;
+      var _olsCost = newCostAccum();
+      recordPlacesCost(_olsCost, 1, 0);
 
       /* Use the full Text Search Enterprise to get rating + type for display */
       try {
+        await flushCost(env, new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10) + ':lookup', _olsSess.firmCode, _olsCost);
         var _olsResults = await placesTextSearch(env, _olsQuery, 0, 0, 50000, 10);
         return jsonResponse({ results: _olsResults });
       } catch (e) {
@@ -13887,6 +13970,8 @@ export default {
       if (!_grcProfile.keySearches || _grcProfile.keySearches.length === 0) {
         return jsonResponse({ error: 'No key searches configured.' }, 400);
       }
+      var _grcG = await spendGuard(env, ctx, _grcSess.firmCode, 'rank-check');
+      if (!_grcG.ok) return _grcG.response;
 
       var _grcCost = newCostAccum();
       var _grcDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
@@ -14217,11 +14302,8 @@ export default {
       }
 
       /* Budget check */
-      var _gsBC = await budgetCheck(env, _gsDay, _gsSess.firmCode);
-      if (!_gsBC.ok) {
-        ctx.waitUntil(sendBudgetEmail(env, _gsDay, _gsSess.firmCode, _gsBC.firmSpent, _gsBC.cap));
-        return jsonResponse({ error: 'Daily budget reached. Try again tomorrow.' }, 402);
-      }
+      var _gsBC = await spendGuard(env, ctx, _gsSess.firmCode, 'group-search');
+      if (!_gsBC.ok) return _gsBC.response;
 
       var _gsCost = newCostAccum();
       try {
@@ -14410,7 +14492,7 @@ export default {
       const email = String(body.email || '').trim().toLowerCase();
       if (!user.recoveryEmail) {
         if (!email) return jsonResponse({ error: 'Add an email address to get the morning brief.' }, 400);
-        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return jsonResponse({ error: 'That email address does not look right.' }, 400);
+        if (!isValidEmail(email)) return jsonResponse({ error: 'That email address does not look right.' }, 400);
         var _beErr = await moveEmailIndex(env, session.firmCode, '', email);
         if (_beErr) return jsonResponse({ error: _beErr }, 409);
         user.recoveryEmail = email;
@@ -14557,6 +14639,9 @@ export default {
       var _plCached = await env.G7_KV.get(_plCacheKey, 'json');
       if (_plCached) return jsonResponse({ results: _plCached, cacheHit: true });
 
+      var _plG = await spendGuard(env, ctx, _plSess.firmCode, 'places-lookup', { free: true });
+      if (!_plG.ok) return _plG.response;
+      if (!_plG.active && !await reserveSpend(env, freePool(env), PLACES_TEXT_SEARCH_COST)) return jsonResponse({ error: 'lookup_limit', message: FREE_FULL_MSG, results: [] }, 429);
       var _plCost = newCostAccum();
       try {
         var _plResults = await placesTextSearch(env, _plSearch, 0, 0, 50000, 5);
@@ -14620,6 +14705,18 @@ export default {
       var _qaDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
       var _qaSignupDay = _qaDay + ':signup'; /* Separate cost bucket for signup */
       var _qaCost = newCostAccum();
+
+      /* One run at a time, a daily limit, and one shared daily total for all free sign-ups */
+      var _qaG = await spendGuard(env, ctx, _qaSess.firmCode, 'quick-analyse', { free: true });
+      if (!_qaG.ok) return _qaG.response;
+      if (!await takeLock(env, 'quick:' + _qaSess.firmCode, 300)) {
+        return jsonResponse({ error: 'in_progress', detail: 'Your analysis is already running. Please wait a minute.' }, 409);
+      }
+      var _qaPool = _qaIsPaid ? [] : freePool(env);
+      if (!await reserveSpend(env, _qaPool, FREE_RUN_EST_USD)) {
+        await dropLock(env, 'quick:' + _qaSess.firmCode);
+        return jsonResponse({ error: 'free_full', detail: FREE_FULL_MSG }, 503);
+      }
 
       /* Build a concise prompt for Sonnet */
       var _qaTypeStr = _qaBizType || (_qaPlaceTypes.length > 0 ? _qaPlaceTypes.join(', ') : 'local business');
@@ -14752,6 +14849,9 @@ export default {
           return jsonResponse({ error: 'service_busy', detail: 'Scout is busy right now. Please try again in a few minutes.' }, 503);
         }
         return jsonResponse({ error: 'quick_analyse_failed', detail: _qaErrMsg.slice(0, 300) }, 500);
+      } finally {
+        await settleSpend(env, _qaPool, FREE_RUN_EST_USD, _qaCost.usd);
+        await dropLock(env, 'quick:' + _qaSess.firmCode);
       }
     }
 
@@ -14765,6 +14865,17 @@ export default {
       /* Only for free-tier firms */
       var _flActive = await isBillingActive(env, _flSess.firmCode);
       if (_flActive) return jsonResponse({ paid: true });
+      /* Already done: just return it */
+      var _flHave = await env.G7_KV.get('scout:freelead:' + _flSess.firmCode, 'json');
+      if (_flHave) return jsonResponse(_flHave);
+      var _flG = await spendGuard(env, ctx, _flSess.firmCode, 'free-lead-run', { free: true });
+      if (!_flG.ok) return _flG.response;
+      if (!await takeLock(env, 'freelead:' + _flSess.firmCode, 300)) return jsonResponse({ error: 'in_progress' }, 409);
+      var _flPool = freePool(env);
+      if (!await reserveSpend(env, _flPool, FREE_RUN_EST_USD)) {
+        await dropLock(env, 'freelead:' + _flSess.firmCode);
+        return jsonResponse({ error: 'free_full', detail: FREE_FULL_MSG }, 503);
+      }
       var _flDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
       var _flCost = newCostAccum();
       try {
@@ -14774,6 +14885,9 @@ export default {
       } catch (e) {
         await flushCost(env, _flDay, _flSess.firmCode, _flCost);
         return jsonResponse({ error: 'free_lead_run_failed', detail: String(e.message || e).slice(0, 300) }, 500);
+      } finally {
+        await settleSpend(env, _flPool, FREE_RUN_EST_USD, _flCost.usd);
+        await dropLock(env, 'freelead:' + _flSess.firmCode);
       }
     }
 
@@ -14818,7 +14932,7 @@ export default {
 
       const newEmail = String(body.email || '').trim().toLowerCase();
       if (!newEmail) return jsonResponse({ error: 'Enter an email address.' }, 400);
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(newEmail)) return jsonResponse({ error: 'That email address does not look right.' }, 400);
+      if (!isValidEmail(newEmail)) return jsonResponse({ error: 'That email address does not look right.' }, 400);
 
       const oldEmail = user.recoveryEmail || '';
 
@@ -14980,6 +15094,8 @@ export default {
       const session = await validateSession(request, env);
       if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
       if (!env.DB) return jsonResponse({ error: 'no_db' }, 500);
+      var _rbG = await spendGuard(env, ctx, session.firmCode, 'regen-batch');
+      if (!_rbG.ok) return _rbG.response;
 
       var _rbUser = await env.G7_KV.get('auth:users:' + session.firmCode, 'json');
       var _rbLang = (_rbUser && _rbUser.messageLanguage) || 'Hinglish';
@@ -15025,10 +15141,14 @@ export default {
       }
       const user = await env.G7_KV.get('auth:users:' + session.firmCode, 'json') || {};
       const effectivePrefs = await resolveNewsPrefs(env, session.firmCode, user.newsPrefs);
-      /* Firm money backstop — serve cache when over cap. */
-      var _bc1 = await budgetCheck(env, today, session.firmCode);
+      /* Already built today: no cost, no count */
+      try {
+        var _nwCached = await assembleNews(env, session.firmCode, today, { city: saved.city || '', prefs: effectivePrefs, cacheOnly: true, industry: await resolveIndustryForFirm(env, session.firmCode) });
+        if (_nwCached) return jsonResponse(_nwCached);
+      } catch (e) {}
+      /* No plan, over the daily limit or over the $ cap: show what is stored. */
+      var _bc1 = await spendGuard(env, ctx, session.firmCode, 'news');
       if (!_bc1.ok) {
-        ctx.waitUntil(sendBudgetEmail(env, today, session.firmCode, _bc1.firmSpent, _bc1.cap));
         var ind1 = 'services_trade';
         try { ind1 = await resolveIndustryForFirm(env, session.firmCode); } catch(e){}
         var cached1 = await assembleNews(env, session.firmCode, today, { city: saved.city || '', prefs: effectivePrefs, cacheOnly: true, industry: ind1 });
@@ -15055,9 +15175,8 @@ export default {
       const saved = await getMarketContext(env, session.firmCode);
       if (!saved || !saved.context) return jsonResponse({ move: null });
       /* Firm money backstop */
-      var _bc2 = await budgetCheck(env, today, session.firmCode);
+      var _bc2 = await spendGuard(env, ctx, session.firmCode, 'move');
       if (!_bc2.ok) {
-        ctx.waitUntil(sendBudgetEmail(env, today, session.firmCode, _bc2.firmSpent, _bc2.cap));
         return jsonResponse({ move: null, budgetPaused: true });
       }
       var cost = newCostAccum();
@@ -15744,7 +15863,7 @@ export default {
       if (!_bsBiz || _bsBiz.length < 2) return jsonResponse({ error: 'Business name is required' }, 400);
       if (_bsBiz.length > 200) return jsonResponse({ error: 'Business name too long (max 200 characters)' }, 400);
       if (!_bsName || _bsName.length < 2) return jsonResponse({ error: 'Your name is required' }, 400);
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(_bsEmail)) return jsonResponse({ error: 'Enter a valid email address' }, 400);
+      if (!isValidEmail(_bsEmail)) return jsonResponse({ error: 'Enter a valid email address' }, 400);
       if (!/^[6-9]\d{9}$/.test(_bsPhone)) return jsonResponse({ error: 'Enter a valid 10-digit Indian mobile number' }, 400);
       if (_bsPwd.length < 8) return jsonResponse({ error: 'Password must be at least 8 characters' }, 400);
       if (_bsPlan !== 'monthly' && _bsPlan !== 'yearly') return jsonResponse({ error: 'plan must be monthly or yearly' }, 400);
@@ -15893,7 +16012,7 @@ export default {
       if (!_sfBiz || _sfBiz.length < 2) return jsonResponse({ error: 'Business name is required' }, 400);
       if (_sfBiz.length > 200) return jsonResponse({ error: 'Business name too long (max 200 characters)' }, 400);
       if (!_sfName || _sfName.length < 2) return jsonResponse({ error: 'Your name is required' }, 400);
-      if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(_sfEmail)) return jsonResponse({ error: 'Enter a valid email address' }, 400);
+      if (!isValidEmail(_sfEmail)) return jsonResponse({ error: 'Enter a valid email address' }, 400);
       if (!/^[6-9]\d{9}$/.test(_sfPhone)) return jsonResponse({ error: 'Enter a valid 10-digit Indian mobile number' }, 400);
       if (_sfPwd.length < 8) return jsonResponse({ error: 'Password must be at least 8 characters' }, 400);
 
@@ -15903,10 +16022,8 @@ export default {
 
       /* Rate limit: 20 per hour per IP */
       var _sfIp = request.headers.get('cf-connecting-ip') || 'unknown';
-      var _sfRlKey = 'rl:signup:' + _sfIp;
-      var _sfRlCount = parseInt((await env.G7_KV.get(_sfRlKey)) || '0', 10);
-      if (_sfRlCount >= 20) return jsonResponse({ error: 'Too many sign-ups from this address. Try again later.' }, 429);
-      await kvPut(env, _sfRlKey, String(_sfRlCount + 1), { expirationTtl: 3600 });
+      var _sfRlCount = env.DB ? await addCount(env, 'signup:ip:' + _sfIp, 1, 3600) : 0;
+      if (_sfRlCount > 20) return jsonResponse({ error: 'Too many sign-ups from this address. Try again later.' }, 429);
 
       /* Hash password, store pending record, then create firm directly */
       var _sfHash = await hashPassword(_sfPwd);
@@ -16448,7 +16565,7 @@ export default {
           for (var _rptCk of _rptCrePage.keys) {
             if (_rptCk.name.indexOf(':src:') !== -1) continue;
             var _rptCFirm = _rptCk.name.slice('scout:leadprofile:'.length);
-            if (!_rptCFirm || _rptCFirm.length < 3) continue;
+            if (!_rptCFirm || _rptCFirm.length < 3 || !await _isFirmActiveForEmail(env, _rptCFirm)) continue;
             if (_rptFirmsFilter && !_rptFirmsFilter.has(_rptCFirm)) continue;
             var _rptCCost = newCostAccum();
             var _rptCt0 = Date.now();
@@ -16476,7 +16593,7 @@ export default {
           for (var _rptRk of _rptRnkPage.keys) {
             if (_rptRk.name.indexOf(':src:') !== -1) continue;
             var _rptRFirm = _rptRk.name.slice('scout:leadprofile:'.length);
-            if (!_rptRFirm || _rptRFirm.length < 3) continue;
+            if (!_rptRFirm || _rptRFirm.length < 3 || !await _isFirmActiveForEmail(env, _rptRFirm)) continue;
             if (_rptFirmsFilter && !_rptFirmsFilter.has(_rptRFirm)) continue;
             var _rptRProfile = await env.G7_KV.get(_rptRk.name, 'json');
             if (!_rptRProfile || !_rptRProfile.ownPlaceId || !_rptRProfile.keySearches || _rptRProfile.keySearches.length === 0) {
@@ -16720,9 +16837,10 @@ export default {
       var _firmCities = {};
       let cursor0;
       do {
-        const pg = await env.G7_KV.list({ prefix: 'market:ctx:', cursor: cursor0 });
+        const pg = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: cursor0 });
         for (const k of pg.keys) {
-          var fc0 = k.name.slice('market:ctx:'.length);
+          var fc0 = k.name.slice('scout:leadprofile:'.length);
+          if (!fc0 || fc0.indexOf('src:') === 0) continue;
           var u0 = await env.G7_KV.get('auth:users:' + fc0, 'json') || {};
           if (u0.cronPaused || u0.isTest) continue;
           if (u0.deleted_at) continue;
@@ -16776,9 +16894,8 @@ export default {
       try { await flushCost(env, day, 'SHARED', cost); } catch (e) {}
     }
 
-    /* 3. Collect active firms — dev uses scout:leadprofile:, prod uses market:ctx: */
-    var _firmPrefix = (env.ENVIRONMENT === 'dev') ? 'scout:leadprofile:' : 'market:ctx:';
-    var _allFirms = await _collectActiveFirms(env, _firmPrefix);
+    /* 3. Collect active firms */
+    var _allFirms = await _collectActiveFirms(env);
 
     /* 4. Pipeline: queue or inline */
     if (env.CRON_QUEUE) {
@@ -17029,68 +17146,54 @@ export default {
 
       /* Local creators — every other day for B2C firms */
       var _creatorReport = [];
-      var creatorCursor;
-      do {
-        var creatorPage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: creatorCursor });
-        for (var _ck of creatorPage.keys) {
-          if (_ck.name.indexOf(':src:') !== -1) continue;
-          var _cFirm = _ck.name.slice('scout:leadprofile:'.length);
-          if (!_cFirm) continue;
-          var _ct0 = Date.now();
-          var _cCost = newCostAccum();
-          try {
-            var _cResult = await runCreatorsForFirm(env, _cFirm, day, _cCost);
-            await flushCost(env, day, _cFirm, _cCost);
-            _creatorReport.push({ firm: _cFirm, status: _cResult.status, found: _cResult.found || 0, ms: Date.now() - _ct0 });
-          } catch (e) {
-            await flushCost(env, day, _cFirm, _cCost);
-            _creatorReport.push({ firm: _cFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _ct0 });
-            try { await recordError(env, { source: 'worker', route: 'cron/creators', firmCode: _cFirm, kind: 'creator_search', message: String(e.message || e) }); } catch(e2) {}
-          }
+      for (var _cf of _allFirms) { /* active, paying, not deleted */
+        var _cFirm = _cf.firmCode;
+        var _ct0 = Date.now();
+        var _cCost = newCostAccum();
+        try {
+          if (!(await budgetCheck(env, day, _cFirm)).ok) { _creatorReport.push({ firm: _cFirm, status: 'budget' }); continue; }
+          var _cResult = await runCreatorsForFirm(env, _cFirm, day, _cCost);
+          _creatorReport.push({ firm: _cFirm, status: _cResult.status, found: _cResult.found || 0, ms: Date.now() - _ct0 });
+        } catch (e) {
+          _creatorReport.push({ firm: _cFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _ct0 });
+          try { await recordError(env, { source: 'worker', route: 'cron/creators', firmCode: _cFirm, kind: 'creator_search', message: String(e.message || e) }); } catch(e2) {}
         }
-        creatorCursor = creatorPage.list_complete ? undefined : creatorPage.cursor;
-      } while (creatorCursor);
+        await flushCost(env, day, _cFirm, _cCost);
+      }
       report.creators = _creatorReport;
 
       /* "How people find you on Google" — weekly on Monday */
       var _isMonday = ist.getDay() === 1;
       var _rankReport = [];
       if (_isMonday) {
-        var _rankSentKey = 'scout:rankcron:' + day;
-        var _rankSent = await env.G7_KV.get(_rankSentKey);
-        if (!_rankSent) {
-          await kvPut(env, _rankSentKey, '1', { expirationTtl: 2 * 86400 });
-          var _rankCursor;
-          do {
-            var _rankPage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: _rankCursor });
-            for (var _rk of _rankPage.keys) {
-              if (_rk.name.indexOf(':src:') !== -1) continue;
-              var _rFirm = _rk.name.slice('scout:leadprofile:'.length);
-              if (!_rFirm) continue;
-              var _rProfile = await env.G7_KV.get(_rk.name, 'json');
-              if (!_rProfile || !_rProfile.ownPlaceId || !_rProfile.keySearches || _rProfile.keySearches.length === 0) continue;
+        for (var _rf of _allFirms) { /* active, paying, not deleted */
+          var _rFirm = _rf.firmCode;
+          /* Marked done only after it worked. A failed firm gets one more try. */
+          var _rDoneKey = 'scout:rankcron:' + day + ':' + _rFirm;
+          if (await env.G7_KV.get(_rDoneKey)) continue;
+          var _rProfile = await getLeadProfile(env, _rFirm);
+          if (!_rProfile || !_rProfile.ownPlaceId || !_rProfile.keySearches || _rProfile.keySearches.length === 0) continue;
 
-              var _rCost = newCostAccum();
-              var _rt0 = Date.now();
-              try {
-                var _rResult = await runRankCheck(env, _rFirm, _rProfile, _rCost);
-                var _rLang = 'English';
-                try {
-                  var _rSt = await loadScoutState(env, _rFirm);
-                  if (_rSt) { var _rPr = _rSt.pick('scout_pending_result'); if (_rPr && _rPr.language) _rLang = _rPr.language; }
-                } catch (e) {}
-                await fetchOwnReviews(env, _rFirm, _rProfile, _rLang, _rCost, _rResult ? _rResult.ownDetails : null);
-                await runCompetitorSnapshot(env, _rFirm, _rProfile, _rResult.searchResults, _rCost);
-                await flushCost(env, day, _rFirm, _rCost);
-                _rankReport.push({ firm: _rFirm, status: 'ok', ms: Date.now() - _rt0 });
-              } catch (e) {
-                await flushCost(env, day, _rFirm, _rCost);
-                _rankReport.push({ firm: _rFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _rt0 });
-                try { await recordError(env, { source: 'worker', route: 'cron/rank', firmCode: _rFirm, kind: 'rank_check', message: String(e.message || e) }); } catch(e2) {}
-              }
-            }
-            _rankCursor = _rankPage.list_complete ? undefined : _rankPage.cursor;
-          } while (_rankCursor);
+          var _rCost = newCostAccum();
+          var _rt0 = Date.now();
+          try {
+            if (!(await budgetCheck(env, day, _rFirm)).ok) { _rankReport.push({ firm: _rFirm, status: 'budget' }); continue; }
+            if (await addCount(env, 'rankcron:' + day + ':' + _rFirm, 1, 172800) > 2) continue;
+            var _rResult = await runRankCheck(env, _rFirm, _rProfile, _rCost);
+            var _rLang = 'English';
+            try {
+              var _rSt = await loadScoutState(env, _rFirm);
+              if (_rSt) { var _rPr = _rSt.pick('scout_pending_result'); if (_rPr && _rPr.language) _rLang = _rPr.language; }
+            } catch (e) {}
+            await fetchOwnReviews(env, _rFirm, _rProfile, _rLang, _rCost, _rResult ? _rResult.ownDetails : null);
+            await runCompetitorSnapshot(env, _rFirm, _rProfile, _rResult.searchResults, _rCost);
+            await kvPut(env, _rDoneKey, '1', { expirationTtl: 2 * 86400 });
+            _rankReport.push({ firm: _rFirm, status: 'ok', ms: Date.now() - _rt0 });
+          } catch (e) {
+            _rankReport.push({ firm: _rFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _rt0 });
+            try { await recordError(env, { source: 'worker', route: 'cron/rank', firmCode: _rFirm, kind: 'rank_check', message: String(e.message || e) }); } catch(e2) {}
+          }
+          await flushCost(env, day, _rFirm, _rCost);
         }
       }
       report.rank = _rankReport;

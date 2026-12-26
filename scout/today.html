@@ -594,6 +594,10 @@ function regenBatchLoop(targetLang, textEl) {
       _regenActive = false;
       return;
     }
+    if (j.error) { /* daily limit or no plan: stop asking */
+      textEl.textContent = j.message || 'Could not update messages. Try again later.';
+      return;
+    }
     if (j.superseded) {
       textEl.textContent = 'Language changed — restarting\u2026';
       _regenActive = false;

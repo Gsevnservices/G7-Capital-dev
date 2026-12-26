@@ -832,7 +832,7 @@ async function grankInlineSearch() {
   var auth = { 'Authorization': 'Bearer ' + (localStorage.getItem('g7_session_token') || '') };
   try {
     var sr = await fetch(G7_WORKER_URL + '/scout/own-listing/search?q=' + encodeURIComponent(q), { headers: auth });
-    if (!sr.ok) { res.innerHTML = '<div style="font-size:11px;color:#c44">Search failed</div>'; return; }
+    if (!sr.ok) { var se = await sr.json().catch(function(){return {}}); res.innerHTML = '<div style="font-size:11px;color:#c44">' + escHtml(se.message || 'Search failed') + '</div>'; return; }
     var sd = await sr.json();
     if (!sd.results || sd.results.length === 0) { res.innerHTML = '<div style="font-size:11px;color:var(--grey2)">No results found</div>'; return; }
     var rh = '';
@@ -1062,7 +1062,7 @@ async function manualRankCheck() {
       await loadGoogleRank();
     } else {
       var d = await r.json().catch(function() { return {}; });
-      alert(d.error || 'Check failed');
+      alert(d.message || d.error || 'Check failed');
       if (btn) { btn.disabled = false; btn.textContent = 'Check now'; }
     }
   } catch (e) {

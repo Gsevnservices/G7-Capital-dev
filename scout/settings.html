@@ -441,7 +441,7 @@ async function renderFinder() {
         body: JSON.stringify({ area: name })
       });
       var vd = await vr.json();
-      if (!vd.valid) { msg.textContent = vd.reason === 'too_far' ? 'Too far (' + vd.distKm + 'km)' : 'Could not find that area'; addBtn.disabled = false; addBtn.textContent = 'Add'; return; }
+      if (!vd.valid) { msg.textContent = vd.reason === 'too_far' ? 'Too far (' + vd.distKm + 'km)' : (vd.message || 'Could not find that area'); addBtn.disabled = false; addBtn.textContent = 'Add'; return; }
       var newAreas = (_profile.areas || []).concat([name]);
       var sr = await fetch(SCOUT_WORKER + '/scout/lead-profile', {
         method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
@@ -536,7 +536,7 @@ function renderGoogle() {
         resultsEl.innerHTML = '<div style="font-size:11px;color:var(--grey2)">Searching...</div>';
         try {
           var sr = await fetch(SCOUT_WORKER + '/scout/own-listing/search?q=' + encodeURIComponent(q), { headers: _auth });
-          if (!sr.ok) { resultsEl.innerHTML = '<div style="font-size:11px;color:#c44">Search failed</div>'; return; }
+          if (!sr.ok) { var se = await sr.json().catch(function(){return {}}); resultsEl.innerHTML = '<div style="font-size:11px;color:#c44">' + escHtml(se.message || 'Search failed') + '</div>'; return; }
           var sd = await sr.json();
           if (!sd.results || sd.results.length === 0) { resultsEl.innerHTML = '<div style="font-size:11px;color:var(--grey2)">No results</div>'; return; }
           resultsEl.innerHTML = sd.results.map(function(p) {

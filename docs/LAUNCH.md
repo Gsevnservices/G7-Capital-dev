@@ -102,6 +102,9 @@ Already in `wrangler.toml` top-level `[vars]`:
 **Not set (intentional):** `ENVIRONMENT` is undefined in prod. This gates dev-only routes (they return 403/404 when `ENVIRONMENT !== 'dev'`).
 
 **Defaults in code (not in wrangler.toml):**
+- `FREE_SIGNUP_CAP_USD` defaults to `$5` a day for everything firms without a plan cost us, added together. When it is used up, new free sign-ups still work but the free analysis says "full for today".
+- `WORKSPACE_CAP_FIRM_USD` (default `$5`) and `WORKSPACE_CAP_TOTAL_USD` (default `$20`): daily limits for G7 Workspace (Alex) calls. Only accounts with `product: "alex"` can call `/api/message`. Older accounts without that field are refused until it is set.
+- All these limits, and the daily limits on every paid route, are counted in D1. Without the D1 database those routes refuse to spend, so section 1 must come first.
 - `COST_CAP_SHARED` defaults to `$0.30` — covers shared news feed generation (industry + category feeds, generated once per industry/city per day, cached in KV). Charged to the `SHARED` cost bucket.
 
 ## 5. Prod Cloudflare Queues

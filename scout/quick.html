@@ -370,7 +370,7 @@ async function searchPlaces() {
       resultsDiv.innerHTML = '';
       resultsDiv.style.display = 'none';
       showManualMode();
-      showStep1Err('Search limit reached. Enter your business type below.');
+      showStep1Err(d.message || 'Search limit reached. Enter your business type below.');
       btn.disabled = false; btn.textContent = 'Search on Google Maps';
       return;
     }
@@ -535,7 +535,7 @@ async function submitQuick() {
       if (d.error === 'analysis_failed') {
         showStatus('Something went wrong, please try again.', 'error');
       } else {
-        showStatus(d.detail || d.error || 'Something went wrong', 'error');
+        showStatus(d.detail || d.message || d.error || 'Something went wrong', 'error');
       }
       return;
     }
