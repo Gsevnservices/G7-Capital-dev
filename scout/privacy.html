@@ -52,7 +52,7 @@ footer{border-top:1px solid var(--border2);padding:32px;text-align:center}
 
 <div class="policy">
   <h1>Privacy Policy</h1>
-  <div class="updated">Last updated: October 2026</div>
+  <div class="updated">Last updated: 26 December 2026</div>
 
   <h2>1. What We Collect</h2>
   <p>When you use Scout, we collect:</p>
@@ -71,10 +71,13 @@ footer{border-top:1px solid var(--border2);padding:32px;text-align:center}
   </ul>
 
   <h2>3. Where Your Data Is Stored</h2>
-  <p>Your data is processed and stored using:</p>
+  <p>We store your data with Cloudflare. We share only what each of these companies needs to do its part:</p>
   <ul>
-    <li><strong>Cloudflare</strong> — for hosting, caching, and edge computing</li>
-    <li><strong>Anthropic (Claude AI)</strong> — for AI-powered analysis and recommendations</li>
+    <li><strong>Cloudflare</strong> — hosting and data storage</li>
+    <li><strong>Google (Places)</strong> — finding businesses near you. We send search words, your area, and your business listing</li>
+    <li><strong>Anthropic (AI)</strong> — writing your analysis, recommendations, and messages from the business details you enter</li>
+    <li><strong>Razorpay (payments)</strong> — taking payments and making refunds. We do not see or store your card details</li>
+    <li><strong>Resend (email)</strong> — sending Scout's emails to your email address</li>
   </ul>
   <p>Data may be transferred to servers outside India for processing. We use providers with strong security and privacy practices.</p>
 
@@ -82,10 +85,10 @@ footer{border-top:1px solid var(--border2);padding:32px;text-align:center}
   <p>We do not sell, rent, or trade your personal or business data to any third party. Your data is used only to deliver and improve Scout.</p>
 
   <h2>5. Data Retention</h2>
-  <p>We retain your data for as long as your account is active. After cancellation, data is retained for up to 90 days to allow for reactivation, then permanently deleted.</p>
+  <p>We keep your data until you ask us to delete it. We delete your data when you ask, by emailing <a class="contact-email"></a>.</p>
 
   <h2>6. Deletion</h2>
-  <p>You can request deletion of all your data at any time by emailing us. We will process deletion requests within 7 working days.</p>
+  <p>You can ask us to delete all your data at any time by emailing <a class="contact-email"></a>. We will process deletion requests within 7 working days.</p>
 
   <h2>7. DPDP Act 2023</h2>
   <p>We comply with India's Digital Personal Data Protection Act, 2023 (DPDP Act). You have the right to access, correct, and erase your personal data. To exercise these rights, contact us at the email below.</p>
@@ -117,6 +120,7 @@ footer{border-top:1px solid var(--border2);padding:32px;text-align:center}
   var e = SCOUT_SITE.email || 'gsevnservices@gmail.com';
   var el = document.getElementById('contactEmail');
   if (el) { el.href = 'mailto:' + e; el.textContent = e; }
+  document.querySelectorAll('.contact-email').forEach(function(a) { a.href = 'mailto:' + e; a.textContent = e; });
   var fc = document.getElementById('footCopy');
   if (fc) fc.textContent = '\u00A9 2026 ' + (SCOUT_SITE.legalName || 'G7 Capital');
 })();

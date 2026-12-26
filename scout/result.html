@@ -9,7 +9,7 @@
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/scout-master-v1.js?v=20"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=56"></script>
+<script src="../assets/scout.js?v=57"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23E0922F'>G</text></svg>">
 <style>
@@ -1547,6 +1547,8 @@ window.addEventListener('DOMContentLoaded', async function() {
   try {
     parseAndRender(scoutRaw, businessData);
   } finally {
+    /* Quick setup has no written plan yet: say what there is instead of "couldn't load" */
+    if (pending.type === 'quick' || businessData.quickPath) renderQuickTabs();
     /* Clear any tab panel that still shows a spinner — write an empty string
        so the panel is blank rather than spinning forever. Only clears panels
        that parseAndRender did not already write to. */
@@ -1638,15 +1640,16 @@ window.addEventListener('DOMContentLoaded', async function() {
     /* Free user — trigger free lead run, then show preview */
     var _tok = localStorage.getItem('g7_session_token') || '';
     try {
-      await fetch(SCOUT_WORKER + '/scout/free-lead-run', {
+      var _runR = await fetch(SCOUT_WORKER + '/scout/free-lead-run', {
         method: 'POST', headers: { 'Authorization': 'Bearer ' + _tok }
       });
+      var _runD = await _runR.json().catch(function() { return {}; });
       var _prevR = await fetch(SCOUT_WORKER + '/scout/free-preview', {
         headers: { 'Authorization': 'Bearer ' + _tok }
       });
       var _prevD = await _prevR.json();
       if (_prevD.paid) { /* upgraded between calls — show paid view */ }
-      else if (_prevD.noPreview || _prevD.error) { showFreeUnlockOnAllTabs(0); }
+      else if (_prevD.noPreview || _prevD.error) { showFreeUnlockOnAllTabs(0, !!(_runD && _runD.retry)); }
       else { showFreePreview(_prevD); }
     } catch (_) { showFreeUnlockOnAllTabs(0); }
   } else {
@@ -1698,6 +1701,42 @@ window.addEventListener('DOMContentLoaded', async function() {
   document.body.style.visibility = 'visible';
   initCursor();
 });
+
+/* ═══════════════════════════════════════════
+   TABS AFTER QUICK SETUP
+   Quick setup finds customer groups and starts the daily leads, but does not
+   write the full plan. Fills only tabs that nothing else has filled.
+═══════════════════════════════════════════ */
+function renderQuickTabs() {
+  function fill(id, html) {
+    var el = document.getElementById(id);
+    if (el && el.querySelector('.result-loading')) el.innerHTML = '<div style="padding:24px 0;font-size:13px;color:var(--grey1);line-height:1.9;max-width:560px">' + html + '</div>';
+  }
+  function head(t) { return '<div style="font-family:\'Cormorant Garamond\',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px">' + t + '</div>'; }
+  function link(href, t) { return '<a href="' + href + '" style="color:var(--amber);text-decoration:none;border-bottom:1px solid rgba(224,146,47,0.4)">' + t + '</a>'; }
+  var full = '<div style="margin-top:20px"><button onclick="rerunAnalysis()" style="background:var(--amber);color:#080808;border:none;padding:14px 24px;font-family:\'Tenor Sans\',sans-serif;font-size:11px;letter-spacing:.12em;text-transform:uppercase;cursor:pointer;min-height:44px">Write my full plan</button></div>';
+  fill('tab3Content', head('Your leads are on Today') + 'Scout looks for new businesses every morning. Open ' + link('today.html', 'Today') + ', send the messages, and mark who replies.' + full);
+  fill('tab1Content', head('Who Scout is looking for') + '<div id="quickGroups">Loading your customer groups\u2026</div>' + full);
+  fill('wacContent', head('WhatsApp calendar') + 'A month of ready messages comes with your full plan.' + full);
+  fill('tab4Content', head('My customers') + 'Everyone you message is saved on the ' + link('pipeline.html', 'Customers page') + '. Referral and win-back messages come with your full plan.' + full);
+  fill('tab5Content', head('What\u2019s next') +
+    '<div>1. Message today\u2019s leads on ' + link('today.html', 'Today') + '.</div>' +
+    '<div>2. Mark replies and new customers on the ' + link('pipeline.html', 'Customers page') + '. Scout learns from them.</div>' +
+    '<div>3. Check your areas and email time in ' + link('settings.html', 'Settings') + '.</div>' +
+    '<div>4. Write your full plan for week-by-week steps and a 90-day view.</div>' + full);
+  var box = document.getElementById('quickGroups');
+  if (!box) return;
+  fetch(SCOUT_WORKER + '/scout/lead-profile', { headers: { 'Authorization': 'Bearer ' + (localStorage.getItem('g7_session_token') || '') } })
+    .then(function(r) { return r.json(); }).then(function(d) {
+      var groups = ((d.profile && d.profile.groups) || []).filter(function(g) { return g.enabled !== false; });
+      if (groups.length === 0) { box.textContent = 'Your customer groups appear here once Scout has set them up.'; return; }
+      box.innerHTML = groups.map(function(g) {
+        return '<div style="margin-bottom:12px"><div style="color:var(--white)">' + escHtml(g.name) + '</div>' + (g.why || g.pitch ? '<div>' + escHtml(g.why || g.pitch) + '</div>' : '') + '</div>';
+      }).join('');
+      /* The check-in page labels its boxes with these names */
+      localStorage.setItem(scoutKey('scout_icp_names'), JSON.stringify(groups.slice(0, 3).map(function(g) { return g.name; })));
+    }).catch(function() { box.textContent = 'Could not load your customer groups. Refresh to try again.'; });
+}
 
 /* ═══════════════════════════════════════════
    PARSE SCOUT OUTPUT INTO 5 TAB SECTIONS
@@ -1870,7 +1909,8 @@ function projectionLine(avg, economics) {
 ═══════════════════════════════════════════ */
 
 /* Fallback for free users when no preview data — hide paid elements, show unlock */
-function showFreeUnlockOnAllTabs(n) {
+/* canRetry: Google Maps was down, so offer another free try */
+function showFreeUnlockOnAllTabs(n, canRetry) {
   /* Hide paid-only elements */
   var metricCards = document.querySelector('.metric-cards');
   if (metricCards) metricCards.style.display = 'none';
@@ -1896,10 +1936,12 @@ function showFreeUnlockOnAllTabs(n) {
   oppPanel.innerHTML =
     '<div class="free-hero">' +
     '<div class="free-headline">Your analysis is ready.</div>' +
+    (canRetry ? '<div class="free-unlock-note" id="previewRetry" style="margin:0 0 20px">Google Maps did not answer just now, so your free preview is not ready yet.<br>' +
+      '<button onclick="location.reload()" class="free-unlock-btn" style="border:none;cursor:pointer;margin-top:12px">Try again</button></div>' : '') +
     '<div class="free-unlock-cta">' +
       '<div class="free-unlock-title">Unlock your leads</div>' +
       '<div class="free-unlock-price">\u20b93,000/month</div>' +
-      '<div class="free-unlock-guarantee">Fully refundable within 7 days</div>' +
+      '<div class="free-unlock-guarantee">First payment fully refundable within 7 days</div>' +
       '<a href="pricing.html" class="free-unlock-btn">Unlock \u2014 \u20b93,000/month</a>' +
       '<div class="free-unlock-note">Your first 5 leads arrive tomorrow morning.</div>' +
     '</div>' +
@@ -2016,7 +2058,7 @@ function showFreePreview(preview) {
   html += '<div class="free-unlock-cta">';
   html += '<div class="free-unlock-title">Unlock all ' + n + ' businesses</div>';
   html += '<div class="free-unlock-price">\u20b93,000/month</div>';
-  html += '<div class="free-unlock-guarantee">Fully refundable within 7 days</div>';
+  html += '<div class="free-unlock-guarantee">First payment fully refundable within 7 days</div>';
   html += '<a href="pricing.html" class="free-unlock-btn">Unlock \u2014 \u20b93,000/month</a>';
   html += '<div class="free-unlock-note">Your first 5 leads arrive tomorrow morning.</div>';
   html += '</div>';
@@ -4522,11 +4564,7 @@ window.addEventListener('afterprint', function() {
 /* ═══════════════════════════════════════════
    LOGOUT
 ═══════════════════════════════════════════ */
-function handleLogout() {
-    scoutClearLocalState();
-    ['g7_session_token','g7_session_firm','g7_session_name'].forEach(function(k){ localStorage.removeItem(k); });
-    window.location.href = 'landing.html';
-  }
+function handleLogout() { scoutSignOut(); } /* in scout.js: also ends the session on the server */
 
 /* ═══════════════════════════════════════════
    RE-RUN ANALYSIS

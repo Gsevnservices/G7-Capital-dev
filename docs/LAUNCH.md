@@ -144,7 +144,7 @@ max_concurrency = 10
 The cron handler (`scheduled()`) enqueues one message per firm per step:
 - **prepare** jobs: news + Scout's Move + leads, in 4 pre-email slots (06:00–07:30 for 08:00 email)
 - **send** jobs: load prep data, send morning email, send news email
-- **weekly** jobs: weekly digest email
+- **weekly** jobs: weekly email, Mondays only, at the firm's chosen email time
 - **catchup** jobs: any firm past its email time with no morning email sent
 
 The queue consumer (`queue()`) processes one firm per message. Idempotency:
@@ -369,7 +369,9 @@ Set in Razorpay Dashboard → Settings → Webhooks:
 ```
 https://g7-proxy.gsevnservices.workers.dev/billing/webhook
 ```
-Events to subscribe: `subscription.activated`, `subscription.charged`, `subscription.pending`, `subscription.halted`, `subscription.cancelled`, `payment.captured`, `payment.failed`, `refund.processed`.
+Events to subscribe: `subscription.activated`, `subscription.charged`, `subscription.pending`, `subscription.halted`, `subscription.cancelled`, `payment.captured`, `payment.failed`, `refund.processed`, `payment.dispute.created`, `payment.dispute.under_review`, `payment.dispute.action_required`, `payment.dispute.won`, `payment.dispute.lost`, `payment.dispute.closed`.
+
+The `payment.dispute.*` events email the admin about a chargeback, with the date to answer by. If they are not ticked in Razorpay, no email comes.
 
 ### Live payment + refund
 
@@ -400,7 +402,7 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 
 Dev's daily jobs were switched off on 26 Dec 2026 to stop all spending: the cron list for dev in `wrangler.toml` is empty, and all 324 dev accounts are set to `cronPaused: true`.
 
-**The pause flag alone does not stop dev's daily jobs.** The code that prepares and sends the morning email does not check it. What stops them is the empty cron list. So unpausing is for tidiness, and turning cron on starts jobs for every active firm, paused or not.
+**A paused firm gets nothing.** While `cronPaused` is `true`, a firm gets no leads, no Scout emails and no paid AI or Google calls, from the daily jobs or from the site. (Payment receipts and password emails still go out.) So turning cron on is not enough: also un-pause each firm you want to work with, as in step 3. This also applies when you test by hand on the dev site.
 
 1. Check that Anthropic has credits, and soft-delete test firms you no longer need, so they don't cost money.
 2. In `wrangler.toml`, under `[env.dev.triggers]`, change `crons = []` to:
@@ -562,4 +564,4 @@ Free plan: 100 emails/day, 3,000/month. For N paying firms:
 
 7. **KV Free vs Paid tier.** Even on Workers Paid, KV may still be on the Free tier (1,000 writes/day, resets midnight UTC). The Workers Paid plan includes 1M KV writes/month only if the account's billing plan covers KV. Verify via Cloudflare dashboard → Workers & Pages → Plan → check "KV" shows paid tier. The 15 Dec 2026 test hit the 1,000/day limit after ~60 firm creation+analysis cycles. Production at steady state uses ~6 KV writes/firm/day (after migration 0012), so 100 firms = 600 writes/day — fits the free tier. But test/development cycles burn through it fast.
 
-8. **Queue DLQ monitoring.** Messages that fail 3 times land in `g7-cron-prod-dlq`. Monitor this queue periodically. A message in the DLQ means a firm missed its morning pipeline. `/admin/cron/simulate` is dev-only and can't re-trigger it on prod; use `/admin/run-morning` (one firm at a time; the morning email only sends 06:00–11:00 IST).
+8. **Queue DLQ monitoring.** Messages that fail 3 times land in `g7-cron-prod-dlq`. The worker reads this queue itself and lists each lost job at the top of the next day's admin error email (`Scout errors — date`, needs `ADMIN_EMAIL`). A message in the DLQ means a firm missed its morning pipeline. `/admin/cron/simulate` is dev-only and can't re-trigger it on prod; use `/admin/run-morning` (one firm at a time; the morning email only sends 06:00–11:00 IST, or up to an hour after a later chosen time).

@@ -9,7 +9,7 @@
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/scout-master-v1.js?v=20"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=56"></script>
+<script src="../assets/scout.js?v=57"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -870,7 +870,7 @@ window.addEventListener('DOMContentLoaded', async function() {
       '<div style="font-family:\'Cormorant Garamond\',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px">Unlock your full plan</div>' +
       '<div style="font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:24px">Your Scout dashboard shows leads, pipeline, and business health — all in one place.</div>' +
       '<a href="pricing.html" style="display:inline-block;background:var(--gold,#C9A84C);color:#080808;font-family:\'Tenor Sans\',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px 32px;text-decoration:none">Unlock Scout \u2014 \u20b93,000/month</a>' +
-      '<div style="font-size:11px;color:var(--grey2,#5A5855);margin-top:16px">Fully refundable within 7 days.</div>';
+      '<div style="font-size:11px;color:var(--grey2,#5A5855);margin-top:16px">First payment fully refundable within 7 days.</div>';
     document.querySelector('.container') ? document.querySelector('.container').prepend(_unlockWrap) : document.body.appendChild(_unlockWrap);
     document.body.style.visibility = 'visible';
     return;
@@ -991,9 +991,9 @@ window.addEventListener('DOMContentLoaded', async function() {
       if (_pr.ok) {
         var _pj = await _pr.json();
         var chip = document.getElementById('navPlanChip');
-        if (chip && _pj.plan !== 'paid') chip.style.display = '';
+        if (chip && _pj.plan !== 'active') chip.style.display = '';
         /* Show Ask Scout unlock card for free/no-plan users */
-        if (_pj.plan !== 'paid') {
+        if (_pj.plan !== 'active') {
           var _uc = document.getElementById('askUnlockCard');
           if (_uc) _uc.style.display = '';
         }
@@ -1012,11 +1012,15 @@ window.addEventListener('DOMContentLoaded', async function() {
 
   var weekNum = parseInt(localStorage.getItem(scoutKey('scout_week_number')) || '0', 10);
 
+  /* Quick setup saves an analysis but no week number: that business is set up too */
+  var _isSetUp = false;
+  try { _isSetUp = !!(JSON.parse(localStorage.getItem(scoutKey('scout_pending_result')) || '{}').scoutOutput); } catch (e) {}
+
   /* Decide which state to show */
-  if (history.length === 0 || weekNum === 0) {
-    showWelcome();
+  if (_isSetUp || (history.length > 0 && weekNum > 0)) {
+    showDashboard(history, weekNum || 1, firmName);
   } else {
-    showDashboard(history, weekNum, firmName);
+    showWelcome();
   }
 
   initCursor();
@@ -1165,11 +1169,7 @@ function formatDate(iso) {
 /* ═══════════════════════════════════════════
    LOGOUT
 ═══════════════════════════════════════════ */
-function handleLogout() {
-    scoutClearLocalState();
-    ['g7_session_token','g7_session_firm','g7_session_name'].forEach(function(k){ localStorage.removeItem(k); });
-    window.location.href = 'landing.html';
-  }
+function handleLogout() { scoutSignOut(); } /* in scout.js: also ends the session on the server */
 
 /* ═══════════════════════════════════════════
    SETUP RESUME BANNER
