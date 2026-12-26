@@ -52,6 +52,13 @@ max_batch_size = 1
 max_batch_timeout = 0
 max_concurrency = 10
 
+# Jobs that failed every retry: logged for the admin's daily error email
+[[queues.consumers]]
+queue = "g7-cron-prod-dlq"
+max_retries = 10
+max_batch_size = 10
+max_batch_timeout = 5
+
 [vars]
 WORKER_URL = "https://g7-proxy.gsevnservices.workers.dev"
 SITE_URL = "https://gsevnservices.in"
@@ -117,3 +124,10 @@ dead_letter_queue = "g7-cron-dev-dlq"
 max_batch_size = 1
 max_batch_timeout = 0
 max_concurrency = 10
+
+# Jobs that failed every retry: logged for the admin's daily error email
+[[env.dev.queues.consumers]]
+queue = "g7-cron-dev-dlq"
+max_retries = 10
+max_batch_size = 10
+max_batch_timeout = 5

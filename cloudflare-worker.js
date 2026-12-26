@@ -669,6 +669,10 @@ async function spendGuard(env, ctx, firmCode, name, opts) {
   var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
   var limit = SPEND_LIMITS[name];
   try {
+    if (await isFirmPaused(env, firmCode)) {
+      var pausedMsg = 'Your account is paused. Please contact support to switch it back on.';
+      return { ok: false, reason: 'paused', response: jsonResponse({ error: 'paused', message: pausedMsg, detail: pausedMsg }, 403) };
+    }
     var active = await isBillingActive(env, firmCode);
     if (!active && !opts.free) {
       return { ok: false, reason: 'billing', response: limitResponse(name, 'none', 0, 0, 'day', 'Start your plan to use this.', 'billing') };
@@ -1291,6 +1295,27 @@ async function cancelRazorpaySubscription(env, subId, atPeriodEnd) {
   return { ok: false, error: (r.body.error && r.body.error.description) || 'HTTP ' + r.status };
 }
 
+/* Is this firm on a yearly plan that has not ended yet? */
+async function yearlyRunning(env, firmCode, bill) {
+  return !!bill && bill.plan === 'yearly' && !!bill.current_period_end && await isBillingActive(env, firmCode);
+}
+
+/* The 7-day full refund is once per account and covers the first payment only.
+   Returns { ok, until } or { ok: false, error }. */
+async function refundCheck(env, firmCode, bill) {
+  if (!bill) return { ok: false, error: 'No billing record' };
+  if (bill.refunded_at) return { ok: false, error: 'Already refunded' };
+  if (!bill.first_paid_at) return { ok: false, error: 'No payment on record' };
+  var once = 'The 7-day refund is once per account and covers only your first payment.';
+  var rows = (await env.DB.prepare("SELECT payment_id, created_at FROM billing_payments WHERE firm_code = ? AND applied = 1 ORDER BY created_at, rowid").bind(firmCode).all()).results || [];
+  if (bill.razorpay_refund_id) return { ok: false, error: once };
+  /* Some older firms have no payment ID saved: then a single payment is the first one */
+  if (rows.length && (bill.razorpay_payment_id ? rows[0].payment_id !== bill.razorpay_payment_id : rows.length > 1)) return { ok: false, error: once };
+  var paidAt = rows.length ? new Date(rows[0].created_at.replace(' ', 'T') + 'Z').getTime() : new Date(bill.first_paid_at).getTime();
+  if (Date.now() - paidAt > 7 * 86400000) return { ok: false, error: 'Refund window (7 days) has passed' };
+  return { ok: true, until: new Date(paidAt + 7 * 86400000).toISOString() };
+}
+
 /* Switch a firm on for a payment we have checked.
    p: { plan, paymentId, subscriptionId, orderId, amount, periodEnd }
    Each payment works once. Returns { ok, already? } or { error, status }. */
@@ -1310,6 +1335,12 @@ async function activateFirm(env, ctx, firmCode, p) {
       }
       return { error: 'This payment was already used', status: 409 };
     }
+  }
+  /* A monthly payment must never cut a paid year short: stop it and have it refunded */
+  if (p.plan === 'monthly' && await yearlyRunning(env, firmCode, before)) {
+    if (p.subscriptionId) await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: firmCode, subscriptionId: p.subscriptionId });
+    await alertBillingProblem(env, ctx, 'yearly_' + p.paymentId, firmCode, 'Firm ' + firmCode + ' is on the yearly plan but also paid for a monthly plan (payment ' + p.paymentId + '). The yearly plan was kept and the monthly subscription is being cancelled. Please refund that payment.');
+    return { error: 'You are already on the yearly plan, so it was kept. We will refund this monthly payment.', status: 409 };
   }
   var wasActive = await isBillingActive(env, firmCode);
   var fields = {
@@ -1343,7 +1374,7 @@ async function activateFirm(env, ctx, firmCode, p) {
     var first = await env.DB.prepare("INSERT OR IGNORE INTO email_log (firm_code, day, kind, resend_id) VALUES (?, ?, ?, '')").bind(firmCode, today, 'paid_' + p.plan).run();
     if (first.meta.changes) {
       var state = await env.G7_KV.get('firms:' + firmCode + ':scout_state', 'json');
-      var mail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: p.plan, isQuickPath: state && state.businessData && state.businessData.quickPath });
+      var mail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: p.plan, firstPayment: !!(await refundCheck(env, firmCode, await getBilling(env, firmCode))).ok, isQuickPath: state && state.businessData && state.businessData.quickPath });
       ctx.waitUntil(sendEmail(env, user.recoveryEmail, mail.subject, mail.text, mail.html, {}, { fromName: 'Scout by G7', firmCode: firmCode }));
     }
   }
@@ -1410,6 +1441,20 @@ async function handleRazorpayEvent(env, ctx, type, event) {
     });
     if (act.error) return { firm: firm, skipped: act.error };
     return { firm: firm };
+  }
+
+  /* ── Chargeback or dispute ── there is a deadline to answer, so a person must look */
+  if (type.indexOf('payment.dispute.') === 0) {
+    var dis = (pl.dispute && pl.dispute.entity) || {};
+    var disPay = String(dis.payment_id || (pay && pay.id) || '');
+    var disRow = await env.DB.prepare("SELECT firm_code FROM billing_payments WHERE payment_id = ?").bind(disPay).first() ||
+      await env.DB.prepare("SELECT firm_code FROM billing WHERE razorpay_payment_id = ?").bind(disPay).first();
+    var disFirm = (disRow && disRow.firm_code) || '';
+    await alertBillingProblem(env, ctx, 'dispute_' + (dis.id || disPay) + '_' + type, disFirm,
+      'Payment dispute (' + type.slice(16).replace(/_/g, ' ') + '): firm ' + (disFirm || 'unknown') + ', payment ' + (disPay || 'unknown') + ', dispute ' + (dis.id || 'unknown') +
+      ', Rs ' + ((dis.amount || 0) / 100) + (dis.reason_code ? ', reason ' + dis.reason_code : '') +
+      (dis.respond_by ? '. Answer before ' + new Date(dis.respond_by * 1000 + 5.5 * 3600000).toISOString().slice(0, 16).replace('T', ' ') + ' IST' : '') + '. Open Razorpay Dashboard, Disputes.');
+    return { firm: disFirm };
   }
 
   /* ── Refund ── only the payment the plan rests on, and only a full refund */
@@ -1703,11 +1748,17 @@ async function isBillingActive(env, firmCode) {
   return false;
 }
 
+/* Has the admin paused this firm? Paused = no leads, no Scout emails, no spending. */
+async function isFirmPaused(env, firmCode) {
+  var u = await env.G7_KV.get('auth:users:' + firmCode, 'json');
+  return !!(u && u.cronPaused);
+}
+
 /* Quick check: is firm eligible for emails/spend? */
 async function _isFirmActiveForEmail(env, firmCode) {
   try {
     var u = await env.G7_KV.get('auth:users:' + firmCode, 'json');
-    if (u && u.deleted_at) return false;
+    if (u && (u.deleted_at || u.cronPaused)) return false;
   } catch (e) {}
   return isBillingActive(env, firmCode);
 }
@@ -3193,12 +3244,12 @@ function buildFreeNudgeEmail(opts) {
     htmlParts: [
       emailRow(bodyLine),
       emailRow('Your first match is a <strong>' + gName + '</strong> — name, number, and a ready message are waiting for you.'),
-      emailGreyRow('Unlock all of them: ₹3,000/month. Full refund within 7 days.')
+      emailGreyRow('Unlock all of them: ₹3,000/month. First payment fully refundable within 7 days.')
     ],
     textParts: [
       (n >= 5 ? 'Scout found ' + n + ' businesses near you that could become your customers.' : 'Scout found ' + n + ' strong matches near you.') +
       '\n\nYour first match is a ' + (opts.groupName || 'business') + ' — name, number, and a ready message are waiting for you.' +
-      '\n\nUnlock all of them: ₹3,000/month. Full refund within 7 days.'
+      '\n\nUnlock all of them: ₹3,000/month. First payment fully refundable within 7 days.'
     ],
     mainButton: { url: siteUrl + '/scout/pricing.html', label: 'Unlock All ' + n + ' Businesses' },
     footerLine: 'Your leads are waiting.'
@@ -3210,27 +3261,30 @@ function tapWord(n) { return n === 1 ? '1 tap' : n + ' taps'; }
 
 /* Build the payment-received email. Used by both /billing/webhook and
    /admin/billing/activate. Returns { subject, html, text, isQuick }.
-   opts: { siteUrl, plan, isQuickPath } */
+   opts: { siteUrl, plan, firstPayment, isQuickPath } */
 function buildPaymentEmail(opts) {
   var siteUrl = (opts.siteUrl || 'https://gsevnservices.in').replace(/\/$/, '');
   var price = opts.plan === 'yearly' ? '₹28,800/year' : '₹3,000/month';
   var isQuick = !!opts.isQuickPath;
+  var refundLine = opts.firstPayment
+    ? 'Your first payment is fully refundable within 7 days, once per account.'
+    : 'The 7-day refund covers only an account\u2019s first payment, so this payment is not refundable.';
   var hp, tp, btn;
   if (isQuick) {
     hp = [
       emailRow('Your <strong>' + price + '</strong> plan is now active.'),
       emailRow('Finish your setup (about 3 minutes) so Scout can build your full plan — better leads, smarter emails, and a complete strategy.'),
-      emailGreyRow('Fully refundable within 7 days of your first payment.')
+      emailGreyRow(refundLine)
     ];
-    tp = ['Your ' + price + ' plan is now active.\n\nFinish your setup (about 3 minutes) so Scout can build your full plan — better leads, smarter emails, and a complete strategy.\n\nFully refundable within 7 days of your first payment.'];
+    tp = ['Your ' + price + ' plan is now active.\n\nFinish your setup (about 3 minutes) so Scout can build your full plan — better leads, smarter emails, and a complete strategy.\n\n' + refundLine];
     btn = { url: siteUrl + '/scout/onboard.html', label: 'Finish your setup' };
   } else {
     hp = [
       emailRow('Your <strong>' + price + '</strong> plan is now active.'),
       emailRow('Leads, Ask Scout, emails, and all features are unlocked.'),
-      emailGreyRow('Fully refundable within 7 days of your first payment.')
+      emailGreyRow(refundLine)
     ];
-    tp = ['Your ' + price + ' plan is now active.\nLeads, Ask Scout, emails, and all features are unlocked.\n\nFully refundable within 7 days of your first payment.'];
+    tp = ['Your ' + price + ' plan is now active.\nLeads, Ask Scout, emails, and all features are unlocked.\n\n' + refundLine];
     btn = { url: siteUrl + '/scout/today.html', label: 'Open Today' };
   }
   var shell = emailShell({
@@ -4462,6 +4516,9 @@ async function runCreatorsForFirm(env, firmCode, day, cost) {
   /* Budget check */
   var bc = await budgetCheck(env, day, firmCode);
   if (!bc.ok) return { status: 'budget_exceeded' };
+
+  /* One search a day at most, whatever it finds. Counted before the money is spent. */
+  if (await addCount(env, 'creators:' + day + ':' + firmCode, 1, 172800) > 1) return { status: 'tried_today' };
 
   /* Find creators */
   var creators = await findLocalCreators(env, firmCode, profileJson, city, lang, cost);
@@ -7753,6 +7810,7 @@ async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
 
 /* An Opus try that cost money but gave nothing usable is allowed twice a day.
    A try that Anthropic refused (outage) costs nothing and isn't counted. */
+var REFRESH_WAIT_MS = 7 * 86400000;
 async function opusTriesUsedUp(env, firmCode, day) {
   return !!env.DB && await addCount(env, 'opusbad:' + day + ':' + firmCode, 0, 172800) >= 2;
 }
@@ -7980,20 +8038,32 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
 
   /* Spec 6: check for pending intelligence refresh (queue nearly exhausted) */
   if (!dryRun) {
-    var _refreshKey = 'scout:refresh:' + firmCode;
+    var _refreshKey = 'scout:refresh:' + firmCode, _rfLeft = 1, _rfBad = null;
     try {
       var _refreshData = await env.G7_KV.get(_refreshKey, 'json');
-      if (_refreshData) {
+      /* A failed refresh waits 7 days: each try is a paid Opus call */
+      var _rfTry = _refreshData ? await getFirmSetting(env, firmCode, 'refreshFailedAt') : null;
+      if (_refreshData && !(_rfTry && Date.now() - new Date(_rfTry.at).getTime() < REFRESH_WAIT_MS)) {
+        _rfBad = await addCount(env, 'opusbad:' + day + ':' + firmCode, 0, 172800);
+        _rfLeft = (profileJson.searchQueue || []).length - (profileJson._queuePtr || 0);
+        await saveFirmSetting(env, firmCode, 'refreshFailedAt', { at: new Date().toISOString() });
         console.log(JSON.stringify({ v2RefreshStart: firmCode, reason: _refreshData.reason }));
         var _rfProfile = await runIntelligenceUpgrade(env, firmCode, day, profileJson, 'refresh');
         if (_rfProfile && _rfProfile.version === 2) {
           profileJson = _rfProfile;
+          _rfBad = null;
           await env.G7_KV.delete(_refreshKey);
+          await saveFirmSetting(env, firmCode, 'refreshFailedAt', null);
           console.log(JSON.stringify({ v2RefreshDone: firmCode, newRoutes: _rfProfile.routes.length, newQueue: (_rfProfile.searchQueue || []).length }));
         }
       }
     } catch (_rfErr) {
       console.log(JSON.stringify({ v2RefreshError: firmCode, error: String(_rfErr.message || _rfErr).slice(0, 200) }));
+    }
+    /* Exception to the 7 days: nothing left to search AND the failed try cost nothing
+       (Anthropic was down). Waiting a week would leave a paying firm without leads. */
+    if (_rfLeft <= 0 && _rfBad !== null && await addCount(env, 'opusbad:' + day + ':' + firmCode, 0, 172800) === _rfBad) {
+      await saveFirmSetting(env, firmCode, 'refreshFailedAt', null);
     }
   } else {
     /* Dry run: only report that a real run would rebuild the routes first */
@@ -8437,6 +8507,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
   if (dryRun) env = dryRunEnv(env);
   var _dryWouldSearch = []; /* Dry run: paid searches a real run would make */
   var _dryWouldUpgrade = false;
+  if (!dryRun && await isFirmPaused(env, firmCode)) return { status: 'paused', found: 0, leads: [] };
   var scheduled = opts && opts.scheduled;
   var allDrops = []; /* collects drop reasons across all stages */
   var profileJson = await getLeadProfile(env, firmCode);
@@ -10547,7 +10618,7 @@ function _slotToMinutes(slot) {
 /* collectActiveFirms — every paying firm: [{ firmCode, emailTime, emailOn }].
    Taken from the lead profiles AND the billing table, so a firm that has paid
    but has no lead profile yet is included (its first run builds the profile).
-   Leaves out deleted and not-paying firms. Same on dev and prod. */
+   Leaves out deleted, paused and not-paying firms. Same on dev and prod. */
 async function _collectActiveFirms(env) {
   var prefix = 'scout:leadprofile:';
   var codes = new Set();
@@ -10571,7 +10642,7 @@ async function _collectActiveFirms(env) {
   for (var fc of codes) {
     if (!fc || fc.length < 3) continue;
     var u = await env.G7_KV.get('auth:users:' + fc, 'json');
-    if (!u || u.deleted_at) continue;
+    if (!u || u.deleted_at || u.cronPaused) continue;
     if (!await isBillingActive(env, fc)) continue;
     var mePref = await getFirmSetting(env, fc, 'morningEmail');
     if (!mePref) mePref = { on: true, time: '08:00' };
@@ -10595,6 +10666,9 @@ function _morningOpen(emailTime) {
 function _weeklyDue(slot, emailTime) {
   return new Date(Date.now() + 5.5 * 3600000).getUTCDay() === 1 && _slotToMinutes(slot) >= _slotToMinutes(emailTime) && _morningOpen(emailTime);
 }
+
+/* Error-log label for a queue job that failed for good */
+var DEAD_JOB = 'queue_gave_up';
 
 /* Lead runs that ended without a real try (Google or the AI was down, or the
    business was not set up yet). They are run again on the next cron slot. */
@@ -15018,6 +15092,7 @@ export default {
           currentPeriodEnd: _billing.current_period_end || null,
           cancelAtPeriodEnd: !!_billing.cancel_at_period_end,
           firstPaidAt: _billing.first_paid_at || null,
+          refundUntil: (await refundCheck(env, session.firmCode, _billing)).until || null,
           refundedAt: _billing.refunded_at || null
         } : null,
         features: {
@@ -16567,6 +16642,11 @@ export default {
         return jsonResponse({ error: 'You are already on the ' + _bcPlan + ' plan.' }, 409);
       }
 
+      /* A paid year can't be swapped for a monthly plan while it is running */
+      if (_bcPlan === 'monthly' && await yearlyRunning(env, _bcSess.firmCode, _bcBill)) {
+        return jsonResponse({ error: 'You are on the yearly plan until ' + _bcBill.current_period_end.slice(0, 10) + '. You can start a monthly plan after that.' }, 409);
+      }
+
       var _bcUser = await env.G7_KV.get('auth:users:' + _bcSess.firmCode, 'json') || {};
       var _bcAuth = 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET);
 
@@ -16709,14 +16789,8 @@ export default {
       var _brSess = await validateSession(request, env);
       if (!_brSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _brBill = await getBilling(env, _brSess.firmCode);
-      if (!_brBill) return jsonResponse({ error: 'No billing record' }, 400);
-      if (_brBill.refunded_at) return jsonResponse({ error: 'Already refunded' }, 400);
-      if (!_brBill.first_paid_at) return jsonResponse({ error: 'No payment on record' }, 400);
-
-      /* Check 7-day window */
-      var _brFirstMs = new Date(_brBill.first_paid_at).getTime();
-      var _brNowMs = Date.now();
-      if (_brNowMs - _brFirstMs > 7 * 86400000) return jsonResponse({ error: 'Refund window (7 days) has passed' }, 400);
+      var _brOk = await refundCheck(env, _brSess.firmCode, _brBill);
+      if (!_brOk.ok) return jsonResponse({ error: _brOk.error }, 400);
 
       /* Issue refund via Razorpay API */
       /* Older monthly firms may have no payment ID saved: ask Razorpay for it */
@@ -16769,6 +16843,7 @@ export default {
         currentPeriodEnd: _bsBill.current_period_end,
         cancelAtPeriodEnd: !!_bsBill.cancel_at_period_end,
         firstPaidAt: _bsBill.first_paid_at,
+        refundUntil: (await refundCheck(env, _bsSess.firmCode, _bsBill)).until || null,
         refundedAt: _bsBill.refunded_at
       });
     }
@@ -16861,7 +16936,7 @@ export default {
         if (_abaTo) {
           var _abaState = await env.G7_KV.get('firms:' + _abaFirm + ':scout_state', 'json');
           var _abaIsQuick = _abaState && _abaState.businessData && _abaState.businessData.quickPath;
-          var _abaMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _abaPlan, isQuickPath: _abaIsQuick });
+          var _abaMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _abaPlan, firstPayment: true, isQuickPath: _abaIsQuick });
           var _abaRes = await sendEmail(env, _abaTo, _abaMail.subject, _abaMail.text, _abaMail.html, {}, { fromName: 'Scout by G7', firmCode: _abaFirm });
           _abaEmailId = (_abaRes && _abaRes.id) || '';
         }
@@ -17740,12 +17815,14 @@ export default {
         try {
           var _errRows = await env.DB.prepare(
             "SELECT source, route, firm_code, kind, message, count, first_at, last_at " +
-            "FROM errors WHERE day = ? ORDER BY count DESC LIMIT 50"
-          ).bind(_errDigestDay).all();
+            "FROM errors WHERE day = ? ORDER BY kind = ? DESC, count DESC LIMIT 50"
+          ).bind(_errDigestDay, DEAD_JOB).all();
           var _errs = (_errRows && _errRows.results) || [];
           if (_errs.length > 0) {
             var _wCount = 0, _cCount = 0, _totalCount = 0;
             _errs.forEach(function(r) { _totalCount += r.count; if (r.source === 'worker') _wCount += r.count; else _cCount += r.count; });
+            var _dead = _errs.filter(function(r) { return r.kind === DEAD_JOB; });
+            _errs = _errs.filter(function(r) { return r.kind !== DEAD_JOB; });
             var _lines = [
               'Error digest for ' + _errDigestDay,
               '',
@@ -17753,6 +17830,8 @@ export default {
               '',
               'Top errors (by count):'
             ];
+            if (_dead.length) _lines.splice(2, 0, 'JOBS THAT FAILED FOR GOOD (' + _dead.length + '):',
+              _dead.map(function(r) { return '- ' + r.message; }).join('\n'), '');
             _errs.slice(0, 10).forEach(function(r, i) {
               _lines.push((i + 1) + '. [' + r.source + '] ' + r.route + ' — ' + r.kind + ' (x' + r.count + ')');
               if (r.firm_code) _lines.push('   Firm: ' + r.firm_code);
@@ -17785,13 +17864,26 @@ export default {
    }
   },
 
-  /* ── Queue consumer: processes one cron job per message ──
+  /* ── Queue consumer: processes one cron job per message, and logs dead ones ──
      Message body: { type: "prepare"|"send", firmCode, day, slot, emailTime, dryRun? }
      dryRun jobs write nothing; their result goes to the worker log only.
      max_batch_size = 1 in wrangler.toml so each invocation = one firm.
      max_retries = 3, dead_letter_queue = g7-cron-dev-dlq. */
   async queue(batch, env) {
     _env = env;
+    /* Jobs that failed every retry end up in the dead-letter queue. Write each one
+       to the error log, where the admin's daily error email lists it first. */
+    if (/-dlq$/.test(batch.queue || '')) {
+      for (var _dm of batch.messages) {
+        var _dj = _dm.body || {};
+        var _dBefore = env.DB ? await env.DB.prepare("SELECT 1").first().catch(function() { return null; }) : null;
+        if (!_dBefore) { _dm.retry({ delaySeconds: 600 }); continue; }
+        await recordError(env, { source: 'worker', route: 'queue/' + (_dj.firmCode || ''), firmCode: _dj.firmCode, kind: DEAD_JOB,
+          message: 'Job "' + _dj.type + '" for firm ' + (_dj.firmCode || '?') + ' (' + (_dj.day || 'no day') + ') failed every retry and was given up.' });
+        _dm.ack();
+      }
+      return;
+    }
     for (var _qi = 0; _qi < batch.messages.length; _qi++) {
       var msg = batch.messages[_qi];
       var job = msg.body;

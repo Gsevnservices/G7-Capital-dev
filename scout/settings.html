@@ -887,12 +887,12 @@ async function renderPlan() {
       html += '<div style="margin-top:24px"><button class="s-btn" id="cancelPlanBtn" onclick="cancelPlan()" style="color:var(--grey2);border-color:var(--border2)">Cancel plan</button></div>';
     }
 
-    /* ── Refund button (only within 7 days of first payment, not already refunded) ── */
-    if (b && b.firstPaidAt && !b.refundedAt) {
-      var daysSinceFirst = (Date.now() - new Date(b.firstPaidAt).getTime()) / 86400000;
-      if (daysSinceFirst <= 7) {
+    /* ── Refund button: the server says until when (first payment only, once per account) ── */
+    if (b && b.refundUntil) {
+      var refundDays = Math.ceil((new Date(b.refundUntil).getTime() - Date.now()) / 86400000);
+      if (refundDays > 0) {
         html += '<div style="margin-top:12px"><button class="s-btn" id="refundBtn" onclick="requestRefund()" style="color:#C45A5A;border-color:rgba(196,90,90,0.4)">Request full refund</button>' +
-          '<div style="font-size:11px;color:var(--grey2);margin-top:4px">Available for ' + Math.ceil(7 - daysSinceFirst) + ' more day' + (Math.ceil(7 - daysSinceFirst) === 1 ? '' : 's') + '.</div></div>';
+          '<div style="font-size:11px;color:var(--grey2);margin-top:4px">Available for ' + refundDays + ' more day' + (refundDays === 1 ? '' : 's') + '. Once per account.</div></div>';
       }
     }
 
