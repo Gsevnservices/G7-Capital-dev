@@ -13,7 +13,8 @@
 - [ ] `go.gsevnservices.in` CNAME ready for Cloudflare Workers route
 - [ ] Rotate the Cloudflare API token (exposed in a dev session); give the new token minimal permissions
 - [ ] Anthropic credits topped up, with auto-reload on
-- [ ] Test the credit alert email
+- [ ] Test the credit alert email (proof is the `email_log` row with firm `ADMIN`, kind `credit_alert`, and a Resend ID)
+- [ ] Existing G7 Workspace accounts marked `product: "alex"` (section 8b)
 
 ---
 
@@ -192,6 +193,29 @@ Review the output. Confirm:
 - Queue binding `CRON_QUEUE` → `g7-cron-prod` (producer + consumer)
 - Cron: `*/30 * * * *`
 - Vars: `WORKER_URL`, `SITE_URL` (no `ENVIRONMENT`)
+
+## 8b. Mark existing G7 Workspace accounts (BEFORE section 9)
+
+The new worker lets only accounts with `product: "alex"` use Alex. Older accounts have no `product` field and would be locked out as soon as it goes live.
+
+Checked 26 Dec 2026 (read-only): 26 prod accounts. 21 are `scout`, 1 is already `alex` (AFK), and 4 have no product:
+
+- PALLAV
+- TEST13
+- TEST14
+- YCTESTACCOUNT
+
+Remove any code below that is not a Workspace account. Look first, then change:
+
+```bash
+set -a; source .env.local; set +a
+# Look only
+node scripts/set-alex-product.mjs prod PALLAV TEST13 TEST14 YCTESTACCOUNT
+# Change them (Pallav only)
+node scripts/set-alex-product.mjs prod PALLAV TEST13 TEST14 YCTESTACCOUNT --apply
+```
+
+Wait one minute, run the first command again, and check every line says "already alex". The script never changes an account that already has a product, and it prints only the code and the product. If accounts were added after 26 Dec 2026, check those too.
 
 ## 9. Deploy prod worker
 

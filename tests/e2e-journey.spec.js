@@ -247,7 +247,8 @@ test('4 settings routes switch off and on', async ({ page }, info) => {
   const L = '4 settings'; const { step, failures } = stepper(L); let s = {}; let name = '';
   try {
     s = await signUp(newOwner(info));
-    await quickAnalyse(s);
+    // As a step, so a failure here is printed like any other
+    await step('quick analysis builds the routes', () => quickAnalyse(s));
     // Plain activation: this test does not need the Opus upgrade
     await admin('/admin/billing/activate', { firmCode: s.firm, plan: 'monthly', sendEmail: false });
     const btn = page.locator('#finderContent .s-toggle[data-gidx="0"]');
