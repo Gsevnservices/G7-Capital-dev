@@ -2010,6 +2010,22 @@ async function saveFirmSetting(env, firmCode, key, value) {
   ).bind(firmCode, key, json).run();
 }
 
+/* KV can keep serving an old account record for up to a minute, so just after a
+   change the new password failed and the old one still worked. D1 is up to date
+   at once: keep the newest hash there and prefer it when it is newer. */
+async function rememberPassword(env, firmCode, user) {
+  try {
+    await saveFirmSetting(env, firmCode, 'auth:password', {
+      hash: user.passwordHash, byUser: !!user.passwordSetByUser, at: Math.max(user.passwordChangedAt || 0, user.passwordResetAt || 0)
+    });
+  } catch (e) { console.error('password copy not saved:', e && e.message); }
+}
+async function withLatestPassword(env, firmCode, user) {
+  var p = await getFirmSetting(env, firmCode, 'auth:password');
+  if (!p || !p.hash || p.at <= Math.max(user.passwordChangedAt || 0, user.passwordResetAt || 0)) return user;
+  return Object.assign({}, user, { passwordHash: p.hash, passwordSetByUser: p.byUser, passwordChangedAt: p.at });
+}
+
 /* Get or create a tracked /go/ link for a specific lead.
    Returns the full go-URL string, or '' if DB unavailable. */
 async function getOrCreateLeadLink(env, firmCode, leadId, destUrl) {
@@ -10829,7 +10845,7 @@ export default {
       }
 
       // Look up the firm in KV
-      const user = await env.G7_KV.get('auth:users:' + normalizedCode, 'json');
+      let user = await env.G7_KV.get('auth:users:' + normalizedCode, 'json');
       if (!user) {
         // Return same error message as wrong password — prevents user enumeration
         return jsonResponse({ error: 'Invalid credentials' }, 401);
@@ -10858,6 +10874,7 @@ export default {
       }
 
       // Verify the submitted password against stored hash (PBKDF2 or legacy SHA-256)
+      user = await withLatestPassword(env, normalizedCode, user);
       const check = await verifyPassword(password, user.passwordHash);
       if (!check.ok) {
         return jsonResponse({ error: 'Invalid credentials' }, 401);
@@ -10936,8 +10953,9 @@ export default {
       }
 
       const key = 'auth:users:' + session.firmCode;
-      const user = await env.G7_KV.get(key, 'json');
+      let user = await env.G7_KV.get(key, 'json');
       if (!user) return jsonResponse({ error: 'Account not found.' }, 404);
+      user = await withLatestPassword(env, session.firmCode, user);
 
       const check = await verifyPassword(currentPassword, user.passwordHash);
       if (!check.ok) return jsonResponse({ error: 'Your current password is not correct.' }, 401);
@@ -10954,6 +10972,7 @@ export default {
       }
 
       await kvPut(env,key, JSON.stringify(updated));
+      await rememberPassword(env, session.firmCode, updated);
 
       // Revoke all other sessions for this firm
       var revokeNow = Date.now();
@@ -11039,11 +11058,13 @@ export default {
       const user = await env.G7_KV.get(key, 'json');
       if (!user) return jsonResponse({ error: 'Account not found.' }, 404);
 
-      await kvPut(env,key, JSON.stringify(Object.assign({}, user, {
+      const updated = Object.assign({}, user, {
         passwordHash: await hashPassword(newPassword),
         passwordSetByUser: true,
         passwordChangedAt: Date.now()
-      })));
+      });
+      await kvPut(env, key, JSON.stringify(updated));
+      await rememberPassword(env, rec.firmCode, updated);
 
       // Revoke all existing sessions for this firm (password was reset)
       await kvPut(env, 'auth:revoke:' + rec.firmCode, String(Date.now()));
@@ -11422,12 +11443,9 @@ export default {
       }
 
       const newHash = await hashPassword(newPassword);
-      await kvPut(env,'auth:users:' + normalizedCode, JSON.stringify({
-        ...user,
-        passwordHash: newHash,
-        passwordResetAt: Date.now(),
-        passwordSetByUser: false
-      }));
+      const updated = { ...user, passwordHash: newHash, passwordResetAt: Date.now(), passwordSetByUser: false };
+      await kvPut(env, 'auth:users:' + normalizedCode, JSON.stringify(updated));
+      await rememberPassword(env, normalizedCode, updated);
 
       // Revoke all existing sessions for this firm (admin reset)
       await kvPut(env, 'auth:revoke:' + normalizedCode, String(Date.now()));
@@ -15023,7 +15041,7 @@ export default {
       if (oldEmail) {
         const pw = String(body.currentPassword || '');
         if (!pw) return jsonResponse({ error: 'Enter your current password to change the email.' }, 400);
-        const check = await verifyPassword(pw, user.passwordHash);
+        const check = await verifyPassword(pw, (await withLatestPassword(env, session.firmCode, user)).passwordHash);
         if (!check.ok) return jsonResponse({ error: 'Password is incorrect.' }, 403);
       }
 
