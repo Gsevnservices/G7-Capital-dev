@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=57"></script>
+<script src="../assets/scout.js?v=58"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -335,7 +335,7 @@ function showLeadsUnlockCard() {
   el.style.display = '';
   el.innerHTML = '<div class="unlock-card" style="text-align:center;padding:48px 24px;max-width:400px;margin:40px auto">' +
     '<div style="font-family:\'Cormorant Garamond\',serif;font-size:24px;font-weight:300;color:var(--white);margin-bottom:12px">Unlock your full plan</div>' +
-    '<div style="font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:24px">Try Scout for 7 days. Full refund if it doesn\'t work for you.</div>' +
+    '<div style="font-size:13px;color:var(--grey1);line-height:1.7;margin-bottom:24px">' + scoutRefundText('Try Scout for 7 days. Full refund if it doesn\'t work for you.', 'Scout finds new customers near you every morning.') + '</div>' +
     '<a href="pricing.html" style="display:inline-block;background:var(--gold,#C9A84C);color:#080808;font-family:\'Tenor Sans\',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px 32px;text-decoration:none">Unlock your leads \u2014 \u20b93,000/month</a>' +
     '<div style="font-size:11px;color:var(--grey2,#5A5855);margin-top:16px">Your first 5 leads arrive tomorrow morning.</div>' +
   '</div>';

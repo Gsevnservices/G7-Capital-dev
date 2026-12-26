@@ -144,7 +144,7 @@ max_concurrency = 10
 The cron handler (`scheduled()`) enqueues one message per firm per step:
 - **prepare** jobs: news + Scout's Move + leads, in 4 pre-email slots (06:00–07:30 for 08:00 email)
 - **send** jobs: load prep data, send morning email, send news email
-- **weekly** jobs: weekly email, Mondays only, at the firm's chosen email time
+- **weekly** jobs: weekly email, Mondays only, at the firm's chosen email time. A job handled after the Monday morning window is skipped until next week, never sent on Tuesday
 - **catchup** jobs: any firm past its email time with no morning email sent
 
 The queue consumer (`queue()`) processes one firm per message. Idempotency:
@@ -231,7 +231,7 @@ source .env.local && npx wrangler deploy
 
 ## 10. Re-enable prod pushes
 
-Prod pushes are currently disabled at the git level. To re-enable:
+Check with `git remote -v`. On 26 December 2026 the `prod (push)` line showed the real prod address, so prod pushes were NOT blocked in git. If the line shows something else, re-enable with:
 
 ```bash
 git remote set-url prod https://github.com/Gsevnservices/G7-Capital.git
@@ -336,7 +336,7 @@ These 28 work on prod on purpose. Every one except the retired one needs the adm
 | `/admin/run-morning` | Run the morning news job again after a failure. Costs money. |
 | `/admin/regen-move` | Rebuild one firm's Scout's Move. Costs money. |
 | `/admin/email/morning` | Re-send or preview one firm's morning email. |
-| `/admin/email/weekly` | Re-send or preview one firm's weekly email. |
+| `/admin/email/weekly` | Send or preview one firm's weekly email. Sends only on Monday morning, from the firm's email time; a dry run works any day. |
 | `/admin/email/news` | Re-send or preview one firm's news email. |
 | `/admin/email/actions` | Retired. Only answers that it has been removed; does nothing, so it asks for no password. |
 | `/admin/links/create` | Create a tracked link for a firm. |
@@ -381,6 +381,8 @@ The `payment.dispute.*` events email the admin about a chargeback, with the date
 4. Trigger refund via Settings page within 7 days
 5. Confirm refund processed, `isActive: false`
 
+**Who can refund themselves in Settings:** only a firm whose first payment Scout itself recorded, within 7 days, once. Older firms, firms without a payment ID and firms switched on by hand are refused, and the admin gets a "Scout payment needs attention" email: look the payment up in Razorpay and refund it there if it is due.
+
 ---
 
 ## Prod vs dev differences
@@ -402,7 +404,7 @@ The `payment.dispute.*` events email the admin about a chargeback, with the date
 
 Dev's daily jobs were switched off on 26 Dec 2026 to stop all spending: the cron list for dev in `wrangler.toml` is empty, and all 324 dev accounts are set to `cronPaused: true`.
 
-**A paused firm gets nothing.** While `cronPaused` is `true`, a firm gets no leads, no Scout emails and no paid AI or Google calls, from the daily jobs or from the site. (Payment receipts and password emails still go out.) So turning cron on is not enough: also un-pause each firm you want to work with, as in step 3. This also applies when you test by hand on the dev site.
+**A paused firm gets nothing.** While `cronPaused` is `true`, a firm gets no leads, no Scout emails and no paid AI or Google calls, from the daily jobs or from the site. (Still sent on purpose: payment receipts, payment failed, plan cancelled and refund notices, password links, the "recovery email changed" warning, and the welcome email at sign-up.) So turning cron on is not enough: also un-pause each firm you want to work with, as in step 3. This also applies when you test by hand on the dev site.
 
 1. Check that Anthropic has credits, and soft-delete test firms you no longer need, so they don't cost money.
 2. In `wrangler.toml`, under `[env.dev.triggers]`, change `crons = []` to:
