@@ -19,7 +19,7 @@
 
 ## 1. Create the prod D1 database
 
-Prod currently has **no D1 binding**. All 18 tables (customers, billing, leads, etc.) must be created.
+Prod currently has **no D1 binding**. All 19 tables (customers, billing, leads, etc.) must be created.
 
 ```bash
 source .env.local && npx wrangler d1 create g7-scout-prod
@@ -34,13 +34,13 @@ database_name = "g7-scout-prod"
 database_id = "<paste-id-here>"
 ```
 
-## 2. Run all migrations (0001-0015)
+## 2. Run all migrations (0001-0016)
 
 ```bash
 source .env.local && npx wrangler d1 migrations apply g7-scout-prod --remote
 ```
 
-This runs all 15 migrations in order:
+This runs all 16 migrations in order:
 
 | Migration | Creates |
 |-----------|---------|
@@ -59,13 +59,14 @@ This runs all 15 migrations in order:
 | 0013_lead_runs.sql | `lead_runs` (D1 dedup lock for daily lead generation) |
 | 0014_search_log.sql | `search_log` + indexes (tracks Places searches to avoid repeats) |
 | 0015_cost_opus.sql | Adds `opus` column to `cost_daily` |
+| 0016_billing_payments.sql | `billing_payments` (each payment ID works once), `past_due_since` on `billing` |
 
 Verify:
 ```bash
 source .env.local && npx wrangler d1 execute g7-scout-prod --remote --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
 ```
 
-Expected: 18 tables + `d1_migrations`.
+Expected: 19 tables + `d1_migrations`.
 
 ## 3. Set prod secrets
 

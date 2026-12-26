@@ -913,6 +913,312 @@ async function logBillingEvent(env, eventId, type, firmCode, payload) {
   } catch (e) {}
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   BILLING CORE
+   Every activation (browser verify, sign-up verify, webhook) goes through
+   checkRazorpayPayment + activateFirm, so the rules live in one place.
+   ═══════════════════════════════════════════════════════════════ */
+var BILLING_PRICE_PAISE = { monthly: 300000, yearly: 2880000 };  /* ₹3,000 and ₹28,800 */
+var BILLING_DAYS = { monthly: 30, yearly: 365 };
+var PAST_DUE_GRACE_MS = 3 * 86400000;
+
+/* Call the Razorpay API. Never throws: a network failure returns ok:false, status 0. */
+async function razorpayApi(env, method, apiPath, body) {
+  try {
+    var res = await fetch('https://api.razorpay.com/v1/' + apiPath, {
+      method: method,
+      headers: { 'Authorization': 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET), 'Content-Type': 'application/json' },
+      body: body ? JSON.stringify(body) : undefined
+    });
+    var json = {};
+    try { json = await res.json(); } catch (e) {}
+    return { ok: res.ok && !json.error, status: res.status, body: json };
+  } catch (e) { return { ok: false, status: 0, body: {} }; }
+}
+
+/* Ask Razorpay what a payment really is. p: { plan, paymentId, subscriptionId, orderId,
+   firmCode | pendingId (who it must belong to; leave both out to read it from the notes) }
+   Returns { ok, amount, periodEnd, firmCode, pendingId }
+        or { error, status }: 502/409 = try again, 400 = never valid. */
+async function checkRazorpayPayment(env, p) {
+  if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return { error: 'Payment not configured', status: 501 };
+  var yearly = p.plan === 'yearly';
+  var payId = String(p.paymentId || ''), ownerId = String((yearly ? p.orderId : p.subscriptionId) || '');
+  if (!/^pay_[A-Za-z0-9]+$/.test(payId)) return { error: 'Not a valid payment ID', status: 400 };
+  if (!(yearly ? /^order_[A-Za-z0-9]+$/ : /^sub_[A-Za-z0-9]+$/).test(ownerId)) return { error: 'This payment is not for the ' + p.plan + ' plan', status: 400 };
+
+  /* 1. The order or subscription must be one we created, for this firm */
+  var own = await razorpayApi(env, 'GET', (yearly ? 'orders/' : 'subscriptions/') + ownerId);
+  if (!own.ok) return own.status === 400 || own.status === 404
+    ? { error: 'Payment not found at Razorpay', status: 400 }
+    : { error: 'Could not reach Razorpay. Please try again in a minute.', status: 502 };
+  var notes = own.body.notes || {};
+  if (yearly) {
+    if (notes.plan !== 'yearly' || own.body.amount !== BILLING_PRICE_PAISE.yearly || own.body.currency !== 'INR') return { error: 'This order is not a Scout yearly plan', status: 400 };
+  } else {
+    if (own.body.plan_id !== await monthlyPlanId(env)) return { error: 'This subscription is not a Scout monthly plan', status: 400 };
+    if (['cancelled', 'expired', 'halted', 'completed'].indexOf(own.body.status) !== -1) return { error: 'This subscription has ended', status: 400 };
+  }
+  if (!notes.firm_code && !notes.pending_id) return { error: 'This payment was not made for a Scout account', status: 400 };
+  if (p.firmCode && notes.firm_code !== p.firmCode) return { error: 'This payment belongs to another account', status: 400 };
+  if (p.pendingId && notes.pending_id !== p.pendingId) return { error: 'This payment belongs to another sign-up', status: 400 };
+
+  /* 2. The payment itself: right amount, right currency, money taken */
+  var pay = await razorpayApi(env, 'GET', 'payments/' + payId);
+  if (!pay.ok) return pay.status === 400 || pay.status === 404
+    ? { error: 'Payment not found at Razorpay', status: 400 }
+    : { error: 'Could not reach Razorpay. Please try again in a minute.', status: 502 };
+  var b = pay.body;
+  if (b.amount !== BILLING_PRICE_PAISE[p.plan] || b.currency !== 'INR') return { error: 'The amount paid does not match the ' + p.plan + ' plan', status: 400 };
+  if (yearly && b.order_id !== ownerId) return { error: 'This payment is for a different order', status: 400 };
+  if (b.status === 'authorized' && yearly) {
+    /* Money is on hold but not taken yet: take it now */
+    var cap = await razorpayApi(env, 'POST', 'payments/' + payId + '/capture', { amount: b.amount, currency: 'INR' });
+    if (cap.ok) b = cap.body;
+  }
+  if (b.status === 'refunded' || b.amount_refunded > 0) return { error: 'This payment was refunded', status: 400 };
+  if (b.status === 'failed') return { error: 'This payment failed', status: 400 };
+  if (b.status !== 'captured') return { error: 'Your payment is still being confirmed. Your plan starts automatically in a few minutes.', status: 409 };
+
+  var end = !yearly && own.body.current_end ? own.body.current_end * 1000 : Date.now() + BILLING_DAYS[p.plan] * 86400000;
+  return { ok: true, amount: b.amount, periodEnd: new Date(end).toISOString(), realEnd: !yearly && !!own.body.current_end, firmCode: notes.firm_code || '', pendingId: notes.pending_id || '' };
+}
+
+/* Put a job on the queue. Without a queue, run it after the reply instead. */
+async function enqueueBillingJob(env, ctx, job) {
+  if (env.CRON_QUEUE) { await env.CRON_QUEUE.send(job); return; }
+  ctx.waitUntil(runBillingJob(env, job).catch(function(e) {
+    return recordError(env, { source: 'worker', route: 'billing-job', firmCode: job.firmCode, kind: job.type, message: String(e.message || e) });
+  }));
+}
+
+/* Runs one billing job. Throws on failure so the queue tries again. */
+async function runBillingJob(env, job) {
+  if (job.type === 'cancel_subscription') {
+    var c = await cancelRazorpaySubscription(env, job.subscriptionId, false);
+    if (c.ok) return;
+    var waits = [], why = 'Subscription ' + job.subscriptionId + ' of firm ' + job.firmCode + ' should be cancelled but Razorpay refused: ' + c.error;
+    await alertBillingProblem(env, { waitUntil: function(w) { waits.push(w); } }, 'cancel_' + job.subscriptionId, job.firmCode, why);
+    await Promise.allSettled(waits);
+    throw new Error(why);
+  }
+  /* job.type === 'opus_upgrade' */
+  if (!await _isFirmActiveForEmail(env, job.firmCode)) return;
+  var profile = await getLeadProfile(env, job.firmCode);
+  if (!profile || profile.source !== 'sonnet_preview') return;
+  /* Two events can queue this twice. Only one may spend; a stuck lock expires in 15 minutes. */
+  var lockId = 'opus_upgrade_' + job.firmCode;
+  await env.DB.prepare("DELETE FROM billing_events WHERE event_id = ? AND at < datetime('now', '-15 minutes')").bind(lockId).run();
+  var lock = await env.DB.prepare("INSERT OR IGNORE INTO billing_events (event_id, type, firm_code, payload_json) VALUES (?, 'opus.upgrade', ?, '{}')").bind(lockId, job.firmCode).run();
+  if (!lock.meta.changes) return;
+  var cost = newCostAccum(), upgraded = null;
+  var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  try {
+    upgraded = await upgradeToIntelligenceProfile(env, job.firmCode, profile, cost);
+  } finally {
+    await flushCost(env, day + ':activation', job.firmCode, cost);
+    await env.DB.prepare("DELETE FROM billing_events WHERE event_id = ?").bind(lockId).run();
+  }
+  if (!upgraded) throw new Error('Opus upgrade returned no profile');
+  console.log(JSON.stringify({ opusUpgrade: job.firmCode, routes: (upgraded.routes || []).length, costUsd: cost.usd.toFixed(4) }));
+}
+
+/* Cancel at Razorpay and check the answer. "Already ended" counts as done. */
+async function cancelRazorpaySubscription(env, subId, atPeriodEnd) {
+  var r = await razorpayApi(env, 'POST', 'subscriptions/' + subId + '/cancel', { cancel_at_cycle_end: atPeriodEnd ? 1 : 0 });
+  if (r.ok) return { ok: true };
+  var now = await razorpayApi(env, 'GET', 'subscriptions/' + subId);
+  if (now.ok && ['cancelled', 'expired', 'completed'].indexOf(now.body.status) !== -1) return { ok: true, already: true };
+  return { ok: false, error: (r.body.error && r.body.error.description) || 'HTTP ' + r.status };
+}
+
+/* Switch a firm on for a payment we have checked.
+   p: { plan, paymentId, subscriptionId, orderId, amount, periodEnd }
+   Each payment works once. Returns { ok, already? } or { error, status }. */
+async function activateFirm(env, ctx, firmCode, p) {
+  var before = await getBilling(env, firmCode);
+  if (p.paymentId) {
+    await env.DB.prepare("INSERT OR IGNORE INTO billing_payments (payment_id, firm_code, plan, subscription_id, order_id, amount) VALUES (?, ?, ?, ?, ?, ?)")
+      .bind(p.paymentId, firmCode, p.plan, p.subscriptionId || null, p.orderId || null, p.amount || null).run();
+    var claim = await env.DB.prepare("SELECT firm_code, applied FROM billing_payments WHERE payment_id = ?").bind(p.paymentId).first();
+    if (claim.firm_code !== firmCode) return { error: 'This payment was already used', status: 409 };
+    if (claim.applied) {
+      /* The browser and the webhook both report the same payment: the second one changes nothing */
+      if (before && before.razorpay_payment_id === p.paymentId && !before.refunded_at && await isBillingActive(env, firmCode)) {
+        /* Razorpay may only now know the exact end of the month that was paid for */
+        if (p.realEnd && p.periodEnd > (before.current_period_end || '')) await upsertBilling(env, firmCode, { current_period_end: p.periodEnd });
+        return { ok: true, already: true };
+      }
+      return { error: 'This payment was already used', status: 409 };
+    }
+  }
+  var wasActive = await isBillingActive(env, firmCode);
+  var fields = {
+    status: 'active', plan: p.plan, current_period_end: p.periodEnd,
+    cancel_at_period_end: 0, refunded_at: null, past_due_since: null,
+    razorpay_subscription_id: p.plan === 'monthly' ? (p.subscriptionId || null) : null
+  };
+  if (p.paymentId) fields.razorpay_payment_id = p.paymentId;
+  if (!before || !before.first_paid_at) fields.first_paid_at = new Date().toISOString();
+  await upsertBilling(env, firmCode, fields);
+  if (p.paymentId) await env.DB.prepare("UPDATE billing_payments SET applied = 1 WHERE payment_id = ?").bind(p.paymentId).run();
+
+  /* A different plan or subscription replaces the old one, which must stop charging */
+  var oldSub = before && before.razorpay_subscription_id;
+  if (oldSub && oldSub !== fields.razorpay_subscription_id) {
+    await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: firmCode, subscriptionId: oldSub });
+  }
+  if (!wasActive) {
+    try { await saveFirmSetting(env, firmCode, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
+  }
+  var profile = await getLeadProfile(env, firmCode);
+  if (profile && profile.source === 'sonnet_preview') await enqueueBillingJob(env, ctx, { type: 'opus_upgrade', firmCode: firmCode });
+
+  /* Payment-received email: once per firm per day, however many events arrive */
+  var user = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
+  if (user.recoveryEmail) {
+    var today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+    var first = await env.DB.prepare("INSERT OR IGNORE INTO email_log (firm_code, day, kind, resend_id) VALUES (?, ?, ?, '')").bind(firmCode, today, 'paid_' + p.plan).run();
+    if (first.meta.changes) {
+      var state = await env.G7_KV.get('firms:' + firmCode + ':scout_state', 'json');
+      var mail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: p.plan, isQuickPath: state && state.businessData && state.businessData.quickPath });
+      ctx.waitUntil(sendEmail(env, user.recoveryEmail, mail.subject, mail.text, mail.html, {}, { fromName: 'Scout by G7' }));
+    }
+  }
+  return { ok: true };
+}
+
+/* Tell the admin about a payment that needs a person. One email per key per day. */
+async function alertBillingProblem(env, ctx, key, firmCode, message) {
+  await recordError(env, { source: 'worker', route: 'billing', firmCode: firmCode || '', kind: 'needs_attention', message: message });
+  var k = 'billing:alert:' + key;
+  if (await env.G7_KV.get(k)) return;
+  await kvPut(env, k, '1', { expirationTtl: 86400 });
+  ctx.waitUntil(sendEmail(env, env.ADMIN_EMAIL || 'contact@gsevnservices.in', 'Scout payment needs attention', message, '<p>' + escEmail(message) + '</p>', {}, { fromName: 'Scout System' }));
+}
+
+/* Handle one signed Razorpay event. Returns { firm, skipped? } when done,
+   or { retry: reason } (or throws) when Razorpay should send it again. */
+async function handleRazorpayEvent(env, ctx, type, event) {
+  var pl = event.payload || {};
+  var sub = pl.subscription && pl.subscription.entity;
+  var pay = pl.payment && pl.payment.entity;
+  var refund = pl.refund && pl.refund.entity;
+
+  /* ── Money received ── */
+  if (type === 'subscription.activated' || type === 'subscription.charged' || type === 'payment.captured') {
+    var plan = sub ? 'monthly' : 'yearly';
+    if (type === 'payment.captured') {
+      /* Subscription payments arrive as subscription.charged. Only one-off orders matter here. */
+      if (!pay || !pay.order_id || pay.invoice_id) return { skipped: 'not_a_yearly_order' };
+    } else {
+      if (!sub) return { skipped: 'no_subscription' };
+      /* "activated" can arrive without its payment. "charged" always follows with it. */
+      if (!pay) return { skipped: 'waiting_for_charge' };
+    }
+    var chk = await checkRazorpayPayment(env, { plan: plan, paymentId: pay.id, subscriptionId: sub && sub.id, orderId: pay.order_id });
+    if (chk.error && chk.status !== 400) return { retry: chk.error };
+    if (chk.error) {
+      await recordError(env, { source: 'worker', route: 'billing/webhook', kind: 'payment_rejected', message: type + ' ' + pay.id + ': ' + chk.error });
+      return { skipped: chk.error };
+    }
+
+    /* Pay-first sign-up: the account is created now that the money is confirmed */
+    var firm = chk.firmCode;
+    if (!firm) {
+      var made = await createFirmFromPending(env, chk.pendingId, { plan: plan }, ctx);
+      if (!made.firmCode) return { retry: 'Payment ' + pay.id + ' was taken but the account was not created: ' + made.error };
+      firm = made.firmCode;
+    }
+
+    var bill = await getBilling(env, firm);
+    if (sub && bill) {
+      var stale = bill.razorpay_subscription_id !== sub.id;
+      var replaced = stale && await env.DB.prepare("SELECT 1 FROM billing_payments WHERE firm_code = ? AND subscription_id = ? AND applied = 1").bind(firm, sub.id).first();
+      var seen = await env.DB.prepare("SELECT 1 FROM billing_payments WHERE payment_id = ? AND applied = 1").bind(pay.id).first();
+      if ((replaced || bill.refunded_at) && !seen && (replaced || !stale)) {
+        /* A subscription that was replaced or refunded has charged again */
+        await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: firm, subscriptionId: sub.id });
+        await alertBillingProblem(env, ctx, pay.id, firm, 'Firm ' + firm + ' was charged by an old subscription (' + sub.id + ', payment ' + pay.id + '). Please refund it.');
+        return { firm: firm, skipped: 'old_subscription' };
+      }
+    }
+    var act = await activateFirm(env, ctx, firm, {
+      plan: plan, paymentId: pay.id, subscriptionId: sub && sub.id, orderId: pay.order_id, amount: chk.amount, periodEnd: chk.periodEnd, realEnd: chk.realEnd
+    });
+    if (act.error) return { firm: firm, skipped: act.error };
+    return { firm: firm };
+  }
+
+  /* ── Refund ── only the payment the plan rests on, and only a full refund */
+  if (type === 'refund.processed') {
+    if (!refund || !refund.payment_id) return { skipped: 'no_payment' };
+    var rb = await env.DB.prepare("SELECT * FROM billing WHERE razorpay_payment_id = ?").bind(refund.payment_id).first();
+    if (!rb) return { skipped: 'not_a_current_payment' };
+    if (refund.amount < BILLING_PRICE_PAISE[rb.plan]) return { firm: rb.firm_code, skipped: 'partial_refund' };
+    await upsertBilling(env, rb.firm_code, { status: 'refunded', refunded_at: rb.refunded_at || new Date().toISOString() });
+    await sendBillingNotice(env, ctx, rb.firm_code, {
+      subject: 'Your refund has been processed', heading: 'Your refund is on its way.',
+      line: 'The full amount will be credited to your account within 5–7 business days.', grey: 'Your plan access has ended.', button: 'View Account'
+    });
+    return { firm: rb.firm_code };
+  }
+
+  /* ── Bad news about a subscription ── */
+  var isFail = type === 'subscription.pending' || type === 'payment.failed';
+  if (!isFail && type !== 'subscription.halted' && type !== 'subscription.cancelled') return { skipped: 'not_used' };
+  /* A failed one-off checkout changes nothing: no money moved, no plan was lost */
+  if (type === 'payment.failed' && pay && pay.order_id && !pay.invoice_id) return { skipped: 'failed_checkout' };
+  var notes = (sub && sub.notes) || (pay && pay.notes) || {};
+  var f = String(notes.firm_code || '');
+  if (!f && sub) {
+    var bySub = await env.DB.prepare("SELECT firm_code FROM billing WHERE razorpay_subscription_id = ?").bind(sub.id).first();
+    if (bySub) f = bySub.firm_code;
+  }
+  var cur = f ? await getBilling(env, f) : null;
+  if (!cur) return { skipped: 'no_firm' };                                   /* never creates an account */
+  if (cur.status === 'refunded') return { firm: f, skipped: 'refunded' };     /* refunded is final */
+  if (sub && cur.razorpay_subscription_id !== sub.id) return { firm: f, skipped: 'old_subscription' };
+
+  if (isFail) {
+    if (cur.status !== 'active') return { firm: f, skipped: 'not_active' };
+    /* Events can arrive late: ignore a failure older than the last good payment */
+    var lastPaid = await env.DB.prepare("SELECT created_at FROM billing_payments WHERE firm_code = ? AND applied = 1 ORDER BY created_at DESC LIMIT 1").bind(f).first();
+    if (lastPaid && event.created_at && event.created_at * 1000 < new Date(lastPaid.created_at.replace(' ', 'T') + 'Z').getTime()) return { firm: f, skipped: 'older_than_last_payment' };
+    await upsertBilling(env, f, { status: 'past_due', past_due_since: new Date().toISOString() });
+    await sendBillingNotice(env, ctx, f, {
+      subject: 'Payment failed — update your payment method', heading: 'Your payment could not be processed.',
+      line: 'Please update your payment method to keep getting leads and emails.', grey: 'Your features will pause in 3 days if payment is not updated.', button: 'Update Payment'
+    });
+  } else if (type === 'subscription.halted') {
+    if (cur.status !== 'active' && cur.status !== 'past_due') return { firm: f, skipped: 'not_active' };
+    /* Razorpay gave up retrying. isBillingActive still honours the 3 days and any paid time. */
+    await upsertBilling(env, f, { status: 'past_due', past_due_since: cur.past_due_since || new Date().toISOString() });
+  } else {
+    await upsertBilling(env, f, { status: 'cancelled', cancel_at_period_end: 1 });
+    var endDate = cur.current_period_end ? cur.current_period_end.slice(0, 10) : 'your period end';
+    await sendBillingNotice(env, ctx, f, {
+      subject: 'Your Scout plan has been cancelled', heading: 'Your plan has been cancelled.',
+      line: 'You still have access until ' + endDate + '.', grey: 'After that, leads and emails will stop.', button: 'View Plan'
+    });
+  }
+  return { firm: f };
+}
+
+/* Short billing email: failed payment, cancelled, refunded */
+async function sendBillingNotice(env, ctx, firmCode, n) {
+  var user = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
+  if (!user.recoveryEmail) return;
+  var site = (env.SITE_URL || 'https://gsevnservices.in').replace(/\/$/, '');
+  var m = emailShell({
+    siteUrl: site, headerLabel: 'Scout',
+    greeting: '<div style="font-size:18px;color:#111;margin-top:8px">' + escEmail(n.heading) + '</div>', textGreeting: n.heading + '\n\n',
+    htmlParts: [emailRow(escEmail(n.line)), emailGreyRow(escEmail(n.grey))], textParts: [n.line + '\n' + n.grey],
+    mainButton: { url: site + '/scout/settings.html#plan', label: n.button }, footerLine: n.heading
+  });
+  ctx.waitUntil(sendEmail(env, user.recoveryEmail, n.subject, m.text, m.html, {}, { fromName: 'Scout by G7' }));
+}
+
 /* ── createFirmFromPending ──
    Shared idempotent account-creation function called by both
    /billing/verify-signup (browser callback) and the webhook (fallback).
@@ -941,7 +1247,7 @@ async function createFirmFromPending(env, pendingId, paymentInfo, ctx) {
   if (!_iAmCreator) {
     /* Row already exists — someone else claimed it. Poll for completion. */
     for (var _poll = 0; _poll < 6; _poll++) {
-      var _check = await env.DB.prepare("SELECT status, firm_code, created_at FROM signups WHERE pending_id = ?").bind(pendingId).first();
+      var _check = await env.DB.prepare("SELECT status, firm_code, created_at, updated_at FROM signups WHERE pending_id = ?").bind(pendingId).first();
       if (!_check) { _iAmCreator = true; break; } /* row vanished? take over */
       if (_check.status === 'done' && _check.firm_code) {
         /* Already completed — return the result */
@@ -961,7 +1267,7 @@ async function createFirmFromPending(env, pendingId, paymentInfo, ctx) {
       }
       if (_check.status === 'creating') {
         /* Check age — if stuck > 2 min, take over */
-        var _age = Date.now() - new Date(_check.created_at + 'Z').getTime();
+        var _age = Date.now() - new Date((_check.updated_at || _check.created_at) + 'Z').getTime();
         if (_age > 120000) {
           var _takeover = await env.DB.prepare(
             "UPDATE signups SET updated_at = datetime('now') WHERE pending_id = ? AND status = 'creating' AND updated_at = ?"
@@ -1046,9 +1352,8 @@ async function createFirmFromPending(env, pendingId, paymentInfo, ctx) {
     if (_billingStatus === 'active') {
       billingFields.first_paid_at = new Date().toISOString();
     }
-    if (paymentInfo.current_period_end) billingFields.current_period_end = paymentInfo.current_period_end;
-    if (paymentInfo.razorpay_payment_id) billingFields.razorpay_payment_id = paymentInfo.razorpay_payment_id;
-    if (paymentInfo.razorpay_subscription_id) billingFields.razorpay_subscription_id = paymentInfo.razorpay_subscription_id;
+    /* Payment ID, subscription and period end are written by activateFirm, right after this */
+    if (_billingStatus === 'active') billingFields.current_period_end = new Date(Date.now() + 86400000).toISOString();
     billingFields.cancel_at_period_end = 0;
     await upsertBilling(env, firmCode, billingFields);
 
@@ -1128,6 +1433,11 @@ async function isBillingActive(env, firmCode) {
   }
   /* Cancelled firms keep access until their paid period ends + grace */
   if (b.status === 'cancelled' && _grace && new Date() < _grace) return true;
+  /* A failed renewal keeps access for 3 days, and never cuts short time already paid for */
+  if (b.status === 'past_due') {
+    var _since = b.past_due_since || (b.updated_at ? String(b.updated_at).replace(' ', 'T').replace(/Z?$/, 'Z') : 0);
+    return Date.now() < new Date(_since).getTime() + PAST_DUE_GRACE_MS || !!(_grace && new Date() < _grace);
+  }
   return false;
 }
 
@@ -14030,7 +14340,7 @@ export default {
       const session = await validateSession(request, env);
       if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
       var _billing = await getBilling(env, session.firmCode);
-      var _bActive = _billing && _billing.status === 'active';
+      var _bActive = await isBillingActive(env, session.firmCode); /* same rule as every paid gate */
       var _plan = _bActive ? 'active' : 'none';
       var _istDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
       var _month = new Date().toISOString().slice(0, 7);
@@ -15340,7 +15650,7 @@ export default {
         passwordHash: _bsHash,
         plan: _bsPlan,
         createdAt: Date.now()
-      }), { expirationTtl: 86400 }); /* 24-hour TTL */
+      }), { expirationTtl: 3 * 86400 }); /* 3 days: Razorpay retries a failed webhook for 24 hours */
 
       /* Create Razorpay subscription or order */
       var _bsAuth = 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET);
@@ -15403,18 +15713,28 @@ export default {
       }
       if (!_vsValid) return jsonResponse({ error: 'Invalid signature' }, 400);
 
+      /* Ask Razorpay: right plan, amount and currency, paid, and made for this sign-up */
+      var _vsChk = await checkRazorpayPayment(env, {
+        plan: _vsPlan, pendingId: _vsPendingId, paymentId: _vsBody.razorpay_payment_id,
+        subscriptionId: _vsBody.razorpay_subscription_id, orderId: _vsBody.razorpay_order_id
+      });
+      if (_vsChk.error) return jsonResponse({ error: _vsChk.error }, _vsChk.status);
+
+      /* A receipt signs you in only straight after sign-up, not forever */
+      var _vsOld = env.DB && await env.DB.prepare("SELECT 1 FROM signups WHERE pending_id = ? AND status = 'done' AND created_at < datetime('now', '-1 hour')").bind(_vsPendingId).first();
+      if (_vsOld) return jsonResponse({ error: 'Your account is ready. Please log in.' }, 409);
+
       /* Create the firm account */
-      var _vsPayInfo = {
-        plan: _vsPlan,
-        razorpay_payment_id: _vsBody.razorpay_payment_id || null,
-        razorpay_subscription_id: _vsBody.razorpay_subscription_id || null,
-        razorpay_order_id: _vsBody.razorpay_order_id || null,
-        current_period_end: _vsPlan === 'yearly'
-          ? new Date(Date.now() + 365 * 86400000).toISOString()
-          : new Date(Date.now() + 30 * 86400000).toISOString()
-      };
-      var _vsResult = await createFirmFromPending(env, _vsPendingId, _vsPayInfo, ctx);
-      if (_vsResult.error) return jsonResponse({ error: _vsResult.error }, _vsResult.status || 400);
+      var _vsResult = await createFirmFromPending(env, _vsPendingId, { plan: _vsPlan }, ctx);
+      if (_vsResult.error) {
+        await alertBillingProblem(env, ctx, 'signup_' + _vsPendingId, '', 'Payment ' + _vsBody.razorpay_payment_id + ' was taken but the account is not created yet: ' + _vsResult.error);
+        return jsonResponse({ error: _vsResult.error }, _vsResult.status || 400);
+      }
+      var _vsAct = await activateFirm(env, ctx, _vsResult.firmCode, {
+        plan: _vsPlan, paymentId: _vsBody.razorpay_payment_id, subscriptionId: _vsBody.razorpay_subscription_id,
+        orderId: _vsBody.razorpay_order_id, amount: _vsChk.amount, periodEnd: _vsChk.periodEnd, realEnd: _vsChk.realEnd
+      });
+      if (_vsAct.error) return jsonResponse({ error: _vsAct.error }, _vsAct.status);
 
       /* Create a login session */
       var _vsToken = crypto.randomUUID() + '-' + crypto.randomUUID();
@@ -15522,6 +15842,13 @@ export default {
       if (_bcPlan !== 'monthly' && _bcPlan !== 'yearly') return jsonResponse({ error: 'plan must be monthly or yearly' }, 400);
       if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) return jsonResponse({ error: 'Payment not configured' }, 501);
 
+      /* Don't sell a plan the firm already has */
+      var _bcBill = await getBilling(env, _bcSess.firmCode);
+      if (_bcBill && _bcBill.status === 'active' && _bcBill.plan === _bcPlan && !_bcBill.cancel_at_period_end && _bcBill.razorpay_payment_id && await isBillingActive(env, _bcSess.firmCode) &&
+          !(_bcPlan === 'yearly' && new Date(_bcBill.current_period_end).getTime() < Date.now() + 5 * 86400000)) {
+        return jsonResponse({ error: 'You are already on the ' + _bcPlan + ' plan.' }, 409);
+      }
+
       var _bcUser = await env.G7_KV.get('auth:users:' + _bcSess.firmCode, 'json') || {};
       var _bcAuth = 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET);
 
@@ -15542,11 +15869,7 @@ export default {
         });
         var _bcSub = await _bcSubRes.json();
         if (_bcSub.error) return jsonResponse({ error: _bcSub.error.description || 'Could not create subscription' }, 502);
-        /* Store subscription ID in billing table */
-        await upsertBilling(env, _bcSess.firmCode, {
-          plan: 'monthly',
-          razorpay_subscription_id: _bcSub.id
-        });
+        /* Not saved yet: the subscription ID is stored only after payment */
         return jsonResponse({ key_id: env.RAZORPAY_KEY_ID, subscription_id: _bcSub.id, plan: 'monthly' });
       } else {
         /* Yearly: one-time order for ₹28,800 */
@@ -15590,52 +15913,18 @@ export default {
 
       if (!_bvValid) return jsonResponse({ error: 'Invalid signature' }, 400);
 
-      var _bvNow = new Date().toISOString();
-      var _bvFields = {
-        status: 'active',
-        razorpay_payment_id: _bvBody.razorpay_payment_id || null
-      };
-      /* Set first_paid_at only if not already set */
-      var _bvExist = await getBilling(env, _bvSess.firmCode);
-      if (!_bvExist || !_bvExist.first_paid_at) _bvFields.first_paid_at = _bvNow;
-
-      if (_bvPlan === 'monthly') {
-        _bvFields.plan = 'monthly';
-        _bvFields.razorpay_subscription_id = _bvBody.razorpay_subscription_id || null;
-        /* Period end: ~30 days from now (webhook will set the real one) */
-        _bvFields.current_period_end = new Date(Date.now() + 30 * 86400000).toISOString();
-      } else {
-        _bvFields.plan = 'yearly';
-        _bvFields.current_period_end = new Date(Date.now() + 365 * 86400000).toISOString();
-      }
-      _bvFields.cancel_at_period_end = 0;
-      _bvFields.refunded_at = null;
-
-      await upsertBilling(env, _bvSess.firmCode, _bvFields);
-      await logBillingEvent(env, 'verify_' + _bvNow, 'checkout.verified', _bvSess.firmCode, { plan: _bvPlan });
-
-      /* Auto-enable morning email using the signup email */
-      try { await saveFirmSetting(env, _bvSess.firmCode, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
-
-      /* Upgrade Sonnet preview profile to full Opus intelligence (if needed) */
-      try {
-        var _bvProfile = await getLeadProfile(env, _bvSess.firmCode);
-        if (_bvProfile && _bvProfile.source === 'sonnet_preview') {
-          var _bvActCost = newCostAccum();
-          var _bvDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
-          await upgradeToIntelligenceProfile(env, _bvSess.firmCode, _bvProfile, _bvActCost);
-          await flushCost(env, _bvDay + ':activation', _bvSess.firmCode, _bvActCost);
-        }
-      } catch (_bvUpErr) { console.log(JSON.stringify({ opusUpgradeError: _bvSess.firmCode, error: String(_bvUpErr.message || _bvUpErr).slice(0, 200) })); }
-
-      /* Send payment received email */
-      var _bvUser = await env.G7_KV.get('auth:users:' + _bvSess.firmCode, 'json') || {};
-      if (_bvUser.recoveryEmail) {
-        var _bvState = await env.G7_KV.get('firms:' + _bvSess.firmCode + ':scout_state', 'json');
-        var _bvIsQuick = _bvState && _bvState.businessData && _bvState.businessData.quickPath;
-        var _bvMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _bvPlan, isQuickPath: _bvIsQuick });
-        ctx.waitUntil(sendEmail(env, _bvUser.recoveryEmail, _bvMail.subject, _bvMail.text, _bvMail.html, {}, { fromName: 'Scout by G7' }));
-      }
+      /* Ask Razorpay: right plan, amount and currency, paid, and made for this firm */
+      var _bvChk = await checkRazorpayPayment(env, {
+        plan: _bvPlan, firmCode: _bvSess.firmCode, paymentId: _bvBody.razorpay_payment_id,
+        subscriptionId: _bvBody.razorpay_subscription_id, orderId: _bvBody.razorpay_order_id
+      });
+      if (_bvChk.error) return jsonResponse({ error: _bvChk.error }, _bvChk.status);
+      var _bvAct = await activateFirm(env, ctx, _bvSess.firmCode, {
+        plan: _bvPlan, paymentId: _bvBody.razorpay_payment_id, subscriptionId: _bvBody.razorpay_subscription_id,
+        orderId: _bvBody.razorpay_order_id, amount: _bvChk.amount, periodEnd: _bvChk.periodEnd, realEnd: _bvChk.realEnd
+      });
+      if (_bvAct.error) return jsonResponse({ error: _bvAct.error }, _bvAct.status);
+      if (!_bvAct.already) await logBillingEvent(env, 'verify_' + _bvBody.razorpay_payment_id, 'checkout.verified', _bvSess.firmCode, { plan: _bvPlan });
 
       return jsonResponse({ ok: true, status: 'active', plan: _bvPlan });
     }
@@ -15650,220 +15939,30 @@ export default {
 
       var _bwEvent;
       try { _bwEvent = JSON.parse(_bwRaw); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
-      var _bwId = _bwEvent.event || '';
-      /* Razorpay sends a unique event ID in the x-razorpay-event-id header */
+      if (!env.DB) return jsonResponse({ error: 'Database not available' }, 500);
+      var _bwType = String(_bwEvent.event || '');
+      /* Razorpay's own event ID. If it is missing, the signed body identifies the event. */
       var _bwEventId = request.headers.get('x-razorpay-event-id') || '';
-      var _bwNoEventId = false;
       if (!_bwEventId) {
-        /* Header missing — process the event but log the gap */
-        _bwNoEventId = true;
-        _bwEventId = 'noid_' + _bwId + '_' + Date.now();
+        var _bwHash = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(_bwRaw));
+        _bwEventId = 'body_' + Array.from(new Uint8Array(_bwHash)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('');
       }
 
-      /* Duplicate check (only meaningful when we have a real event ID) */
-      if (env.DB && !_bwNoEventId) {
-        try {
-          var _bwDup = await env.DB.prepare("SELECT id FROM billing_events WHERE event_id = ?").bind(_bwEventId).first();
-          if (_bwDup) return jsonResponse({ ok: true, duplicate: true });
-        } catch (e) {}
+      /* An event is recorded only after it succeeded. On any failure we answer 5xx,
+         so Razorpay sends it again. */
+      var _bwOut;
+      try {
+        if (await env.DB.prepare("SELECT id FROM billing_events WHERE event_id = ?").bind(_bwEventId).first()) return jsonResponse({ ok: true, duplicate: true });
+        _bwOut = await handleRazorpayEvent(env, ctx, _bwType, _bwEvent);
+      } catch (e) {
+        _bwOut = { retry: String(e.message || e).slice(0, 200) };
       }
-
-      /* Extract firm_code from notes */
-      var _bwFirm = '';
-      var _bwEntity = null;
-      if (_bwEvent.payload) {
-        /* subscription events */
-        if (_bwEvent.payload.subscription && _bwEvent.payload.subscription.entity) {
-          _bwEntity = _bwEvent.payload.subscription.entity;
-          _bwFirm = (_bwEntity.notes && _bwEntity.notes.firm_code) || '';
-        }
-        /* payment events */
-        if (!_bwFirm && _bwEvent.payload.payment && _bwEvent.payload.payment.entity) {
-          var _bwPay = _bwEvent.payload.payment.entity;
-          _bwFirm = (_bwPay.notes && _bwPay.notes.firm_code) || '';
-          if (!_bwEntity) _bwEntity = _bwPay;
-        }
-        /* refund events */
-        if (!_bwFirm && _bwEvent.payload.refund && _bwEvent.payload.refund.entity) {
-          var _bwRef = _bwEvent.payload.refund.entity;
-          /* Look up firm from payment_id */
-          if (_bwRef.payment_id && env.DB) {
-            try {
-              var _bwLookup = await env.DB.prepare("SELECT firm_code FROM billing WHERE razorpay_payment_id = ?").bind(_bwRef.payment_id).first();
-              if (_bwLookup) _bwFirm = _bwLookup.firm_code;
-            } catch (e) {}
-          }
-          if (!_bwEntity) _bwEntity = _bwRef;
-        }
+      if (_bwOut.retry) {
+        await alertBillingProblem(env, ctx, _bwEventId, _bwOut.firm, 'Razorpay event ' + _bwType + ' (' + _bwEventId + ') could not be handled and will be sent again: ' + _bwOut.retry);
+        return jsonResponse({ error: 'Could not process this event yet' }, 500);
       }
-
-      /* ── New signup via pending_id in notes ──
-         If no firm_code but we have a pending_id, this is a pay-first signup.
-         Create the firm account from the pending record, then continue
-         with normal webhook billing processing. */
-      if (!_bwFirm) {
-        var _bwPendingId = '';
-        if (_bwEntity && _bwEntity.notes && _bwEntity.notes.pending_id) {
-          _bwPendingId = _bwEntity.notes.pending_id;
-        }
-        if (_bwPendingId) {
-          var _bwPlan = (_bwEntity.notes && _bwEntity.notes.plan) || 'monthly';
-          var _bwPEnd = null;
-          if (_bwEntity && _bwEntity.current_end) _bwPEnd = new Date(_bwEntity.current_end * 1000).toISOString();
-          if (!_bwPEnd) _bwPEnd = new Date(Date.now() + (_bwPlan === 'yearly' ? 365 : 30) * 86400000).toISOString();
-          var _bwPPayInfo = {
-            plan: _bwPlan,
-            current_period_end: _bwPEnd,
-            razorpay_payment_id: (_bwEntity && _bwEntity.id && _bwEntity.id.indexOf('pay_') === 0) ? _bwEntity.id : null,
-            razorpay_subscription_id: (_bwEntity && _bwEntity.id && _bwEntity.id.indexOf('sub_') === 0) ? _bwEntity.id : null
-          };
-          var _bwPResult = await createFirmFromPending(env, _bwPendingId, _bwPPayInfo, ctx);
-          if (_bwPResult.firmCode) _bwFirm = _bwPResult.firmCode;
-        }
-      }
-
-      await logBillingEvent(env, _bwEventId, _bwId, _bwFirm, _bwRaw);
-
-      if (!_bwFirm) return jsonResponse({ ok: true, skipped: 'no_firm_code' });
-
-      var _bwNow = new Date().toISOString();
-
-      /* Handle each event type */
-      if (_bwId === 'subscription.activated' || _bwId === 'subscription.charged') {
-        var _bwEnd = null;
-        if (_bwEntity && _bwEntity.current_end) _bwEnd = new Date(_bwEntity.current_end * 1000).toISOString();
-        var _bwUpd = { status: 'active', plan: 'monthly' };
-        if (_bwEnd) _bwUpd.current_period_end = _bwEnd;
-        if (_bwEntity && _bwEntity.id) _bwUpd.razorpay_subscription_id = _bwEntity.id;
-        var _bwExist = await getBilling(env, _bwFirm);
-        if (!_bwExist || !_bwExist.first_paid_at) _bwUpd.first_paid_at = _bwNow;
-        _bwUpd.cancel_at_period_end = 0;
-        await upsertBilling(env, _bwFirm, _bwUpd);
-        /* Auto-enable morning email on first activation */
-        try { await saveFirmSetting(env, _bwFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
-        /* Upgrade Sonnet preview profile to full Opus intelligence (if needed) */
-        try {
-          var _bwProfile = await getLeadProfile(env, _bwFirm);
-          if (_bwProfile && _bwProfile.source === 'sonnet_preview') {
-            var _bwActivCost = newCostAccum();
-            var _bwDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
-            var _bwUpgraded = await upgradeToIntelligenceProfile(env, _bwFirm, _bwProfile, _bwActivCost);
-            await flushCost(env, _bwDay + ':activation', _bwFirm, _bwActivCost);
-            if (_bwUpgraded) console.log(JSON.stringify({ opusUpgrade: _bwFirm, routes: (_bwUpgraded.routes || []).length, costUsd: _bwActivCost.usd.toFixed(4) }));
-          }
-        } catch (_bwUpErr) { console.log(JSON.stringify({ opusUpgradeError: _bwFirm, error: String(_bwUpErr.message || _bwUpErr).slice(0, 200) })); }
-        /* Send payment-received email (dedupe: once per firm+payment) */
-        var _bwPayId = (_bwEntity && _bwEntity.id) || 'sub';
-        var _bwPaidDedup = 'email:paid:' + _bwFirm + ':' + _bwPayId;
-        if (!(await env.G7_KV.get(_bwPaidDedup))) {
-          await kvPut(env, _bwPaidDedup, '1', { expirationTtl: 30 * 86400 });
-          var _bwPUser = await env.G7_KV.get('auth:users:' + _bwFirm, 'json') || {};
-          if (_bwPUser.recoveryEmail) {
-            var _bwPState = await env.G7_KV.get('firms:' + _bwFirm + ':scout_state', 'json');
-            var _bwPIsQuick = _bwPState && _bwPState.businessData && _bwPState.businessData.quickPath;
-            var _bwPMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: 'monthly', isQuickPath: _bwPIsQuick });
-            ctx.waitUntil(sendEmail(env, _bwPUser.recoveryEmail, _bwPMail.subject, _bwPMail.text, _bwPMail.html, {}, { fromName: 'Scout by G7' }));
-          }
-        }
-      } else if (_bwId === 'payment.captured') {
-        /* One-time yearly order */
-        var _bwNotes = (_bwEntity && _bwEntity.notes) || {};
-        if (_bwNotes.plan === 'yearly' || _bwNotes.plan === 'annual') {
-          var _bwYEnd = new Date(Date.now() + 365 * 86400000).toISOString();
-          var _bwYUpd = { status: 'active', plan: 'yearly', current_period_end: _bwYEnd };
-          if (_bwEntity && _bwEntity.id) _bwYUpd.razorpay_payment_id = _bwEntity.id;
-          var _bwYExist = await getBilling(env, _bwFirm);
-          if (!_bwYExist || !_bwYExist.first_paid_at) _bwYUpd.first_paid_at = _bwNow;
-          _bwYUpd.cancel_at_period_end = 0;
-          await upsertBilling(env, _bwFirm, _bwYUpd);
-          /* Auto-enable morning email on first activation */
-          try { await saveFirmSetting(env, _bwFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
-          /* Upgrade Sonnet preview profile to full Opus intelligence (if needed) */
-          try {
-            var _bwYProf = await getLeadProfile(env, _bwFirm);
-            if (_bwYProf && _bwYProf.source === 'sonnet_preview') {
-              var _bwYActCost = newCostAccum();
-              var _bwYDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
-              var _bwYUpgraded = await upgradeToIntelligenceProfile(env, _bwFirm, _bwYProf, _bwYActCost);
-              await flushCost(env, _bwYDay + ':activation', _bwFirm, _bwYActCost);
-              if (_bwYUpgraded) console.log(JSON.stringify({ opusUpgrade: _bwFirm, routes: (_bwYUpgraded.routes || []).length, costUsd: _bwYActCost.usd.toFixed(4) }));
-            }
-          } catch (_bwYUpErr) { console.log(JSON.stringify({ opusUpgradeError: _bwFirm, error: String(_bwYUpErr.message || _bwYUpErr).slice(0, 200) })); }
-          /* Send payment-received email for yearly (dedupe) */
-          var _bwYPayId = (_bwEntity && _bwEntity.id) || 'order';
-          var _bwYPaidDedup = 'email:paid:' + _bwFirm + ':' + _bwYPayId;
-          if (!(await env.G7_KV.get(_bwYPaidDedup))) {
-            await kvPut(env, _bwYPaidDedup, '1', { expirationTtl: 30 * 86400 });
-            var _bwYPUser = await env.G7_KV.get('auth:users:' + _bwFirm, 'json') || {};
-            if (_bwYPUser.recoveryEmail) {
-              var _bwYState = await env.G7_KV.get('firms:' + _bwFirm + ':scout_state', 'json');
-              var _bwYIsQuick = _bwYState && _bwYState.businessData && _bwYState.businessData.quickPath;
-              var _bwYMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: 'yearly', isQuickPath: _bwYIsQuick });
-              ctx.waitUntil(sendEmail(env, _bwYPUser.recoveryEmail, _bwYMail.subject, _bwYMail.text, _bwYMail.html, {}, { fromName: 'Scout by G7' }));
-            }
-          }
-        }
-      } else if (_bwId === 'subscription.pending' || _bwId === 'payment.failed') {
-        await upsertBilling(env, _bwFirm, { status: 'past_due' });
-        /* Send payment failed email */
-        var _bwUser = await env.G7_KV.get('auth:users:' + _bwFirm, 'json') || {};
-        if (_bwUser.recoveryEmail) {
-          var _bwFSubj = 'Payment failed — update your payment method';
-          var _bwFHtml = emailShell({
-            siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
-            headerLabel: 'Scout',
-            greeting: '<div style="font-size:18px;color:#111;margin-top:8px">Your payment could not be processed.</div>',
-            textGreeting: 'Your payment could not be processed.\n\n',
-            htmlParts: [emailRow('Please update your payment method to keep getting leads and emails.'), emailGreyRow('Your features will pause in 3 days if payment is not updated.')],
-            textParts: ['Please update your payment method to keep getting leads and emails.\nYour features will pause in 3 days if payment is not updated.'],
-            mainButton: { url: (env.SITE_URL || 'https://gsevnservices.in').replace(/\/$/, '') + '/scout/settings.html#plan', label: 'Update Payment' },
-            footerLine: 'Please update your payment.'
-          });
-          ctx.waitUntil(sendEmail(env, _bwUser.recoveryEmail, _bwFSubj, _bwFHtml.text, _bwFHtml.html, {}, { fromName: 'Scout by G7' }));
-        }
-      } else if (_bwId === 'subscription.halted') {
-        await upsertBilling(env, _bwFirm, { status: 'expired' });
-      } else if (_bwId === 'subscription.cancelled') {
-        await upsertBilling(env, _bwFirm, { status: 'cancelled', cancel_at_period_end: 1 });
-        /* Send cancelled email */
-        var _bwCUser = await env.G7_KV.get('auth:users:' + _bwFirm, 'json') || {};
-        if (_bwCUser.recoveryEmail) {
-          var _bwBill = await getBilling(env, _bwFirm);
-          var _bwEndDate = (_bwBill && _bwBill.current_period_end) ? _bwBill.current_period_end.slice(0, 10) : 'your period end';
-          var _bwCSubj = 'Your Scout plan has been cancelled';
-          var _bwCHtml = emailShell({
-            siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
-            headerLabel: 'Scout',
-            greeting: '<div style="font-size:18px;color:#111;margin-top:8px">Your plan has been cancelled.</div>',
-            textGreeting: 'Your plan has been cancelled.\n\n',
-            htmlParts: [emailRow('You still have access until <strong>' + escEmail(_bwEndDate) + '</strong>.'), emailGreyRow('After that, leads and emails will stop.')],
-            textParts: ['You still have access until ' + _bwEndDate + '.\nAfter that, leads and emails will stop.'],
-            mainButton: { url: (env.SITE_URL || 'https://gsevnservices.in').replace(/\/$/, '') + '/scout/settings.html#plan', label: 'View Plan' },
-            footerLine: 'Your plan ends on ' + _bwEndDate + '.'
-          });
-          ctx.waitUntil(sendEmail(env, _bwCUser.recoveryEmail, _bwCSubj, _bwCHtml.text, _bwCHtml.html, {}, { fromName: 'Scout by G7' }));
-        }
-      } else if (_bwId === 'refund.processed') {
-        await upsertBilling(env, _bwFirm, { status: 'refunded', refunded_at: _bwNow });
-        /* Send refunded email */
-        var _bwRUser = await env.G7_KV.get('auth:users:' + _bwFirm, 'json') || {};
-        if (_bwRUser.recoveryEmail) {
-          var _bwRSubj = 'Your refund has been processed';
-          var _bwRHtml = emailShell({
-            siteUrl: (env.SITE_URL || '').replace(/\/$/, ''),
-            headerLabel: 'Scout',
-            greeting: '<div style="font-size:18px;color:#111;margin-top:8px">Your refund is on its way.</div>',
-            textGreeting: 'Your refund is on its way.\n\n',
-            htmlParts: [emailRow('The full amount will be credited to your account within 5–7 business days.'), emailGreyRow('Your plan access has ended.')],
-            textParts: ['The full amount will be credited to your account within 5-7 business days.\nYour plan access has ended.'],
-            mainButton: { url: (env.SITE_URL || 'https://gsevnservices.in').replace(/\/$/, '') + '/scout/settings.html#plan', label: 'View Account' },
-            footerLine: 'Refund processed.'
-          });
-          ctx.waitUntil(sendEmail(env, _bwRUser.recoveryEmail, _bwRSubj, _bwRHtml.text, _bwRHtml.html, {}, { fromName: 'Scout by G7' }));
-        }
-      }
-
-      return jsonResponse({ ok: true, event: _bwId, firm: _bwFirm });
+      await logBillingEvent(env, _bwEventId, _bwType, _bwOut.firm || '', _bwRaw);
+      return jsonResponse(Object.assign({ ok: true, event: _bwType }, _bwOut));
     }
 
     // ── POST /billing/cancel — cancel at end of period ──
@@ -15871,18 +15970,15 @@ export default {
       var _bcanSess = await validateSession(request, env);
       if (!_bcanSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _bcanBill = await getBilling(env, _bcanSess.firmCode);
-      if (!_bcanBill || _bcanBill.status !== 'active') return jsonResponse({ error: 'No active plan to cancel' }, 400);
+      if (!_bcanBill || (_bcanBill.status !== 'active' && _bcanBill.status !== 'past_due')) return jsonResponse({ error: 'No active plan to cancel' }, 400);
 
-      if (_bcanBill.plan === 'monthly' && _bcanBill.razorpay_subscription_id && env.RAZORPAY_KEY_ID && env.RAZORPAY_KEY_SECRET) {
-        /* Cancel subscription at period end via Razorpay API */
-        var _bcanAuth = 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET);
-        try {
-          await fetch('https://api.razorpay.com/v1/subscriptions/' + _bcanBill.razorpay_subscription_id + '/cancel', {
-            method: 'POST',
-            headers: { 'Authorization': _bcanAuth, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cancel_at_cycle_end: 1 })
-          });
-        } catch (e) {}
+      /* Only say "cancelled" once Razorpay confirms it will stop charging */
+      if (_bcanBill.plan === 'monthly' && _bcanBill.razorpay_subscription_id && !_bcanBill.cancel_at_period_end) {
+        var _bcanRes = await cancelRazorpaySubscription(env, _bcanBill.razorpay_subscription_id, true);
+        if (!_bcanRes.ok) {
+          await recordError(env, { source: 'worker', route: 'billing/cancel', firmCode: _bcanSess.firmCode, kind: 'cancel_failed', message: _bcanRes.error });
+          return jsonResponse({ error: 'Your plan is NOT cancelled yet: our payment provider did not respond. Please try again in a few minutes.' }, 502);
+        }
       }
 
       await upsertBilling(env, _bcanSess.firmCode, { cancel_at_period_end: 1 });
@@ -15905,6 +16001,12 @@ export default {
       if (_brNowMs - _brFirstMs > 7 * 86400000) return jsonResponse({ error: 'Refund window (7 days) has passed' }, 400);
 
       /* Issue refund via Razorpay API */
+      /* Older monthly firms may have no payment ID saved: ask Razorpay for it */
+      if (!_brBill.razorpay_payment_id && _brBill.razorpay_subscription_id) {
+        var _brInv = await razorpayApi(env, 'GET', 'invoices?subscription_id=' + _brBill.razorpay_subscription_id);
+        var _brPaid = ((_brInv.body && _brInv.body.items) || []).filter(function(i) { return i.status === 'paid' && i.payment_id; })[0];
+        if (_brPaid) _brBill.razorpay_payment_id = _brPaid.payment_id;
+      }
       if (!_brBill.razorpay_payment_id || !env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
         return jsonResponse({ error: 'Cannot process refund — missing payment info' }, 400);
       }
@@ -15925,19 +16027,12 @@ export default {
         return jsonResponse({ error: 'Unexpected Razorpay response — no refund ID' }, 502);
       }
 
-      /* Cancel subscription if monthly */
-      if (_brBill.plan === 'monthly' && _brBill.razorpay_subscription_id) {
-        try {
-          await fetch('https://api.razorpay.com/v1/subscriptions/' + _brBill.razorpay_subscription_id + '/cancel', {
-            method: 'POST',
-            headers: { 'Authorization': _brAuth, 'Content-Type': 'application/json' },
-            body: JSON.stringify({ cancel_at_cycle_end: 0 })
-          });
-        } catch (e) {}
-      }
-
       var _brNow = new Date().toISOString();
-      await upsertBilling(env, _brSess.firmCode, { status: 'refunded', refunded_at: _brNow, razorpay_refund_id: _brRefId });
+      await upsertBilling(env, _brSess.firmCode, { status: 'refunded', refunded_at: _brNow, razorpay_refund_id: _brRefId, razorpay_payment_id: _brBill.razorpay_payment_id });
+      /* Stop the monthly subscription. The queue keeps trying if Razorpay is down. */
+      if (_brBill.razorpay_subscription_id) {
+        await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: _brSess.firmCode, subscriptionId: _brBill.razorpay_subscription_id });
+      }
       await logBillingEvent(env, 'refund_' + Date.now(), 'user.refund', _brSess.firmCode, { refundId: _brRefId });
       return jsonResponse({ ok: true, status: 'refunded', refundId: _brRefId });
     }
@@ -16087,47 +16182,15 @@ export default {
       var _twbFirm = String(_twbBody.firmCode || '').toUpperCase().trim();
       if (!_twbFirm) return jsonResponse({ error: 'firmCode is required' }, 400);
       var _twbPlan = String(_twbBody.plan || 'monthly').toLowerCase();
-      var _twbNow = new Date().toISOString();
       var _twbEnd = _twbPlan === 'yearly'
         ? new Date(Date.now() + 365 * 86400000).toISOString()
         : new Date(Date.now() + 30 * 86400000).toISOString();
 
-      /* Activate billing (same as real webhook) */
-      var _twbExist = await getBilling(env, _twbFirm);
-      var _twbUpd = { status: 'active', plan: _twbPlan, current_period_end: _twbEnd, cancel_at_period_end: 0 };
-      if (!_twbExist || !_twbExist.first_paid_at) _twbUpd.first_paid_at = _twbNow;
-      await upsertBilling(env, _twbFirm, _twbUpd);
+      /* Same activation as the real webhook, without a Razorpay payment */
+      var _twbAct = await activateFirm(env, ctx, _twbFirm, { plan: _twbPlan === 'yearly' ? 'yearly' : 'monthly', periodEnd: _twbEnd });
+      if (_twbAct.error) return jsonResponse({ error: _twbAct.error }, _twbAct.status);
       await logBillingEvent(env, 'test_' + Date.now(), _twbEvent, _twbFirm, { by: 'admin_test_webhook', plan: _twbPlan });
-      /* Auto-enable morning email */
-      try { await saveFirmSetting(env, _twbFirm, 'morningEmail', { on: true, time: '08:00' }); } catch (_) {}
-
-      /* Upgrade Sonnet preview profile to full Opus intelligence (if needed) */
-      var _twbOpusUpgraded = false;
-      var _twbOpusCost = 0;
-      try {
-        var _twbProfile = await getLeadProfile(env, _twbFirm);
-        if (_twbProfile && _twbProfile.source === 'sonnet_preview') {
-          var _twbActCost = newCostAccum();
-          var _twbDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
-          var _twbUpgraded = await upgradeToIntelligenceProfile(env, _twbFirm, _twbProfile, _twbActCost);
-          await flushCost(env, _twbDay + ':activation', _twbFirm, _twbActCost);
-          if (_twbUpgraded) { _twbOpusUpgraded = true; _twbOpusCost = parseFloat(_twbActCost.usd.toFixed(4)); }
-        }
-      } catch (_twbUpErr) { console.log(JSON.stringify({ opusUpgradeError: _twbFirm, error: String(_twbUpErr.message || _twbUpErr).slice(0, 200) })); }
-
-      /* Send payment-received email (same as real webhook) */
-      var _twbEmailId = '';
-      var _twbUser = await env.G7_KV.get('auth:users:' + _twbFirm, 'json') || {};
-      var _twbTo = _twbBody.email || _twbUser.recoveryEmail;
-      if (_twbTo) {
-        var _twbState = await env.G7_KV.get('firms:' + _twbFirm + ':scout_state', 'json');
-        var _twbIsQuick = _twbState && _twbState.businessData && _twbState.businessData.quickPath;
-        var _twbMail = buildPaymentEmail({ siteUrl: env.SITE_URL, plan: _twbPlan, isQuickPath: _twbIsQuick });
-        var _twbRes = await sendEmail(env, _twbTo, _twbMail.subject, _twbMail.text, _twbMail.html, {}, { fromName: 'Scout by G7' });
-        _twbEmailId = (_twbRes && _twbRes.id) || '';
-      }
-
-      return jsonResponse({ ok: true, event: _twbEvent, firm: _twbFirm, plan: _twbPlan, status: 'active', periodEnd: _twbEnd, emailId: _twbEmailId, opusUpgraded: _twbOpusUpgraded, opusCostUsd: _twbOpusCost, isQuickPath: !!(await env.G7_KV.get('firms:' + _twbFirm + ':scout_state', 'json') || {}).businessData?.quickPath });
+      return jsonResponse({ ok: true, event: _twbEvent, firm: _twbFirm, plan: _twbPlan, status: 'active', periodEnd: _twbEnd });
     }
 
     // ── POST /admin/d1 — dev-only: read-only D1 query for diagnostics ──
@@ -16917,7 +16980,7 @@ export default {
       try {
         await env.DB.prepare("UPDATE billing SET status = 'expired', updated_at = datetime('now') WHERE plan = 'yearly' AND status = 'active' AND current_period_end < datetime('now')").run();
         await env.DB.prepare("UPDATE billing SET status = 'expired', updated_at = datetime('now') WHERE status = 'active' AND current_period_end IS NOT NULL AND current_period_end < datetime('now', '-3 days')").run();
-        await env.DB.prepare("UPDATE billing SET status = 'expired', updated_at = datetime('now') WHERE status = 'past_due' AND updated_at < datetime('now', '-3 days')").run();
+        await env.DB.prepare("UPDATE billing SET status = 'expired', updated_at = datetime('now') WHERE status = 'past_due' AND datetime(COALESCE(past_due_since, updated_at)) < datetime('now', '-3 days') AND (current_period_end IS NULL OR datetime(current_period_end) < datetime('now', '-1 day'))").run();
         await env.DB.prepare("UPDATE billing SET status = 'expired', updated_at = datetime('now') WHERE status = 'cancelled' AND cancel_at_period_end = 1 AND current_period_end < datetime('now')").run();
         var _billingRemRows = await env.DB.prepare(
           "SELECT firm_code, current_period_end FROM billing WHERE plan = 'yearly' AND status = 'active' AND current_period_end BETWEEN datetime('now', '+2 days') AND datetime('now', '+4 days')"
@@ -17054,6 +17117,13 @@ export default {
       try {
         _anthropicColo = 'queue';
         console.log(JSON.stringify({ queue_job: job.type, firm: job.firmCode, day: job.day, slot: job.slot, attempt: msg.attempts + 1 }));
+
+        /* Billing jobs: an old subscription must be cancelled even if the firm is no longer active */
+        if (job.type === 'opus_upgrade' || job.type === 'cancel_subscription') {
+          await runBillingJob(env, job);
+          msg.ack();
+          continue;
+        }
 
         /* Guard: skip deleted/inactive firms */
         var _qFirmActive = await _isFirmActiveForEmail(env, job.firmCode);
