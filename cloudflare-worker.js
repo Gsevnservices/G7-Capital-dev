@@ -3296,12 +3296,10 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   var _meActive = await _isFirmActiveForEmail(env, firmCode);
   if (!_meActive) return { status: 'firm_inactive' };
 
-  /* Guard: only send during morning window (06:00–11:00 IST).
+  /* Guard: only send during the morning window (06:00–11:00 IST, see _morningOpen).
      A dry run sends nothing, so it may preview at any hour. */
-  var _meIst = new Date(Date.now() + 5.5 * 3600000);
-  var _meIstHour = _meIst.getUTCHours();
-  if (!dryRun && (_meIstHour < 6 || _meIstHour >= 11)) {
-    console.log(JSON.stringify({ morning_email_outside_window: firmCode, istHour: _meIstHour }));
+  if (!dryRun && !_morningOpen(mePref.time)) {
+    console.log(JSON.stringify({ morning_email_outside_window: firmCode, istMinutes: _istMinutes() }));
     return { status: 'outside_morning_window' };
   }
 
@@ -10582,6 +10580,22 @@ async function _collectActiveFirms(env) {
   return firms;
 }
 
+/* Morning emails go out from 06:00 to 11:00 IST. A firm that chose a late time
+   gets one hour after it, so 11:00 itself works and can be retried at 11:30. */
+var MORNING_FROM = 360, MORNING_TO = 660;
+function _istMinutes() {
+  var t = new Date(Date.now() + 5.5 * 3600000);
+  return t.getUTCHours() * 60 + t.getUTCMinutes();
+}
+function _morningOpen(emailTime) {
+  var now = _istMinutes();
+  return now >= MORNING_FROM && now < Math.max(MORNING_TO, _slotToMinutes(emailTime || '08:00') + 60);
+}
+/* The weekly email: Mondays, from the firm's own email time (later slots only catch up) */
+function _weeklyDue(slot, emailTime) {
+  return new Date(Date.now() + 5.5 * 3600000).getUTCDay() === 1 && _slotToMinutes(slot) >= _slotToMinutes(emailTime) && _morningOpen(emailTime);
+}
+
 /* Lead runs that ended without a real try (Google or the AI was down, or the
    business was not set up yet). They are run again on the next cron slot. */
 var LEAD_RETRY = ['search_failed', 'profile_failed', 'no_context', 'budget_exceeded', 'error'];
@@ -14901,6 +14915,10 @@ export default {
         if (_beErr) return jsonResponse({ error: _beErr }, 409);
         user.recoveryEmail = email;
       }
+      /* Fix both choices first, so changing one can never switch the other */
+      const _beNow = emailPrefs(user);
+      user.emailActions = _beNow.actions;
+      user.emailNews = _beNow.news;
       if (typeof body.on === 'boolean' && typeof body.actions !== 'boolean' && typeof body.news !== 'boolean') {
         user.emailActions = body.on;
         user.emailNews = body.on;
@@ -14912,7 +14930,10 @@ export default {
       await kvPut(env,key, JSON.stringify(user));
       /* Save morningEmail to D1 if provided */
       if (body.morningEmail && typeof body.morningEmail === 'object') {
-        var _meNew = { on: body.morningEmail.on !== false, time: body.morningEmail.time || '08:00' };
+        /* Only the times offered on the page: every half hour from 06:00 to 11:00 */
+        var _meTime = String(body.morningEmail.time || '');
+        if (!/^(0[6-9]|10):[03]0$|^11:00$/.test(_meTime)) _meTime = '08:00';
+        var _meNew = { on: body.morningEmail.on !== false, time: _meTime };
         await saveFirmSetting(env, session.firmCode, 'morningEmail', _meNew);
       }
       /* Save weeklyEmail to D1 if provided */
@@ -15220,6 +15241,15 @@ export default {
         _qaExistingState.scout_pending_result = JSON.stringify(_qaPendingResult);
         _qaExistingState.businessData = _qaBizData;
         await kvPut(env, 'firms:' + _qaSess.firmCode + ':scout_state', JSON.stringify(_qaExistingState));
+
+        /* Scout's Move is part of the morning leads email unless the owner turns it off.
+           The news email keeps its own setting. */
+        var _qaUser = await env.G7_KV.get('auth:users:' + _qaSess.firmCode, 'json');
+        if (_qaUser && typeof _qaUser.emailActions !== 'boolean') {
+          _qaUser.emailNews = emailPrefs(_qaUser).news;
+          _qaUser.emailActions = true;
+          await kvPut(env, 'auth:users:' + _qaSess.firmCode, JSON.stringify(_qaUser));
+        }
 
         /* Now run the free lead preview */
         var _qaPreview = await runFreeLeadPreview(env, _qaSess.firmCode, _qaCost);
@@ -15919,6 +15949,9 @@ export default {
         const key = 'auth:users:' + firmCode;
         const user = await env.G7_KV.get(key, 'json');
         if (user) {
+          const _unNow = emailPrefs(user);
+          user.emailActions = _unNow.actions;
+          user.emailNews = _unNow.news;
           if (type === 'actions') {
             user.emailActions = false;
             stoppedLabel = 'Scout\u2019s Move section in the morning email';
@@ -17360,6 +17393,7 @@ export default {
 
       /* Weekly email jobs */
       for (var _wi = 0; _wi < _allFirms.length; _wi++) {
+        if (!_weeklyDue(_slot, _allFirms[_wi].emailTime)) continue;
         await env.CRON_QUEUE.send({ type: 'weekly', firmCode: _allFirms[_wi].firmCode, day: day, slot: _slot });
         _enqueued.weekly++;
       }
@@ -17437,6 +17471,7 @@ export default {
       var _inlineWeReport = [];
       for (var _fwi = 0; _fwi < _allFirms.length; _fwi++) {
         if (Date.now() - _t0 > WALL_BUDGET) break;
+        if (!_weeklyDue(_slot, _allFirms[_fwi].emailTime)) continue;
         var _fwFirm = _allFirms[_fwi].firmCode;
         try {
           var _fwResult = await sendWeeklyEmail(env, _fwFirm, {});
@@ -17506,17 +17541,12 @@ export default {
 
       /* Catch-up: firms past their email time with no morning email sent */
       var _catchupReport = { processed: 0, remaining: 0 };
-      /* Guard: only run catch-up during morning window (06:00–11:00 IST) */
-      var _cuIst = new Date(Date.now() + 5.5 * 3600000);
-      var _cuIstHour = _cuIst.getUTCHours();
-      if (_cuIstHour < 6 || _cuIstHour >= 11) {
-        report.phases.catchup = { skipped: 'outside_morning_window', istHour: _cuIstHour };
-      } else {
+      /* Only during each firm's morning window */
       var _catchupFirms = [];
       for (var _fci = 0; _fci < _allFirms.length; _fci++) {
         var _fcf = _allFirms[_fci];
         if (!_fcf.emailOn) continue;
-        if (_slotToMinutes(_fcf.emailTime) >= _slotToMinutes(_slot)) continue;
+        if (_slotToMinutes(_fcf.emailTime) >= _slotToMinutes(_slot) || !_morningOpen(_fcf.emailTime)) continue;
         if (await emailAlreadySent(env, _fcf.firmCode, day, 'morning')) continue;
         _catchupFirms.push(_fcf);
       }
@@ -17541,42 +17571,10 @@ export default {
         _catchupReport.remaining = _inlineCatchupPending.length;
       }
       report.phases.catchup = _catchupReport;
-      } /* end morning-window else */
     }
 
-    /* 5. Prod-only blocks — weekly proof, expire, creators, rank */
+    /* 5. Prod-only blocks — expire, creators, rank */
     if (env.ENVIRONMENT !== 'dev') {
-      /* Weekly proof email: Mondays only, in the morning email time slot */
-      var _weReport = [];
-      var _prodHour = ist.getHours();
-      if (ist.getDay() === 1 && _prodHour >= 6 && _prodHour <= 11) {
-        var weCursor;
-        do {
-          var wePage = await env.G7_KV.list({ prefix: 'scout:leadprofile:', cursor: weCursor });
-          for (var _wk of wePage.keys) {
-            if (_wk.name.indexOf(':src:') !== -1) continue;
-            var _wFirm = _wk.name.slice('scout:leadprofile:'.length);
-            if (!_wFirm) continue;
-            var _wfDelUser = await env.G7_KV.get('auth:users:' + _wFirm, 'json');
-            if (_wfDelUser && _wfDelUser.deleted_at) { _weReport.push({ firm: _wFirm, status: 'deleted' }); continue; }
-            var _wfBill = await isBillingActive(env, _wFirm);
-            if (!_wfBill) { _weReport.push({ firm: _wFirm, status: 'no_billing' }); continue; }
-            try {
-              var _wePref = await getFirmSetting(env, _wFirm, 'morningEmail');
-              if (!_wePref) _wePref = { on: true, time: '08:00' };
-              if (_wePref.time !== _slot) { _weReport.push({ firm: _wFirm, status: 'not_this_slot' }); continue; }
-              var _weResult = await sendWeeklyEmail(env, _wFirm, {});
-              _weReport.push({ firm: _wFirm, status: _weResult.status, stats: _weResult.stats });
-            } catch (e) {
-              _weReport.push({ firm: _wFirm, status: 'error', error: String(e.message || e).slice(0, 200) });
-              try { await recordError(env, { source: 'worker', route: 'cron/weekly-email', firmCode: _wFirm, kind: 'weekly_email', message: String(e.message || e) }); } catch(e2) {}
-            }
-          }
-          weCursor = wePage.list_complete ? undefined : wePage.cursor;
-        } while (weCursor);
-      }
-      report.weeklyEmail = _weReport;
-
       /* Expire old leads: stage=found older than 7 IST days -> stage=expired */
       var _expireCutoff = new Date(Date.now() + 5.5 * 3600000 - 7 * 86400000).toISOString().slice(0, 10);
       var _expireCount = 0;
@@ -17692,11 +17690,12 @@ export default {
       }
     }
 
-    /* 7. Free-nudge emails — both dev and prod */
+    /* 7. Free-nudge emails — both dev and prod, only between 06:00 and 11:00 IST */
     var _nudgeReport = [];
+    var _nudgeOpen = _istMinutes() >= MORNING_FROM && _istMinutes() < MORNING_TO;
     try {
       var _nudgeCursor;
-      do {
+      if (_nudgeOpen) do {
         var _nudgePage = await env.G7_KV.list({ prefix: 'scout:freelead:', cursor: _nudgeCursor });
         for (var _nk of _nudgePage.keys) {
           var _nFirm = _nk.name.slice('scout:freelead:'.length);
@@ -17711,6 +17710,7 @@ export default {
           var _nUser = await env.G7_KV.get('auth:users:' + _nFirm, 'json');
           if (!_nUser || !_nUser.recoveryEmail) { _nudgeReport.push({ firm: _nFirm, status: 'no_email' }); continue; }
           if (_nUser.deleted_at) { _nudgeReport.push({ firm: _nFirm, status: 'deleted' }); continue; }
+          if (_nUser.cronPaused) { _nudgeReport.push({ firm: _nFirm, status: 'paused' }); continue; }
           if (_nUser.emailOptOut) { _nudgeReport.push({ firm: _nFirm, status: 'unsubscribed' }); continue; }
           var _nFirstName = (_nUser.contactName || '').split(' ')[0];
           var _nGroupName = (_nPreview.unlockedLead && _nPreview.unlockedLead.group) || (_nPreview.groups && _nPreview.groups[0]) || 'business';

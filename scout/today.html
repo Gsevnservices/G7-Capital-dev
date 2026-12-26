@@ -478,11 +478,11 @@ function finishRenderLeads(data) {
     if (data.generatedAt) {
       document.getElementById('pageSub').textContent = 'All done for today';
       document.getElementById('emptyTitle').textContent = 'All leads handled \u2714';
-      document.getElementById('emptyText').textContent = 'Next 5 arrive tomorrow at 6 AM.';
+      document.getElementById('emptyText').textContent = 'Next 5 arrive tomorrow at 8 AM.';
     } else {
       document.getElementById('pageSub').textContent = '';
       document.getElementById('emptyTitle').textContent = 'No leads yet';
-      document.getElementById('emptyText').textContent = 'New leads arrive each morning around 6 AM.';
+      document.getElementById('emptyText').textContent = 'New leads arrive each morning around 8 AM.';
     }
     loadStatsWithReplyRate();
     return;
