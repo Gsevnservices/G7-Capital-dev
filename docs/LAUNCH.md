@@ -577,7 +577,7 @@ Known small faults, left on purpose until after launch.
 
 | Severity | Fault | Where |
 |---|---|---|
-| Medium | A firm with few areas can get no leads for several days. If a refresh leaves 2 or fewer groups on (because the owner has the rest off), the next refresh waits 7 days. In a 16-day test, days 4-7 and 11-14 had no leads. The wait is there so we don't pay for an Opus refresh almost daily. | `_runLeadsV2`, `refreshFailedAt` after a refresh |
+| Medium | A firm with few areas and only 1 or 2 groups on after a refresh can still get 2 short mornings (0 or 1 lead) before the next refresh. After 2 short mornings (under 5 leads) the refresh is allowed after 2 days instead of 7. In a 16-day test: 6 short mornings, was 9. Getting 5 every day would need a refresh about every 3 days. | `refreshWaitMs`, `_runLeadsV2` |
 | Medium | A group the owner turned off can come back under a new name when Google's place type also differs: "Dentists" off, "Dental Clinics" on; "Corporate Offices" off, "IT Companies" on. The AI is told not to do this, but for choices made before 27 Dec 2026 the first refresh does not tell it. | `ownerSaidNo`, `ownerOffNote` |
 | Low | Same, in an AI outage for a firm whose profile is missing: "Fitness Centres" off, "Gyms" on (the plain profile has no place types). | `plainLeadProfile` |
 | Low | Free leads: part of a group name can stay ("Gyms love us" for "Gyms & Fitness Centres"). | `hideGroupNames` |
