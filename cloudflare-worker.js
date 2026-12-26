@@ -936,6 +936,8 @@ var PAID_LIMITS = {
 };
 
 function limitResponse(feature, plan, used, limit, period, message, reason) {
+  /* No plan: nothing was "used up", so never say so */
+  if (plan === 'none' && !reason) message = feature === 'ask' ? 'Ask Scout is part of the Scout plan. Start your plan to ask questions.' : 'This is part of the Scout plan. Start your plan to use it.';
   var paid = PAID_LIMITS[feature] || {};
   var resetsAt = (period === 'day') ? _istMidnight()
     : (period === 'month') ? _istMonthStart()
@@ -2100,6 +2102,20 @@ function linkIntroLine(industry, lang) {
   if (lang === 'Hindi') return isFood ? 'हमारा मेन्यू देखें:' : 'हमें यहाँ देखें:';
   if (lang === 'Hinglish') return isFood ? 'Hamara menu dekho:' : 'Hume yahan dekho:';
   return isFood ? 'Our menu:' : 'See us here:';
+}
+
+/* "My link": returns a function that adds the owner's tracked link to one lead's
+   first message. Does nothing when the link is off or already there. */
+async function myLinkAdder(env, firmCode, lang) {
+  var ml = null;
+  try { ml = await getFirmSetting(env, firmCode, 'myLink'); } catch (e) {}
+  if (!ml || !ml.on || !ml.url) return async function() {};
+  var intro = linkIntroLine(await resolveIndustryForFirm(env, firmCode), lang);
+  return async function(leadId, messages) {
+    if (!messages || !messages.first || messages.first.indexOf('/go/') !== -1) return;
+    var go = await getOrCreateLeadLink(env, firmCode, leadId, ml.url);
+    if (go) messages.first += '\n\n' + intro + '\n' + go;
+  };
 }
 
 /* Read setup state from D1 (one row per step + meta row).
@@ -3727,7 +3743,7 @@ async function sendWeeklyEmail(env, firmCode, opts) {
 
     /* Won: customer_events type='stage_change' to_stage='won' this week */
     var wonR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'won' AND at >= ? AND at < ?"
+      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage IN ('won','joined') AND at >= ? AND at < ?"
     ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
     stats.won = (wonR && wonR.c) || 0;
 
@@ -3748,7 +3764,7 @@ async function sendWeeklyEmail(env, firmCode, opts) {
     prevStats.replied = (prevRepliedR && prevRepliedR.c) || 0;
 
     var prevWonR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'won' AND at >= ? AND at < ?"
+      "SELECT COUNT(*) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage IN ('won','joined') AND at >= ? AND at < ?"
     ).bind(firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
     prevStats.won = (prevWonR && prevWonR.c) || 0;
 
@@ -3756,8 +3772,8 @@ async function sendWeeklyEmail(env, firmCode, opts) {
     var winsR = await env.DB.prepare(
       "SELECT c.name FROM customers c INNER JOIN customer_events e ON c.firm_code = e.firm_code AND c.id = e.customer_id " +
       "WHERE c.firm_code = ? AND c.deleted_at IS NULL AND (json_extract(c.data, '$.test') IS NULL OR json_extract(c.data, '$.test') != 1) " +
-      "AND e.type = 'stage_change' AND (e.to_stage = 'won' OR e.to_stage = 'replied') " +
-      "AND e.at >= ? AND e.at < ? ORDER BY CASE WHEN e.to_stage = 'won' THEN 0 ELSE 1 END, e.at DESC LIMIT 3"
+      "AND e.type = 'stage_change' AND e.to_stage IN ('won','joined','replied') " +
+      "AND e.at >= ? AND e.at < ? ORDER BY CASE WHEN e.to_stage IN ('won','joined') THEN 0 ELSE 1 END, e.at DESC LIMIT 3"
     ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').all();
     topWins = ((winsR && winsR.results) || []).map(function(r) { return r.name; });
   } catch (e) {
@@ -6747,6 +6763,11 @@ async function readPool(env, firmCode) {
   } catch (e) { return []; }
 }
 
+/* Is this place inside an area the owner added himself? */
+function _inUserArea(opts, p) {
+  return ((opts && opts.alsoNear) || []).some(function(a) { return haversineKm(a.lat, a.lng, p.lat, p.lng) <= a.km; });
+}
+
 /* Write new candidates to pool (ignore duplicates via ON CONFLICT).
    opts.homeLat/homeLng/travelKm: skip candidates beyond travel distance from home. */
 async function writePool(env, firmCode, candidates, opts) {
@@ -6758,7 +6779,7 @@ async function writePool(env, firmCode, candidates, opts) {
     /* Skip candidates beyond travel distance from home */
     if (_hLat && _hLng && _tk && c.lat && c.lng) {
       var _pd = haversineKm(_hLat, _hLng, c.lat, c.lng);
-      if (_pd > _tk) continue;
+      if (_pd > _tk && !_inUserArea(opts, c)) continue;
     }
     var facts = JSON.stringify({
       name: c.name, primaryType: c.primaryType || '', types: (c.types || []).slice(0, 8),
@@ -7681,12 +7702,12 @@ async function _logSearch(env, firmCode, routeId, query, area, day, newCount, to
 
 /* Returns the last search_log entry for a route+area, or null.
    Used to skip searches that previously found 0 new places. */
-async function _getLastSearch(env, firmCode, routeId, area) {
+async function _getLastSearch(env, firmCode, routeId, area, query) {
   if (!env.DB) return null;
   try {
     return await env.DB.prepare(
-      "SELECT new_count, day FROM search_log WHERE firm_code = ? AND route_id = ? AND area = ? ORDER BY created_at DESC LIMIT 1"
-    ).bind(firmCode, routeId, area).first();
+      "SELECT new_count, day FROM search_log WHERE firm_code = ? AND route_id = ? AND area = ? AND query = ? ORDER BY created_at DESC LIMIT 1"
+    ).bind(firmCode, routeId, area, query).first(); /* query too: a refreshed profile reuses the numbers r1, r2… */
   } catch (_e) { return null; }
 }
 
@@ -7725,6 +7746,7 @@ async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
 
   var _upResult = await generateIntelligenceProfile(env, firmCode, _upBiz, cost, _upSpent);
   if (_upResult && _upResult.profile) {
+    await keepUserAreas(env, firmCode, _upResult.profile, oldProfile, cost);
     await saveLeadProfile(env, firmCode, _upResult.profile);
     return _upResult.profile;
   }
@@ -7768,6 +7790,7 @@ function buildSearchQueue(routes, localities, maxDist) {
   var q = [];
   routes.forEach(function(r) {
     localities.forEach(function(l, li) {
+      if (l.off) return; /* the owner took this area off the list */
       var mult = l.isHome ? 1 : Math.max(0.5, 1 - ((l.distanceKm || 0) / Math.max(maxDist, 1)) * 0.5);
       q.push({ routeId: r.id, localityIdx: li, effectiveScore: parseFloat((r.score * mult).toFixed(2)) });
     });
@@ -7793,6 +7816,151 @@ async function addHomeLocality(env, profile, cost) {
   profile.searchQueue = buildSearchQueue(profile.routes || [], profile._areas.localities, km * 2);
   profile._queuePtr = 0;
   return true;
+}
+
+/* How far around an area the owner added himself we look, in km. */
+function _userAreaKm(travelKm) { return Math.min(travelKm, 3); }
+
+/* Save the owner's own list of areas and make the searches follow it.
+   Known areas keep their place on the map; new ones are looked up.
+   mayLookUp() is asked once before the first paid lookup.
+   Returns { ok } or { error, area }. Throws while Google is down. */
+async function setProfileAreas(env, firmCode, profile, names, city, cost, mayLookUp) {
+  var seen = {}, clean = [];
+  names.forEach(function(n) {
+    n = String(n || '').trim().slice(0, 80);
+    if (n && !seen[n.toLowerCase()]) { seen[n.toLowerCase()] = 1; clean.push(n); }
+  });
+  clean = clean.slice(0, 8);
+  if (!clean.length) return { error: 'no_areas' };
+  var km = (profile._areas && profile._areas.customerTravelKm) || profile.radiusKm || 5;
+  var old = ((profile._areas && profile._areas.localities) || []).slice();
+  var coords = profile.areaCoords || {}, allowed = null, next = [];
+  var home = old.filter(function(l) { return l.isHome; })[0] || null;
+  if (!home && profile.ownLocation && profile.ownLocation.lat) home = profile.ownLocation;
+  function same(a, b) { return String(a).trim().toLowerCase() === b.toLowerCase(); }
+  for (var i = 0; i < clean.length; i++) {
+    var name = clean[i];
+    var had = old.filter(function(l) { return same(l.name, name); })[0];
+    if (had) { next.push(Object.assign({}, had, { off: false })); continue; }
+    var key = Object.keys(coords).filter(function(k) { return same(k, name); })[0];
+    var at = key && coords[key].lat ? coords[key] : await env.G7_KV.get('scout:areaat:' + firmCode + ':' + name.toLowerCase(), 'json');
+    if (!at) {
+      if (allowed === null) allowed = !mayLookUp || await mayLookUp();
+      if (!allowed) return { error: 'limit' };
+      at = await geocodeAddress(env, name + ', ' + String(city || '').split(',').pop().trim());
+      if (cost) cost.usd += GEOCODE_COST;
+      if (!at) return { error: 'area_not_found', area: name };
+    }
+    next.push({ name: name, lat: at.lat, lng: at.lng, isHome: false, userAdded: true,
+      distanceKm: home && home.lat ? parseFloat(haversineKm(home.lat, home.lng, at.lat, at.lng).toFixed(2)) : 0 });
+  }
+  /* The home area stays as the point distances are measured from, even when it isn't searched */
+  var oldHome = old.filter(function(l) { return l.isHome; })[0];
+  if (oldHome && !next.some(function(l) { return l.isHome; })) next.push(Object.assign({}, oldHome, { off: true }));
+
+  /* Leftover places that belong to an area he removed are thrown away */
+  var gone = old.filter(function(l) { return !l.off && !clean.some(function(n) { return same(l.name, n); }); });
+  if (gone.length) {
+    var live = next.filter(function(l) { return !l.off; });
+    var near = function(list, p) { return Math.min.apply(null, list.map(function(l) { return haversineKm(l.lat, l.lng, p.lat, p.lng); })); };
+    var drop = (await readPool(env, firmCode)).filter(function(p) { return p.lat && near(gone, p) < near(live, p); });
+    await removeFromPool(env, firmCode, drop.map(function(p) { return p.placeId; }));
+  }
+
+  profile.areas = clean;
+  profile.userAreas = clean.slice();
+  profile.areaCoords = {};
+  next.forEach(function(l) { if (!l.off) profile.areaCoords[l.name] = { lat: l.lat, lng: l.lng }; });
+  if (profile.version === 2) {
+    /* Searches already paid for stay done; everything else is ordered again */
+    var done = {}, oldQ = profile.searchQueue || [];
+    oldQ.slice(0, profile._queuePtr || 0).forEach(function(q) {
+      var l = old[q.localityIdx];
+      if (l) done[q.routeId + '|' + l.name.toLowerCase()] = 1;
+    });
+    var q2 = buildSearchQueue(profile.routes || [], next, km * 2);
+    var isDone = function(q) { return !!done[q.routeId + '|' + next[q.localityIdx].name.toLowerCase()]; };
+    var before = q2.filter(isDone);
+    profile._areas = { home: (profile._areas && profile._areas.home) || clean[0], customerTravelKm: km, localities: next };
+    profile.searchQueue = before.concat(q2.filter(function(q) { return !isDone(q); }));
+    profile._queuePtr = before.length;
+  }
+  return { ok: true };
+}
+
+/* New routes from Opus come with their own areas. Put the owner's list back. */
+async function keepUserAreas(env, firmCode, profile, oldProfile, cost) {
+  if (!oldProfile || !oldProfile.userAreas || !oldProfile.userAreas.length) return;
+  try {
+    profile.areaCoords = Object.assign({}, oldProfile.areaCoords, profile.areaCoords);
+    await setProfileAreas(env, firmCode, profile, oldProfile.userAreas, (profile._areas && profile._areas.home) || '', cost);
+  } catch (e) { profile.userAreas = oldProfile.userAreas; }
+}
+
+/* Where the business is: its own listing, else its home area, else look it up. Null when unknown. */
+async function firmHomePoint(env, profile, city, cost) {
+  var p = profile || {};
+  if (p.ownLocation && p.ownLocation.lat) return p.ownLocation;
+  var loc = ((p._areas && p._areas.localities) || []).filter(function(l) { return l.isHome && l.lat; })[0];
+  if (loc) return loc;
+  var first = p.areaCoords && p.areaCoords[Object.keys(p.areaCoords)[0]];
+  if (first && first.lat) return first;
+  var addr = (p._areas && p._areas.home) || city;
+  if (!addr) return null;
+  if (cost) cost.usd += GEOCODE_COST;
+  return await geocodeAddress(env, addr);
+}
+
+/* The profile as the browser may see it. Without a plan the customer groups stay here. */
+function profileForBrowser(profile, paid) {
+  if (!profile || paid) return profile || null;
+  return { version: profile.version, confirmedAt: profile.confirmedAt, areas: profile.areas || [], radiusKm: profile.radiusKm,
+    groups: [], groupCount: (profile.groups || []).length, locked: true, isB2B: profile.isB2B,
+    ownPlaceId: profile.ownPlaceId, ownName: profile.ownName, ownLocation: profile.ownLocation, ownPrimaryType: profile.ownPrimaryType,
+    shortName: profile.shortName, regularsConfig: profile.regularsConfig, deliveryPlatforms: profile.deliveryPlatforms };
+}
+function previewForBrowser(p) {
+  if (!p) return p;
+  p = Object.assign({}, p);
+  delete p.groups;
+  return p;
+}
+
+/* Count one thing a customer did ('contacted', 'replied', 'won', 'thumbs_up',
+   'thumbs_down') for the group it came from, and put winning groups first. */
+async function learnFromLead(env, firmCode, leadData, what) {
+  if (!leadData || !leadData.group || !env.DB) return;
+  try {
+    await env.DB.prepare(
+      "UPDATE lead_stats SET " + what + " = " + what + " + 1, updated_at = datetime('now') " +
+      "WHERE firm_code = ? AND group_name = ? AND query = ?"
+    ).bind(firmCode, leadData.group, leadData.query || '').run();
+  } catch (e) {}
+  var stat = { contacted: 'contacted', won: 'won', thumbs_down: 'notRelevant' }[what];
+  if (!stat) return;
+  try {
+    var profile = await getLeadProfile(env, firmCode);
+    if (!profile || profile.version !== 2 || !profile.routes) return;
+    /* By name: route numbers start again at r1 after every refresh */
+    var route = profile.routes.filter(function(r) { return r.name === leadData.group; })[0];
+    if (!route) return;
+    if (!route.stats) route.stats = { produced: 0, contacted: 0, won: 0, notRelevant: 0 };
+    route.stats[stat] = (route.stats[stat] || 0) + 1;
+    var byId = {};
+    profile.routes.forEach(function(r) {
+      byId[r.id] = r;
+      if (!r.stats) return;
+      var winBoost = r.stats.won > 0 ? Math.min(2.0, 1.0 + r.stats.won * 0.1) : 1.0;
+      var nrPenalty = (r.stats.notRelevant >= 5 && r.stats.produced > 0 && r.stats.notRelevant / r.stats.produced > 0.5) ? 0.5 : 1.0;
+      r._learningMultiplier = winBoost * nrPenalty;
+    });
+    /* Only searches still to come are reordered, so none is done twice or missed */
+    var ptr = profile._queuePtr || 0, q = profile.searchQueue || [];
+    var weight = function(e) { return e.effectiveScore * ((byId[e.routeId] && byId[e.routeId]._learningMultiplier) || 1); };
+    profile.searchQueue = q.slice(0, ptr).concat(q.slice(ptr).sort(function(a, b) { return weight(b) - weight(a); }));
+    await saveLeadProfile(env, firmCode, profile);
+  } catch (e) { /* learning is a bonus: never block the customer's action */ }
 }
 
 /* ── V2 lead run: queue-based search with IDs-only pre-check ── */
@@ -7861,6 +8029,8 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   }
   if (!_homeLoc && localities.length > 0) _homeLoc = localities[0];
   var _poolOpts = (_homeLoc && _homeLoc.lat && _homeLoc.lng) ? { homeLat: _homeLoc.lat, homeLng: _homeLoc.lng, travelKm: travelKm } : {};
+  /* Areas the owner added himself count as near, even beyond the usual distance */
+  _poolOpts.alsoNear = localities.filter(function(l) { return l.userAdded && !l.off; }).map(function(l) { return { lat: l.lat, lng: l.lng, km: _userAreaKm(travelKm) }; });
   var _distDropLog = []; /* Track candidates dropped for distance */
 
   /* ── STEP 1: Use leftover places from lead_pool ── */
@@ -7919,7 +8089,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         if (!p.lat || !p.lng) return true; /* keep if no coords — can't measure */
         var d = haversineKm(_homeLoc.lat, _homeLoc.lng, p.lat, p.lng);
         p._distFromHome = Math.round(d * 10) / 10;
-        if (d > travelKm) {
+        if (d > travelKm && !_inUserArea(_poolOpts, p)) {
           _distDropLog.push({ name: (p.name || '').slice(0, 40), dist: p._distFromHome, limit: travelKm, route: p._groupName || '' });
           return false;
         }
@@ -7985,17 +8155,17 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
       if (_cappedRoutes.has(_qRoute.name)) { _v2Ptr++; _v2QueueMoved = true; continue; }
 
       /* Check search log: skip if previous search found 0 new */
-      var _prevSearch = await _getLastSearch(env, firmCode, _qRoute.id, _qLoc.name);
+      var _qQuery = (_qRoute.searchSpec && _qRoute.searchSpec.keywords) || _qRoute.name;
+      var _prevSearch = await _getLastSearch(env, firmCode, _qRoute.id, _qLoc.name, _qQuery);
       if (_prevSearch && _prevSearch.new_count === 0) { _v2Ptr++; _v2QueueMoved = true; continue; }
 
-      var _qQuery = (_qRoute.searchSpec && _qRoute.searchSpec.keywords) || _qRoute.name;
       var _qType = (_qRoute.searchSpec && _qRoute.searchSpec.placeType) || '';
 
       /* Compute search radius: full for home, reduced for neighbours */
       var _qSearchRadius = travelKm;
       if (_homeLoc && _homeLoc.lat && _homeLoc.lng && _qLoc.lat && _qLoc.lng && !_qLoc.isHome) {
         var _locDist = haversineKm(_homeLoc.lat, _homeLoc.lng, _qLoc.lat, _qLoc.lng);
-        _qSearchRadius = Math.max(1, travelKm - _locDist);
+        _qSearchRadius = Math.max(_qLoc.userAdded ? _userAreaKm(travelKm) : 1, travelKm - _locDist);
       }
 
       /* Free IDs-only search to check for new places */
@@ -8192,11 +8362,13 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
       ).bind(firmCode, day).all();
       if (_v2ExR && _v2ExR.results) _v2ExR.results.forEach(function(r) { _v2ExGC2[r.kind] = r.cnt; _v2ExCount += r.cnt; });
     } catch (_e) {}
+    var _v2AddLink = await myLinkAdder(env, firmCode, lang);
     for (var _si = 0; _si < _v2Picked.length; _si++) {
       if (_v2ExCount >= 5) break;
       var _lead = _v2Picked[_si];
       if ((_v2ExGC2[_lead._groupName] || 0) >= 3) continue;
       var _custId = _lead.placeId ? 'lead_' + _lead.placeId : 'lead_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+      await _v2AddLink(_custId, _lead.messages);
       var _custData = {
         place_id: _lead.placeId, lead_day: day, group: _lead._groupName,
         route_id: _lead._routeId || '', primaryType: _lead.primaryType || '',
@@ -9097,6 +9269,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
     } catch (e) {}
     var DAY_CAP = 5;
     var GROUP_CAP = 3;
+    var _v1AddLink = await myLinkAdder(env, firmCode, lang);
     for (var si = 0; si < picked.length; si++) {
       if (_existingCount >= DAY_CAP) { shortfallReasons.push('day_cap_at_save:' + _existingCount); break; }
       var lead = picked[si];
@@ -9104,6 +9277,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
       if (_lgc >= GROUP_CAP) { shortfallReasons.push('group_cap_at_save:' + lead._groupName + ':' + _lgc); continue; }
       /* Stable ID: lead_{placeId} so one place = one lead per firm, never overwrites a different lead */
       var custId = lead.placeId ? 'lead_' + lead.placeId : 'lead_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
+      await _v1AddLink(custId, lead.messages);
       var custData = {
         place_id: lead.placeId,
         lead_day: day,
@@ -12713,7 +12887,7 @@ export default {
           ).bind(session.firmCode, _bfWeekAgo + 'T00:00:00Z').first();
 
           var _bfRecentNames = await env.DB.prepare(
-            "SELECT name, stage FROM customers WHERE firm_code = ? AND " + LEAD_WHERE + " AND stage IN ('contacted','replied','won') ORDER BY updated_at DESC LIMIT 10"
+            "SELECT name, stage FROM customers WHERE firm_code = ? AND " + LEAD_WHERE + " AND stage IN ('contacted','replied','won','joined') ORDER BY updated_at DESC LIMIT 10"
           ).bind(session.firmCode).all();
           var _bfNames = ((_bfRecentNames && _bfRecentNames.results) || []).map(function(r) { return r.name + ' (' + r.stage + ')'; });
 
@@ -12722,7 +12896,7 @@ export default {
             found: _bfByStage.found || 0,
             contacted: _bfByStage.contacted || 0,
             replied: _bfByStage.replied || 0,
-            won: _bfByStage.won || 0,
+            won: (_bfByStage.won || 0) + (_bfByStage.joined || 0),
             expired: _bfByStage.expired || 0
           };
 
@@ -12806,7 +12980,7 @@ export default {
             'Total found (uncontacted): ' + (_bfByStage.found || 0) + '\n' +
             'Contacted (message sent): ' + (_bfByStage.contacted || 0) + '\n' +
             'Replied: ' + (_bfByStage.replied || 0) + '\n' +
-            'Won (converted): ' + (_bfByStage.won || 0) + '\n' +
+            'Won (converted): ' + ((_bfByStage.won || 0) + (_bfByStage.joined || 0)) + '\n' +
             'Expired: ' + (_bfByStage.expired || 0) + '\n' +
             'Opened your link (last 7 days): ' + ((_bfLinkOpened && _bfLinkOpened.c) || 0) + '\n' +
             'Recent names: ' + (_bfNames.length > 0 ? _bfNames.join(', ') : 'none') + '\n' +
@@ -13334,7 +13508,7 @@ export default {
       var _lpSess = await validateSession(request, env);
       if (!_lpSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _lpData = await getLeadProfile(env, _lpSess.firmCode);
-      return jsonResponse({ profile: _lpData || null });
+      return jsonResponse({ profile: profileForBrowser(_lpData, await isBillingActive(env, _lpSess.firmCode)) });
     }
 
     // ── POST /scout/lead-profile — generate or confirm the lead profile ──
@@ -13343,6 +13517,7 @@ export default {
       if (!_lpSess2) return jsonResponse({ error: 'unauthorized' }, 401);
       var _lpBody;
       try { _lpBody = await request.json(); } catch (e) { return jsonResponse({ error: 'bad_json' }, 400); }
+      var _lpPaid = await isBillingActive(env, _lpSess2.firmCode);
 
       /* Confirm existing profile */
       if (_lpBody.action === 'confirm') {
@@ -13409,17 +13584,28 @@ export default {
         }
         /* Apply area edits if provided */
         if (Array.isArray(_lpBody.areas)) {
-          _lpExisting.areas = _lpBody.areas.slice(0, 8).map(function(a) { return String(a).slice(0, 80); });
+          var _arCost = newCostAccum(), _arRes;
+          try {
+            _arRes = await setProfileAreas(env, _lpSess2.firmCode, _lpExisting, _lpBody.areas,
+              ((await getMarketContext(env, _lpSess2.firmCode)) || {}).city || (_lpExisting._areas && _lpExisting._areas.home) || '', _arCost,
+              async function() { return (await spendGuard(env, ctx, _lpSess2.firmCode, 'validate-area')).ok; });
+          } catch (e) { _arRes = { error: 'search_failed' }; }
+          if (_arCost.usd > 0) await flushCost(env, new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10) + ':lookup', _lpSess2.firmCode, _arCost);
+          if (_arRes.error) return jsonResponse({ error: _arRes.error, message:
+            _arRes.error === 'area_not_found' ? 'Scout could not find \u201C' + _arRes.area + '\u201D on the map.' :
+            _arRes.error === 'no_areas' ? 'Keep at least one area.' :
+            _arRes.error === 'limit' ? 'You\u2019ve reached today\u2019s limit for new areas. Try again tomorrow.' :
+            'Google Maps isn\u2019t answering right now. Please try again in a few minutes.' }, _arRes.error === 'search_failed' ? 503 : 400);
         }
         await saveLeadProfile(env, _lpSess2.firmCode, _lpExisting);
         /* Lead generation now runs via POST /scout/leads/generate when the
            user visits Today. Removed ctx.waitUntil — it was being terminated. */
-        return jsonResponse({ ok: true, profile: _lpExisting });
+        return jsonResponse({ ok: true, profile: profileForBrowser(_lpExisting, _lpPaid) });
       }
 
       /* A v2 profile already exists: hand it back, nothing to generate */
       var _lpHave = await getLeadProfile(env, _lpSess2.firmCode);
-      if (_lpHave && _lpHave.version === 2) return jsonResponse({ ok: true, profile: _lpHave });
+      if (_lpHave && _lpHave.version === 2) return jsonResponse({ ok: true, profile: profileForBrowser(_lpHave, _lpPaid) });
 
       /* Generate new profile */
       var _lpG = await spendGuard(env, ctx, _lpSess2.firmCode, 'profile-generate');
@@ -13437,7 +13623,7 @@ export default {
         var _lpSrcHex = Array.from(new Uint8Array(_lpSrcHash)).map(function(b) { return b.toString(16).padStart(2, '0'); }).join('').slice(0, 16);
         await kvPut(env, 'scout:leadprofile:src:' + _lpSess2.firmCode, _lpSrcHex);
         ctx.waitUntil(flushCost(env, _lpDay2, _lpSess2.firmCode, _lpCost2));
-        return jsonResponse({ ok: true, profile: _lpProfile });
+        return jsonResponse({ ok: true, profile: profileForBrowser(_lpProfile, _lpPaid) });
       } catch (e) {
         ctx.waitUntil(flushCost(env, _lpDay2, _lpSess2.firmCode, _lpCost2));
         await recordError(env, { source: 'worker', route: 'leads/profile', firmCode: _lpSess2.firmCode, kind: 'generate_failed', message: String(e.message || e) });
@@ -13460,22 +13646,20 @@ export default {
       var _vaProfile = await getLeadProfile(env, _vaSess.firmCode);
       var _vaSaved = await getMarketContext(env, _vaSess.firmCode);
       var _vaCity = (_vaSaved && _vaSaved.city) || '';
-      var _vaLat = 0, _vaLng = 0;
-      if (_vaProfile && _vaProfile.ownLocation) {
-        _vaLat = _vaProfile.ownLocation.lat || 0;
-        _vaLng = _vaProfile.ownLocation.lng || 0;
-      }
       var _vaMaxKm = ((_vaProfile && _vaProfile.radiusKm) || 3) * 2;
 
       try {
+        /* The distance is measured from the business, so its place comes first */
+        var _vaHome = await firmHomePoint(env, _vaProfile, _vaCity, _vaCost);
+        if (!_vaHome) return jsonResponse({ valid: false, reason: 'no_home', message: 'Scout doesn\u2019t know where your business is yet. Add your Google listing first.' });
         recordPlacesCost(_vaCost, 1, 0);
         var _vaGeo = await placesTextSearch(env, _vaArea + (_vaCity ? ', ' + _vaCity : ''), 0, 0, 50000, 1);
         if (_vaGeo.length === 0) return jsonResponse({ valid: false, reason: 'not_found' });
         var _vaCoord = { lat: _vaGeo[0].lat, lng: _vaGeo[0].lng };
-        if (_vaLat && _vaLng) {
-          var _vaDist = haversineKm(_vaLat, _vaLng, _vaCoord.lat, _vaCoord.lng);
-          if (_vaDist > _vaMaxKm) return jsonResponse({ valid: false, reason: 'too_far', distKm: Math.round(_vaDist), maxKm: _vaMaxKm });
-        }
+        var _vaDist = haversineKm(_vaHome.lat, _vaHome.lng, _vaCoord.lat, _vaCoord.lng);
+        if (_vaDist > _vaMaxKm) return jsonResponse({ valid: false, reason: 'too_far', distKm: Math.round(_vaDist), maxKm: _vaMaxKm });
+        /* Remember the spot, so saving the area does not pay for it again */
+        await kvPut(env, 'scout:areaat:' + _vaSess.firmCode + ':' + _vaArea.toLowerCase(), JSON.stringify(_vaCoord), { expirationTtl: 86400 });
         /* Get 3 nearby suggestions */
         var _vaSugg = [];
         try {
@@ -13504,7 +13688,7 @@ export default {
       if (!_ltActive) {
         /* Return free preview stub so the frontend can show the unlock card */
         var _ltFP = await env.G7_KV.get('scout:freelead:' + _ltSess.firmCode, 'json');
-        return jsonResponse({ free: true, leads: [], preview: _ltFP || null });
+        return jsonResponse({ free: true, leads: [], preview: previewForBrowser(_ltFP) || null });
       }
       var _ltDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
 
@@ -14022,62 +14206,9 @@ export default {
         ).bind(_laSess.firmCode, _laId, _laRow.stage, _laNewStage, _laNote || _laAction).run();
       }
 
-      /* Update lead_stats */
-      if (_laData.group && (_laAction === 'thumbs_up' || _laAction === 'thumbs_down' || _laAction === 'contacted' || _laAction === 'replied' || _laAction === 'reply_logged' || _laNewStage === 'won')) {
-        var _statCol = '';
-        if (_laAction === 'thumbs_up') _statCol = 'thumbs_up';
-        else if (_laAction === 'thumbs_down') _statCol = 'thumbs_down';
-        else if (_laAction === 'contacted') _statCol = 'contacted';
-        else if (_laAction === 'replied' || _laAction === 'reply_logged') _statCol = 'replied';
-        else if (_laNewStage === 'won') _statCol = 'won';
-        if (_statCol) {
-          try {
-            await env.DB.prepare(
-              "UPDATE lead_stats SET " + _statCol + " = " + _statCol + " + 1, updated_at = datetime('now') " +
-              "WHERE firm_code = ? AND group_name = ? AND query = ?"
-            ).bind(_laSess.firmCode, _laData.group, _laData.query || '').run();
-          } catch (e) {}
-        }
-      }
-
-      /* V2 route stats: update route-level contacted/won/notRelevant */
-      if (_laData.route_id && (_laAction === 'contacted' || _laNewStage === 'won' || _laAction === 'thumbs_down')) {
-        try {
-          var _laProfile = await getLeadProfile(env, _laSess.firmCode);
-          if (_laProfile && _laProfile.version === 2 && _laProfile.routes) {
-            var _laRouteChanged = false;
-            for (var _lri = 0; _lri < _laProfile.routes.length; _lri++) {
-              if (_laProfile.routes[_lri].id === _laData.route_id || _laProfile.routes[_lri].name === _laData.group) {
-                if (!_laProfile.routes[_lri].stats) _laProfile.routes[_lri].stats = { produced: 0, contacted: 0, won: 0, notRelevant: 0 };
-                if (_laAction === 'contacted') _laProfile.routes[_lri].stats.contacted++;
-                else if (_laNewStage === 'won') _laProfile.routes[_lri].stats.won++;
-                else if (_laAction === 'thumbs_down') _laProfile.routes[_lri].stats.notRelevant++;
-                _laRouteChanged = true;
-                break;
-              }
-            }
-            /* Adjust queue scoring: boost routes with wins, demote with high not-relevant */
-            if (_laRouteChanged && _laProfile.searchQueue) {
-              _laProfile.routes.forEach(function(r) {
-                if (!r.stats) return;
-                var _winBoost = r.stats.won > 0 ? Math.min(2.0, 1.0 + r.stats.won * 0.1) : 1.0;
-                var _nrPenalty = (r.stats.notRelevant >= 5 && r.stats.produced > 0 && r.stats.notRelevant / r.stats.produced > 0.5) ? 0.5 : 1.0;
-                r._learningMultiplier = _winBoost * _nrPenalty;
-              });
-              /* Re-sort queue by effective score × learning multiplier */
-              var _routeMap = {};
-              _laProfile.routes.forEach(function(r) { _routeMap[r.id] = r; });
-              _laProfile.searchQueue.sort(function(a, b) {
-                var _ra = _routeMap[a.routeId], _rb = _routeMap[b.routeId];
-                var _sa = a.effectiveScore * ((_ra && _ra._learningMultiplier) || 1.0);
-                var _sb = b.effectiveScore * ((_rb && _rb._learningMultiplier) || 1.0);
-                return _sb - _sa;
-              });
-            }
-            if (_laRouteChanged) await saveLeadProfile(env, _laSess.firmCode, _laProfile);
-          }
-        } catch (_laRouteErr) { /* non-critical */ }
-      }
+      /* Learn from it */
+      var _laLearn = { thumbs_up: 'thumbs_up', thumbs_down: 'thumbs_down', contacted: 'contacted', replied: 'replied', reply_logged: 'replied' }[_laAction];
+      if (_laLearn) await learnFromLead(env, _laSess.firmCode, _laData, _laLearn);
 
       return jsonResponse({ ok: true, stage: _laNewStage });
     }
@@ -14159,7 +14290,7 @@ export default {
       }
 
       await saveLeadProfile(env, _olSess.firmCode, _olProfile);
-      return jsonResponse({ ok: true, profile: _olProfile });
+      return jsonResponse({ ok: true, profile: profileForBrowser(_olProfile, await isBillingActive(env, _olSess.firmCode)) });
     }
 
     // ── GET /scout/own-listing/search — search Places for owner's business ──
@@ -15014,6 +15145,7 @@ export default {
           return jsonResponse({ error: 'analysis_failed',
             detail: 'Intelligence produced only ' + _qaGroups.length + ' routes. Please try again.' }, 502);
         }
+        await keepUserAreas(env, _qaSess.firmCode, _qaProfile, _qaExisting, _qaCost);
         await saveLeadProfile(env, _qaSess.firmCode, _qaProfile);
 
         /* Build and save market context */
@@ -15070,7 +15202,7 @@ export default {
             momentumScore: 0,
             momentumNote: ''
           },
-          tab1: { icps: _qaGroups.map(function(g) { return { name: g.name }; }), honestAssessment: '', unfairAdvantage: '', priorityOrder: '', hardStops: [] },
+          tab1: { icps: !_qaIsPaid ? [] : _qaGroups.map(function(g) { return { name: g.name }; }), honestAssessment: '', unfairAdvantage: '', priorityOrder: '', hardStops: [] },
           tab2: {}, tab3: {}, tab4: {}, tab5: {},
           competitorGap: _qaParsed.competitorGap || '',
           systemNote: 'Quick analysis — upgrade for a full plan.'
@@ -15105,12 +15237,12 @@ export default {
         return jsonResponse({
           ok: true,
           profile: {
-            groups: _qaProfile.groups.map(function(g) { return { name: g.name, reason: g.reason || g.why || g.trigger, placesTypes: g.placesTypes }; }),
+            groups: !_qaIsPaid ? [] : _qaProfile.groups.map(function(g) { return { name: g.name, reason: g.reason || g.why || g.trigger, placesTypes: g.placesTypes }; }),
             ownTypes: _qaOwnTypes,
             competitorGap: _qaParsed.competitorGap || ''
           },
           projectionInputs: _qaProjection,
-          preview: _qaPreview,
+          preview: previewForBrowser(_qaPreview),
           costUsd: parseFloat(_qaCost.usd.toFixed(4))
         });
       } catch (e) {
@@ -15140,7 +15272,7 @@ export default {
       if (_flActive) return jsonResponse({ paid: true });
       /* Already done: just return it */
       var _flHave = await env.G7_KV.get('scout:freelead:' + _flSess.firmCode, 'json');
-      if (_flHave) return jsonResponse(_flHave);
+      if (_flHave) return jsonResponse(previewForBrowser(_flHave));
       var _flG = await spendGuard(env, ctx, _flSess.firmCode, 'free-lead-run', { free: true });
       if (!_flG.ok) return _flG.response;
       if (!await takeLock(env, 'freelead:' + _flSess.firmCode, 300)) return jsonResponse({ error: 'in_progress' }, 409);
@@ -15159,7 +15291,7 @@ export default {
           await addCount(env, 'use:' + _flDay + ':' + _flSess.firmCode + ':free-lead-run', -1, 172800);
           return jsonResponse({ error: 'search_failed', retry: true });
         }
-        return jsonResponse(_flResult);
+        return jsonResponse(previewForBrowser(_flResult));
       } catch (e) {
         await flushCost(env, _flDay, _flSess.firmCode, _flCost);
         return jsonResponse({ error: 'free_lead_run_failed', detail: String(e.message || e).slice(0, 300) }, 500);
@@ -15180,7 +15312,7 @@ export default {
       if (_fpActive) return jsonResponse({ paid: true });
       var _fpData = await env.G7_KV.get('scout:freelead:' + _fpSess.firmCode, 'json');
       if (!_fpData) return jsonResponse({ noPreview: true });
-      return jsonResponse(_fpData);
+      return jsonResponse(previewForBrowser(_fpData));
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -15550,6 +15682,7 @@ export default {
       const now = new Date().toISOString();
       try {
         const stmts = [];
+        const wonNow = [];
         var upsertCount = 0;
         for (const row of rows) {
           if (!row.id) continue;
@@ -15582,6 +15715,15 @@ export default {
             now  // synced_at: server-stamped
           ));
           upsertCount++;
+          // Marked as a customer for the first time: count it for the group it came from
+          if (newStage === 'joined' && (!existing || existing.stage !== 'joined')) {
+            const before = await env.DB.prepare(
+              "SELECT 1 FROM customer_events WHERE firm_code = ? AND customer_id = ? AND type = 'stage_change' AND to_stage IN ('won','joined') LIMIT 1"
+            ).bind(session.firmCode, row.id).first();
+            let d = row.data;
+            try { if (typeof d === 'string') d = JSON.parse(d); } catch (e) { d = null; }
+            if (!before && existing) wonNow.push(d);
+          }
           // Write event if stage changed
           if (existing && existing.stage && existing.stage !== newStage) {
             stmts.push(env.DB.prepare(
@@ -15590,6 +15732,7 @@ export default {
           }
         }
         if (stmts.length > 0) await env.DB.batch(stmts);
+        for (const d of wonNow) await learnFromLead(env, session.firmCode, d, 'won');
         return jsonResponse({ ok: true, upserted: upsertCount, serverTime: now });
       } catch (e) {
         return jsonResponse({ error: 'DB upsert failed', detail: String(e.message || e).slice(0, 300) }, 500);

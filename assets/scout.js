@@ -149,6 +149,21 @@ function scoutClearLocalState() {
   scoutClearUnsynced();
 }
 
+/* Sign out everywhere: send unsaved customers, end the session on the server,
+   then clear this device. Each step waits at most 3 seconds, so a bad
+   connection never traps anyone on the page. */
+async function scoutSignOut() {
+  var token = localStorage.getItem('g7_session_token') || '';
+  function soon(p) { return Promise.race([p, new Promise(function(ok) { setTimeout(ok, 3000); })]).catch(function() {}); }
+  if (token) {
+    if (window._pipelineSyncToServer) await soon(window._pipelineSyncToServer()); /* pipeline.js, on pages that load it */
+    await soon(fetch(SCOUT_WORKER + '/auth/logout', { method: 'POST', headers: { 'Authorization': 'Bearer ' + token }, keepalive: true }));
+  }
+  scoutClearLocalState();
+  ['g7_session_token', 'g7_session_firm', 'g7_session_name'].forEach(function(k) { localStorage.removeItem(k); });
+  window.location.href = 'landing.html';
+}
+
 /* DEPRECATED — intentionally disabled.
    This function previously copied raw unscoped keys into the current firm's
    scoped keys on every page load. That caused a cross-firm data leak:
@@ -402,7 +417,12 @@ async function loadScoutStateFromServer() {
 
     /* Only replace local state once we have real server data.
        A failed fetch must never destroy what is on this device. */
+    /* The customer list has its own, newer server copy (pipeline.js). An old copy
+       in this blob must not wipe a customer added a moment ago. */
+    var _ownCopy = localStorage.getItem(scoutKey('scout_d1_on')) === '1' || localStorage.getItem(scoutKey('_pipeline_dirty')) !== null;
+    if (_ownCopy) delete blob.scout_pipeline;
     for (var c = 0; c < SCOUT_STATE_KEYS.length; c++) {
+      if (_ownCopy && SCOUT_STATE_KEYS[c] === 'scout_pipeline') continue;
       localStorage.removeItem(scoutKey(SCOUT_STATE_KEYS[c]));
     }
     for (var key in blob) {
@@ -2305,7 +2325,10 @@ async function scoutHandleLimit(res) {
   }
 
   var isBudget = body.reason === 'budget';
-  var showUpgrade = body.plan === 'free' && !isBudget;
+  /* No plan: nothing was used up and nothing resets, so show the plan instead */
+  var noPlan = body.plan === 'none' || body.plan === 'free';
+  var showUpgrade = noPlan && !isBudget;
+  if (body.plan === 'none') { usedText = ''; resetText = ''; }
 
   var paidText = '';
   if (showUpgrade && body.paidLimit) {
@@ -2329,7 +2352,7 @@ function _scoutShowLimitCard(featureLabel, message, usedText, resetText, paidTex
         '<div id="scoutLimitHeading" style="font-family:\'Cormorant Garamond\',serif;font-weight:300;font-size:28px;color:#F0B968;margin-bottom:14px;line-height:1.2"></div>' +
         '<p id="scoutLimitMsg" style="font-size:14px;color:#d8d2c8;line-height:1.6;margin-bottom:6px"></p>' +
         '<div id="scoutLimitMeta" style="font-size:12px;color:#8A8880;margin-bottom:24px;line-height:1.8"></div>' +
-        '<a id="scoutLimitUpgrade" href="settings.html#plan" style="display:none;background:#E0922F;color:#080808;text-decoration:none;font-size:13px;letter-spacing:0.15em;text-transform:uppercase;padding:14px 32px;margin-bottom:14px">Upgrade \u2192</a>' +
+        '<a id="scoutLimitUpgrade" href="pricing.html" style="display:none;background:#E0922F;color:#080808;text-decoration:none;font-size:13px;letter-spacing:0.15em;text-transform:uppercase;padding:14px 32px;margin-bottom:14px">Upgrade \u2192</a>' +
         '<div><button onclick="document.getElementById(\'scoutLimitOverlay\').style.display=\'none\'" style="background:none;border:none;color:#888;font-size:12px;letter-spacing:0.1em;text-transform:uppercase;cursor:pointer;margin-top:10px">Close</button></div>' +
       '</div>';
     document.body.appendChild(el);
@@ -2347,7 +2370,7 @@ function _scoutShowLimitCard(featureLabel, message, usedText, resetText, paidTex
   var btn = document.getElementById('scoutLimitUpgrade');
   if (showUpgrade) {
     btn.style.display = 'inline-block';
-    btn.textContent = 'Talk to us about upgrading \u2192';
+    btn.textContent = 'See the plan \u2192';
   } else {
     btn.style.display = 'none';
   }

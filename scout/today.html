@@ -8,7 +8,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=56"></script>
+<script src="../assets/scout.js?v=57"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -559,8 +559,9 @@ function finishRenderLeads(data) {
 
 /* ── Language mismatch regen loop ── */
 var _regenActive = false;
+var _regenTried = false; /* once per page load: whatever is still wrong after that waits for the next visit */
 function checkMessageLangMismatch(leads) {
-  if (_regenActive) return;
+  if (_regenActive || _regenTried) return;
   /* Fetch the current language setting */
   fetch(SCOUT_WORKER + '/scout/message-lang', { headers: _auth })
     .then(function(r) { return r.json(); })
@@ -569,12 +570,14 @@ function checkMessageLangMismatch(leads) {
       var target = j.language;
       /* Include leads with wrong lang OR no messages at all */
       var mismatched = leads.filter(function(l) {
+        if (l.group === 'creators') return false; /* these have a DM, not a WhatsApp message */
         if (!l.messages || !l.messages.first) return true;
         return l.messages.lang !== target;
       });
       if (mismatched.length === 0) return;
       /* Show banner and start regen loop */
       _regenActive = true;
+      _regenTried = true;
       var banner = document.getElementById('regenBanner');
       var text = document.getElementById('regenText');
       banner.style.display = '';
@@ -605,6 +608,11 @@ function regenBatchLoop(targetLang, textEl) {
     }
     var done = j.updated || 0;
     var left = j.remaining || 0;
+    if (left > 0 && done === 0) { /* nothing moved: asking again would only repeat it */
+      textEl.textContent = 'Some messages could not be updated. Refresh later to retry.';
+      _regenActive = false;
+      return;
+    }
     if (left > 0) {
       textEl.textContent = 'Updating messages to ' + targetLang + '\u2026 ' + left + ' left';
       setTimeout(function() { regenBatchLoop(targetLang, textEl); }, 500);
@@ -640,7 +648,7 @@ function renderLeads(leads, containerId) {
       if (l.niche) html += '<span>' + esc(l.niche) + '</span>';
       html += '</div>';
       /* Editable DM message */
-      html += '<div class="lead-msg" contenteditable="true" id="msg-' + esc(l.id) + '">' + esc(dm) + '</div>';
+      html += '<div class="lead-msg" contenteditable="true" id="msg-' + esc(l.id) + '" data-orig="' + esc(String(dm).trim()) + '">' + esc(dm) + '</div>';
       html += '<div class="ch-btns">';
       if (l.profileUrl) {
         html += '<a href="' + esc(scoutSafeUrl(l.profileUrl)) + '" target="_blank" rel="noopener" class="ch-btn" style="border-color:rgba(155,89,182,0.5);color:#bb86fc" ' +
@@ -710,7 +718,7 @@ function renderLeads(leads, containerId) {
 
     /* Editable message — show placeholder when empty */
     if (msg) {
-      html += '<div class="lead-msg" contenteditable="true" id="msg-' + esc(l.id) + '">' + esc(msg) + '</div>';
+      html += '<div class="lead-msg" contenteditable="true" id="msg-' + esc(l.id) + '" data-orig="' + esc(String(msg).trim()) + '">' + esc(msg) + '</div>';
     } else {
       html += '<div class="lead-msg lead-msg-pending" id="msg-' + esc(l.id) + '"><span style="color:var(--grey2);font-style:italic">Writing message\u2026</span></div>';
     }
@@ -800,9 +808,17 @@ function renderReminders(reminders) {
 /* loadStats replaced by loadStatsWithReplyRate above */
 
 function markContacted(id, channel) {
-  /* Read potentially edited message */
+  /* The message as it stands now, with the owner's edits and line breaks */
   var msgEl = document.getElementById('msg-' + id);
-  var message = msgEl ? msgEl.textContent : '';
+  var waiting = msgEl && msgEl.classList.contains('lead-msg-pending'); /* "Writing message…" is not a message */
+  var message = msgEl && !waiting ? msgEl.innerText.replace(/\u00a0/g, ' ').trim() : '';
+  /* Put the edited text in the link. This runs before the browser follows it.
+     A creator's email has its own text, so it changes only when the box was edited. */
+  if (message && this && this.href && (channel === 'whatsapp' || (channel === 'email' && msgEl.getAttribute('data-orig') !== message))) {
+    var key = channel === 'whatsapp' ? 'text=' : 'body=';
+    var at = this.href.indexOf(key);
+    if (at !== -1) this.href = this.href.slice(0, at + key.length) + encodeURIComponent(message);
+  }
   fetch(SCOUT_WORKER + '/scout/leads/action', {
     method: 'POST',
     headers: Object.assign({ 'Content-Type': 'application/json' }, _auth),
@@ -1018,11 +1034,7 @@ async function loadStatsWithReplyRate() {
   } catch (e) {}
 }
 
-function handleLogout() {
-  scoutClearLocalState();
-  ['g7_session_token','g7_session_firm','g7_session_name'].forEach(function(k){ localStorage.removeItem(k); });
-  window.location.href = 'landing.html';
-}
+function handleLogout() { scoutSignOut(); } /* in scout.js: also ends the session on the server */
 
 /* ── Setup resume banner — fetch status, show if incomplete ── */
 async function checkSetupBanner() {
