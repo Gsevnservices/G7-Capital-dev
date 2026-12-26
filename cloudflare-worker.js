@@ -61,6 +61,31 @@ var _anthropicColo = 'cron';
 var _env = null;       // set at top of fetch/scheduled — read-only ref for anthropicFetch
 var _clientErrCounts = {};  // IP:day → count (in-memory, resets on isolate restart)
 
+/* "Out of credits" email to the admin: once per IST day. The email_log row
+   (firm ADMIN, kind credit_alert) is claimed first so parallel errors send one
+   email, and holds the Resend ID as proof. If the send fails the claim is
+   removed and an error recorded, so the next credit error tries again. */
+async function sendCreditAlert(env, status, route) {
+  try {
+    var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+    if (env.DB) {
+      var claim = await env.DB.prepare("INSERT OR IGNORE INTO email_log (firm_code, day, kind, resend_id) VALUES ('ADMIN', ?, 'credit_alert', '')").bind(day).run();
+      if (!claim.meta.changes) return;
+    }
+    var line = 'The Anthropic API returned a credit/billing error (HTTP ' + status + ') at ' + new Date().toISOString() + '.';
+    var res = await sendEmail(env, env.ADMIN_EMAIL || 'contact@gsevnservices.in',
+      'Scout alert: Anthropic credits depleted',
+      line + '\nRoute: ' + route + '\nTop up credits to resume Scout operations.',
+      '<p>' + line + '</p><p>Route: ' + escEmail(route) + '</p><p>Top up credits to resume Scout operations.</p>');
+    if (res.ok) {
+      if (env.DB) await env.DB.prepare("UPDATE email_log SET resend_id = ? WHERE firm_code = 'ADMIN' AND day = ? AND kind = 'credit_alert'").bind(res.id || '', day).run();
+      return;
+    }
+    if (env.DB) await env.DB.prepare("DELETE FROM email_log WHERE firm_code = 'ADMIN' AND day = ? AND kind = 'credit_alert'").bind(day).run();
+    await recordError(env, { source: 'worker', route: 'credit-alert', kind: 'alert_not_sent', message: 'Credit alert email not sent: ' + String(res.error || res.status || 'no RESEND_API_KEY').slice(0, 150) });
+  } catch (e) { console.error('credit alert failed:', e && e.message); }
+}
+
 async function anthropicFetch(url, init, callerRoute) {
   var attempts = 0;
   var r;
@@ -92,19 +117,7 @@ async function anthropicFetch(url, init, callerRoute) {
     }
     if (_isCreditErr) {
       await recordError(_env, { source: 'worker', route: _errRoute, kind: 'anthropic_credit', message: 'Anthropic credit/billing error ' + r.status + ' (' + _anthropicColo + ')' });
-      /* One alert email per day — dedupe via KV */
-      var _creditAlertDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
-      var _creditAlertKey = 'alert:anthropic_credit:' + _creditAlertDay;
-      try {
-        var _alreadySent = await _env.G7_KV.get(_creditAlertKey);
-        if (!_alreadySent) {
-          await sendEmail(_env, _env.ADMIN_EMAIL || 'contact@gsevnservices.in',
-            'Scout alert: Anthropic credits depleted',
-            'The Anthropic API returned a credit/billing error (HTTP ' + r.status + ') at ' + new Date().toISOString() + '.\nRoute: ' + _errRoute + '\nTop up credits to resume Scout operations.',
-            '<p>The Anthropic API returned a <b>credit/billing error</b> (HTTP ' + r.status + ') at ' + new Date().toISOString() + '.</p><p>Route: ' + _errRoute + '</p><p>Top up credits to resume Scout operations.</p>');
-          await _env.G7_KV.put(_creditAlertKey, '1', { expirationTtl: 86400 });
-        }
-      } catch (_) {}
+      await sendCreditAlert(_env, r.status, _errRoute);
     } else {
       await recordError(_env, { source: 'worker', route: _errRoute, kind: 'api_' + r.status, message: 'Anthropic returned ' + r.status + ' (' + _anthropicColo + ')' });
     }
@@ -2190,20 +2203,6 @@ async function saveLeadProfile(env, firmCode, profile) {
 function isBillingError(e) {
   var msg = String((e && e.message) || e);
   return /anthropic 403|credit balance|billing|insufficient/i.test(msg);
-}
-
-/* Send one admin alert per IST day when Anthropic credits are exhausted.
-   Uses KV flag alert:credit:{day} so it fires at most once. Reads
-   env.ADMIN_EMAIL — if not set, logs a warning and skips. */
-async function sendCreditAlert(env, day) {
-  if (!env.ADMIN_EMAIL) { console.log(JSON.stringify({ creditAlert: 'skipped', reason: 'ADMIN_EMAIL not set' })); return; }
-  var flagKey = 'alert:credit:' + day;
-  if (await env.G7_KV.get(flagKey)) return;
-  await kvPut(env,flagKey, '1', { expirationTtl: 172800 });
-  await sendEmail(env, env.ADMIN_EMAIL,
-    'Anthropic credit exhausted — Scout running on fallback',
-    'Scout couldn\'t generate today\'s news (' + day + '): Anthropic returned a billing/credit error.\n\nFirms with recent news are seeing it with a \'From ' + day + '\' note; firms without see \'No news yet\'. Top up to resume.',
-    '<p>Scout couldn\'t generate today\'s news (' + day + '): Anthropic returned a billing/credit error.</p><p>Firms with recent news are seeing it with a \u201cFrom ' + day + '\u201d note; firms without see \u201cNo news yet\u201d. Top up to resume.</p>');
 }
 
 /* Where reset links may point. Built from the request's Origin, but only
@@ -12794,7 +12793,6 @@ export default {
         await env.G7_KV.delete(lockKey);
         ctx.waitUntil(flushCost(env, day, session.firmCode, cost));
         console.log(JSON.stringify({ newsFallback: session.firmCode, reason: String(e.message || '').slice(0, 300) }));
-        if (isBillingError(e)) await sendCreditAlert(env, day);
         return jsonResponse({ error: 'market_failed', detail: String(e.message || '').slice(0, 500) }, 502);
       }
     }
