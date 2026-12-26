@@ -1311,10 +1311,11 @@ async function refundCheck(env, firmCode, bill) {
   if (bill.refunded_at) return { ok: false, error: 'Already refunded' };
   var once = 'The 7-day refund is once per account and covers only your first payment.';
   if (bill.razorpay_refund_id) return { ok: false, error: once };
-  if (!bill.first_paid_at) return { ok: false, error: 'No payment on record' };
   var rows = (await env.DB.prepare("SELECT payment_id, amount, created_at FROM billing_payments WHERE firm_code = ? AND applied = 1 ORDER BY created_at, rowid").bind(firmCode).all()).results || [];
   var late = { ok: false, error: 'Refund window (7 days) has passed' };
   var unsure = { ok: false, unsure: true, error: 'We could not confirm automatically that this is your first payment. We have told our team, and a person will check it and email you.' };
+  /* No first payment date: we don't know what was paid before, so never guess */
+  if (!bill.first_paid_at) return unsure;
   var firstPaid = new Date(bill.first_paid_at).getTime();
   if (!rows.length) return Date.now() - firstPaid > 7 * 86400000 ? late : unsure;
   var paidAt = new Date(rows[0].created_at.replace(' ', 'T') + 'Z').getTime();
@@ -1328,7 +1329,7 @@ async function refundCheck(env, firmCode, bill) {
 /* May a page offer "first payment refundable" to this firm? Only if it has never paid. */
 async function neverPaid(env, firmCode, bill) {
   if (!bill) return true;
-  if (bill.first_paid_at || bill.refunded_at || bill.razorpay_refund_id || bill.razorpay_payment_id) return false;
+  if ((bill.status && bill.status !== 'none') || bill.first_paid_at || bill.razorpay_subscription_id || bill.refunded_at || bill.razorpay_refund_id || bill.razorpay_payment_id) return false;
   return !(await env.DB.prepare("SELECT 1 FROM billing_payments WHERE firm_code = ? LIMIT 1").bind(firmCode).first());
 }
 
@@ -1365,10 +1366,13 @@ async function activateFirm(env, ctx, firmCode, p) {
     razorpay_subscription_id: p.plan === 'monthly' ? (p.subscriptionId || null) : null
   };
   if (p.paymentId) fields.razorpay_payment_id = p.paymentId;
+  /* refunded_at is cleared above: keep a mark that this account already had its refund */
+  if (before && before.refunded_at && !before.razorpay_refund_id) fields.razorpay_refund_id = 'refunded_earlier';
   if (!before || !before.first_paid_at) {
     /* A firm that already had a plan but no payment date is an old one: its real first
        payment is unknown, so this one must not look like the first */
-    var hadPlan = before && (before.razorpay_payment_id || before.current_period_end);
+    var hadPlan = before && ((before.status && before.status !== 'none') || before.razorpay_payment_id || before.razorpay_subscription_id ||
+      before.current_period_end || before.refunded_at || before.razorpay_refund_id);
     fields.first_paid_at = hadPlan ? '2020-01-01T00:00:00.000Z' : new Date().toISOString();
   }
   await upsertBilling(env, firmCode, fields);
@@ -3766,13 +3770,19 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
 /* ── Weekly proof email — sent on Mondays with last week's stats.
    Plain D1 numbers: found, contacted, replied, won.
    No AI call. Skip if nothing happened. */
-/* When each customer was first won (firm code bound twice). Someone added straight
-   as Won before we logged that counts from the day they were added. */
-var WON_ONCE = "SELECT customer_id, MIN(at) as at FROM (" +
+/* When each customer was first won (firm code bound three times). Some older customers
+   were stored as Won with no record of it: they are still Won with no record, or the
+   first thing recorded is that they moved away from Won. Those count from the day they
+   were added. Deleted and test customers don't count. */
+var WON_ONCE = "SELECT w.customer_id, MIN(w.at) as at FROM (" +
   "SELECT customer_id, at FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage IN ('won','joined') UNION ALL " +
-  "SELECT id, REPLACE(created_at, ' ', 'T') FROM customers c WHERE firm_code = ? AND stage IN ('won','joined') AND deleted_at IS NULL " +
-  "AND NOT EXISTS (SELECT 1 FROM customer_events e WHERE e.firm_code = c.firm_code AND e.customer_id = c.id AND e.to_stage IN ('won','joined'))" +
-  ") GROUP BY customer_id";
+  "SELECT id, REPLACE(created_at, ' ', 'T') FROM customers c WHERE firm_code = ? AND CASE WHEN EXISTS (" +
+  "SELECT 1 FROM customer_events e WHERE e.firm_code = c.firm_code AND e.customer_id = c.id AND (e.to_stage IN ('won','joined') OR e.from_stage IN ('won','joined'))) " +
+  "THEN (SELECT e.from_stage FROM customer_events e WHERE e.firm_code = c.firm_code AND e.customer_id = c.id AND " +
+  "(e.to_stage IN ('won','joined') OR e.from_stage IN ('won','joined')) ORDER BY e.at, e.id LIMIT 1) IN ('won','joined') " +
+  "ELSE stage IN ('won','joined') END" +
+  ") w INNER JOIN customers k ON k.firm_code = ? AND k.id = w.customer_id AND k.deleted_at IS NULL " +
+  "AND (json_extract(k.data, '$.test') IS NULL OR json_extract(k.data, '$.test') != 1) GROUP BY w.customer_id";
 async function sendWeeklyEmail(env, firmCode, opts) {
   var dryRun = !!(opts && opts.dryRun);
   if (dryRun) env = dryRunEnv(env);
@@ -3818,7 +3828,10 @@ async function sendWeeklyEmail(env, firmCode, opts) {
   /* Previous week boundaries (for comparison) */
   var prevMonday = new Date(lastMonday.getTime() - 7 * 86400000);
   var prevStart = prevMonday.toISOString().slice(0, 10);
-  var prevEndExcl = weekStart; // exclusive upper bound = this week's start
+
+  /* A week runs from Monday 00:00 to Monday 00:00 in India. Times in the database are UTC. */
+  var utc = function(istDay) { return new Date(istDay + 'T00:00:00+05:30').toISOString().slice(0, 19); };
+  var from = utc(weekStart), until = utc(weekEndExcl), prevFrom = utc(prevStart);
 
   /* Query this week's stats from D1 */
   var stats = { found: 0, contacted: 0, replied: 0, won: 0 };
@@ -3827,47 +3840,47 @@ async function sendWeeklyEmail(env, firmCode, opts) {
   try {
     /* Found: customers created this week via places source */
     var foundR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND created_at >= ? AND created_at < ?"
-    ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
+      "SELECT COUNT(*) as c FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND REPLACE(created_at, ' ', 'T') >= ? AND REPLACE(created_at, ' ', 'T') < ?"
+    ).bind(firmCode, from, until).first();
     stats.found = (foundR && foundR.c) || 0;
 
     /* Contacted: customer_events type='stage_change' to_stage='contacted' this week */
     var contactedR = await env.DB.prepare(
       "SELECT COUNT(DISTINCT customer_id) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'contacted' AND at >= ? AND at < ?"
-    ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
+    ).bind(firmCode, from, until).first();
     stats.contacted = (contactedR && contactedR.c) || 0;
 
     /* Replied: customer_events type='stage_change' to_stage='replied' this week */
     var repliedR = await env.DB.prepare(
       "SELECT COUNT(DISTINCT customer_id) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'replied' AND at >= ? AND at < ?"
-    ).bind(firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
+    ).bind(firmCode, from, until).first();
     stats.replied = (repliedR && repliedR.c) || 0;
 
     /* Won: each customer once, in the week they first became one */
     var wonR = await env.DB.prepare(
       "SELECT COUNT(*) as c FROM (" + WON_ONCE + ") WHERE at >= ? AND at < ?"
-    ).bind(firmCode, firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').first();
+    ).bind(firmCode, firmCode, firmCode, from, until).first();
     stats.won = (wonR && wonR.c) || 0;
 
     /* Previous week for comparison */
     var prevFoundR = await env.DB.prepare(
-      "SELECT COUNT(*) as c FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND created_at >= ? AND created_at < ?"
-    ).bind(firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
+      "SELECT COUNT(*) as c FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND REPLACE(created_at, ' ', 'T') >= ? AND REPLACE(created_at, ' ', 'T') < ?"
+    ).bind(firmCode, prevFrom, from).first();
     prevStats.found = (prevFoundR && prevFoundR.c) || 0;
 
     var prevContactedR = await env.DB.prepare(
       "SELECT COUNT(DISTINCT customer_id) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'contacted' AND at >= ? AND at < ?"
-    ).bind(firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
+    ).bind(firmCode, prevFrom, from).first();
     prevStats.contacted = (prevContactedR && prevContactedR.c) || 0;
 
     var prevRepliedR = await env.DB.prepare(
       "SELECT COUNT(DISTINCT customer_id) as c FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'replied' AND at >= ? AND at < ?"
-    ).bind(firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
+    ).bind(firmCode, prevFrom, from).first();
     prevStats.replied = (prevRepliedR && prevRepliedR.c) || 0;
 
     var prevWonR = await env.DB.prepare(
       "SELECT COUNT(*) as c FROM (" + WON_ONCE + ") WHERE at >= ? AND at < ?"
-    ).bind(firmCode, firmCode, prevStart + 'T00:00:00Z', prevEndExcl + 'T00:00:00Z').first();
+    ).bind(firmCode, firmCode, firmCode, prevFrom, from).first();
     prevStats.won = (prevWonR && prevWonR.c) || 0;
 
     /* Top wins/replies this week (up to 3) */
@@ -3877,7 +3890,7 @@ async function sendWeeklyEmail(env, firmCode, opts) {
       "SELECT customer_id, at, 1 as rank FROM customer_events WHERE firm_code = ? AND type = 'stage_change' AND to_stage = 'replied') e ON c.id = e.customer_id " +
       "WHERE c.firm_code = ? AND c.deleted_at IS NULL AND (json_extract(c.data, '$.test') IS NULL OR json_extract(c.data, '$.test') != 1) " +
       "AND e.at >= ? AND e.at < ? GROUP BY c.id ORDER BY rank, at DESC LIMIT 3"
-    ).bind(firmCode, firmCode, firmCode, firmCode, weekStart + 'T00:00:00Z', weekEndExcl + 'T00:00:00Z').all();
+    ).bind(firmCode, firmCode, firmCode, firmCode, firmCode, from, until).all();
     topWins = ((winsR && winsR.results) || []).map(function(r) { return r.name; });
   } catch (e) {
     try { await recordError(env, { source: 'worker', route: 'weekly-email', firmCode: firmCode, kind: 'db_query', message: String(e.message || e) }); } catch(e2) {}
@@ -8074,20 +8087,122 @@ function profileForBrowser(profile, paid) {
     ownPlaceId: profile.ownPlaceId, ownName: profile.ownName, ownLocation: profile.ownLocation, ownPrimaryType: profile.ownPrimaryType,
     shortName: profile.shortName, regularsConfig: profile.regularsConfig, deliveryPlatforms: profile.deliveryPlatforms };
 }
-function previewForBrowser(p) {
+/* Replace customer group names inside a text ("We help dental clinics" -> "We help
+   businesses"), in any case, singular or plural. Names in keep (the lead's own name,
+   the sender's name) are left alone even when they contain a group name. */
+function hideGroupNames(text, names, keep) {
+  var esc = function(n) { return n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s*(&|\band\b)\s*/gi, '\\s*(?:&|and)\\s*').replace(/[\s-]+/g, '[\\s-]+'); };
+  var longest = function(a, b) { return b.length - a.length; };
+  var held = [];
+  keep = keep.filter(function(k) { return k && k.length > 2; }).sort(longest);
+  if (keep.length) text = text.replace(new RegExp(keep.map(esc).join('|'), 'giu'), function(m) { return '\u0001' + String.fromCharCode(0xE000 + held.push(m) - 1) + '\u0001'; });
+  var words = {};
+  names.forEach(function(n) {
+    n = String(n || '').trim().replace(/\s+/g, ' ');
+    if (n.length < 3) return;
+    var one = /ies$/i.test(n) ? n.slice(0, -3) + 'y' : /(ch|sh|ss|x|z)es$/i.test(n) ? n.slice(0, -2) : /[^s]s$/i.test(n) ? n.slice(0, -1) : n;
+    var many = /[^aeiou]y$/i.test(one) ? one.slice(0, -1) + 'ies' : /(ch|sh|ss|x|z)$/i.test(one) ? one + 'es' : one + 's';
+    words[many.toLowerCase()] = 'businesses';
+    if (n !== one) words[n.toLowerCase()] = 'businesses';
+    words[one.toLowerCase()] = 'business';
+  });
+  Object.keys(words).sort(longest).forEach(function(w) {
+    text = text.replace(new RegExp('(?<![\\p{L}\\p{N}])' + esc(w) + '(?![\\p{L}\\p{N}])', 'giu'), words[w]);
+  });
+  return text.replace(/\u0001(.)\u0001/gu, function(_, c) { return held[c.charCodeAt(0) - 0xE000]; });
+}
+
+/* The free preview, without any customer group name */
+async function previewForBrowser(env, firmCode, p) {
   if (!p) return p;
   p = Object.assign({}, p);
-  var names = (p.groups || []).concat((p.blurredRows || []).map(function(b) { return b.group; }), [p.unlockedLead && p.unlockedLead.group]).filter(Boolean);
+  var prof = await getLeadProfile(env, firmCode) || {};
+  var names = (p.groups || []).concat((p.blurredRows || []).map(function(b) { return b.group; }), [p.unlockedLead && p.unlockedLead.group],
+    (prof.groups || []).concat(prof.routes || []).map(function(g) { return g.name; })).filter(Boolean);
   delete p.groups;
   if (p.blurredRows) p.blurredRows = p.blurredRows.map(function(b) { return { distance: b.distance }; });
   if (p.unlockedLead) {
     var l = p.unlockedLead = Object.assign({}, p.unlockedLead);
     delete l.group;
-    if (names.some(function(n) { return String(l.fitReason || '').toLowerCase().indexOf(String(n).toLowerCase()) !== -1; })) {
-      l.fitReason = 'Located nearby' + (l.distance ? ' (' + l.distance + ' km)' : '');
-    }
+    var keep = [l.name, p.businessName, prof.ownName, prof.shortName, prof.businessName];
+    var clean = function(v) {
+      if (typeof v === 'string') return hideGroupNames(v, names, keep);
+      if (Array.isArray(v)) return v.map(clean);
+      if (v && typeof v === 'object') { var o = {}; for (var k in v) o[k] = clean(v[k]); return o; }
+      return v;
+    };
+    l.messages = clean(l.messages);
+    if (clean(l.fitReason) !== l.fitReason) l.fitReason = 'Located nearby' + (l.distance ? ' (' + l.distance + ' km)' : '');
   }
   return p;
+}
+
+/* What kind of analysis is this saved result? 'full' = the real one, 'cut' = missing,
+   empty, or the cut-down copy we send to firms without a plan. */
+function analysisKind(saved) {
+  var o = saved;
+  try { if (typeof o === 'string') o = JSON.parse(o); } catch (e) { return 'cut'; }
+  o = o && o.scoutOutput;
+  if (!o) return 'cut';
+  if (typeof o === 'string') {
+    try { o = JSON.parse(o.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim()); } catch (e) { return 'full'; /* older plain-text analysis */ }
+  }
+  return !o || typeof o !== 'object' || o._redacted || !Object.keys(o).length ? 'cut' : 'full';
+}
+
+/* The full analysis on the server is never replaced or removed by a cut-down copy,
+   with or without a plan. Returns the value to store: the other details in the new
+   copy (business name, area) are still saved. */
+async function keepFullAnalysis(env, firmCode, stored, incoming) {
+  if (analysisKind(stored) !== 'full' || analysisKind(incoming) === 'full') return incoming;
+  var now = incoming, old = stored;
+  try { if (typeof now === 'string') now = JSON.parse(now); } catch (e) { now = null; }
+  if (!now || typeof now !== 'object') return stored;
+  if (typeof old === 'string') old = JSON.parse(old);
+  var output = old.scoutOutput;
+  /* A new analysis run without a plan: the browser holds its cut-down copy, we hold the full one */
+  try {
+    var latest = await env.G7_KV.get('scout:fullanalysis:' + firmCode);
+    if (latest && JSON.stringify(redactScoutOutput(JSON.parse(latest.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim()))) === now.scoutOutput) output = latest;
+  } catch (e) {}
+  var out = Object.assign({}, old, now, { scoutOutput: output });
+  if (now.type === 'quick' && old.type !== 'quick') { if (old.type === undefined) delete out.type; else out.type = old.type; }
+  return typeof stored === 'string' ? JSON.stringify(out) : out;
+}
+
+/* "ICP 1, ICP 2" stand in for names the browser was not given. They are never real names. */
+function areStandInNames(v) {
+  try { if (typeof v === 'string') v = JSON.parse(v); } catch (e) { return true; }
+  return !Array.isArray(v) || !v.length || v.every(function(n) { return !n || /^(ICP|Group) \d+$/.test(n); });
+}
+/* The firm's real group names, from its analysis or else its lead groups */
+async function realGroupNames(env, firmCode, state) {
+  var fromOutput = function(o) {
+    try {
+      if (typeof o === 'string') o = JSON.parse(o.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim());
+      return ((o.tab1 && o.tab1.icps) || []).map(function(i) { return i && i.name; }).filter(Boolean);
+    } catch (e) { return []; }
+  };
+  var pend = state.scout_pending_result;
+  try { if (typeof pend === 'string') pend = JSON.parse(pend); } catch (e) { pend = null; }
+  var names = fromOutput(pend && pend.scoutOutput);
+  if (!names.length) names = fromOutput(await env.G7_KV.get('scout:fullanalysis:' + firmCode));
+  if (!names.length) names = (((await getLeadProfile(env, firmCode)) || {}).groups || []).filter(function(g) { return g.enabled !== false; }).map(function(g) { return g.name; }).filter(Boolean);
+  return names.slice(0, 3);
+}
+
+/* Decide what a browser save may change. stored = server copy, data = what the browser sent.
+   Used by both kinds of save, so the order things happen in does not matter. */
+async function safeStateSave(env, firmCode, stored, data) {
+  var active = await isBillingActive(env, firmCode);
+  for (var k of Object.keys(data)) {
+    var had = stored[k] !== undefined && stored[k] !== null;
+    if (k === 'scout_pending_result' || k === 'scout_pending_result_' + firmCode) data[k] = await keepFullAnalysis(env, firmCode, stored[k], data[k]);
+    else if (k.indexOf('scout_icp_names') === 0 && data[k] !== null && areStandInNames(data[k])) { if (had) data[k] = stored[k]; else delete data[k]; }
+    /* Without a plan the browser never got these, so what it sends back can't be trusted */
+    else if (!active && had && isGroupStateKey(k, firmCode)) data[k] = stored[k];
+  }
+  return data;
 }
 
 /* Saved browser data that names customer groups. Held back until the firm has a plan. */
@@ -8230,6 +8345,8 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     } catch (_e) {}
   }
   pool = pool.filter(function(p) { return !_v2ExistIds.has(p.placeId); });
+  /* Leftovers of a group the owner switched off are not used (they stay stored for 3 days) */
+  pool = pool.filter(function(p) { return !p._groupName || routes.some(function(r) { return r.name === p._groupName; }); });
 
   /* Light filter: competitor + phone */
   var _v2OwnSet = new Set((profileJson.ownTypes || []).map(function(t) { return t.toLowerCase(); }));
@@ -8253,7 +8370,8 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   var _v2Queue = profileJson.searchQueue || [];
   var _v2Ptr = profileJson._queuePtr || 0;
   var _v2QueueMoved = false;
-  var PICK = 5, GCAP = 3;
+  /* At most 3 from one group, unless the owner keeps only one group on */
+  var PICK = 5, GCAP = routes.length === 1 ? 5 : 3;
 
   /* Helper: dedup + distance-filter + phone-filter + score + balanced pick from pool */
   function _pickFromPool(srcPool, existingPicked, existingGC) {
@@ -8297,7 +8415,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     var gc = {};
     Object.keys(existingGC).forEach(function(k) { gc[k] = existingGC[k]; });
     var picked = [];
-    for (var pass = 1; pass <= 3 && (existingPicked.length + picked.length) < PICK; pass++) {
+    for (var pass = 1; pass <= GCAP && (existingPicked.length + picked.length) < PICK; pass++) {
       for (var pi = 0; pi < clean.length && (existingPicked.length + picked.length) < PICK; pi++) {
         var pg = clean[pi]._groupName;
         if ((gc[pg] || 0) >= pass) continue;
@@ -8548,7 +8666,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     for (var _si = 0; _si < _v2Picked.length; _si++) {
       if (_v2ExCount >= 5) break;
       var _lead = _v2Picked[_si];
-      if ((_v2ExGC2[_lead._groupName] || 0) >= 3) continue;
+      if ((_v2ExGC2[_lead._groupName] || 0) >= GCAP) continue;
       var _custId = _lead.placeId ? 'lead_' + _lead.placeId : 'lead_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
       await _v2AddLink(_custId, _lead.messages);
       var _custData = {
@@ -8821,6 +8939,10 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
     } catch (e) {}
   }
   pool = pool.filter(function(p) { return !existingPlaceIds.has(p.placeId); });
+  /* Leftovers of a group the owner switched off are not used */
+  pool = pool.filter(function(p) { return !p._groupName || enabledGroups.some(function(g) { return g.name === p._groupName; }); });
+  /* At most 3 from one group, unless the owner keeps only one group on */
+  var GROUP_CAP = enabledGroups.length === 1 ? 5 : 3;
 
   /* Re-filter pool entries against blockedTypes + ownTypes (pool may predate updated rules) */
   var _ownTypeSet = new Set((profileJson.ownTypes || []).map(function(t){ return t.toLowerCase(); }));
@@ -9123,7 +9245,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
     scored.forEach(function(s) {
       if (picked.length >= PICK_TARGET) return;
       if (picked.indexOf(s) !== -1) return;
-      if ((groupCounts[s._groupName] || 0) >= 3) return;
+      if ((groupCounts[s._groupName] || 0) >= GROUP_CAP) return;
       picked.push(s);
       groupCounts[s._groupName] = (groupCounts[s._groupName] || 0) + 1;
     });
@@ -9454,7 +9576,6 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
       }
     } catch (e) {}
     var DAY_CAP = 5;
-    var GROUP_CAP = 3;
     var _v1AddLink = await myLinkAdder(env, firmCode, lang);
     for (var si = 0; si < picked.length; si++) {
       if (_existingCount >= DAY_CAP) { shortfallReasons.push('day_cap_at_save:' + _existingCount); break; }
@@ -11708,6 +11829,7 @@ export default {
       if (body._merge && type === 'scout_state' && data && typeof data === 'object') {
         var existing = await env.G7_KV.get(key, 'json') || {};
         var merged = Object.assign({}, existing);
+        await safeStateSave(env, session.firmCode, existing, data);
         for (var mk in data) {
           if (data.hasOwnProperty(mk)) {
             if (data[mk] === null) delete merged[mk];
@@ -11718,10 +11840,11 @@ export default {
         return jsonResponse({ success: true, merged: true });
       }
 
-      /* A firm without a plan was never sent these, so a full save must not wipe them */
-      if (type === 'scout_state' && data && typeof data === 'object' && !(await isBillingActive(env, session.firmCode))) {
+      /* A full save must not wipe what this browser never had */
+      if (type === 'scout_state' && data && typeof data === 'object') {
         var kept = await env.G7_KV.get(key, 'json') || {};
-        for (var kk in kept) if (isGroupStateKey(kk, session.firmCode) && data[kk] === undefined) data[kk] = kept[kk];
+        await safeStateSave(env, session.firmCode, kept, data);
+        for (var kk in kept) if (data[kk] === undefined && (isGroupStateKey(kk, session.firmCode) || kk.indexOf('scout_pending_result') === 0)) data[kk] = kept[kk];
       }
 
       // Full save — no TTL on firm data, it persists until explicitly deleted
@@ -11784,6 +11907,10 @@ export default {
               }
             } catch (_) { delete raw[prKey]; /* can't be read, so it can't be checked */ }
           }
+        } else if (areStandInNames(raw.scout_icp_names)) {
+          /* Paying again: put the real group names back */
+          var _dlNames = await realGroupNames(env, session.firmCode, raw);
+          if (_dlNames.length) raw.scout_icp_names = JSON.stringify(_dlNames); else delete raw.scout_icp_names;
         }
       }
 
@@ -13742,7 +13869,7 @@ export default {
         /* Apply group toggles if provided */
         if (Array.isArray(_lpBody.enabledGroups)) {
           var _enSet = new Set(_lpBody.enabledGroups);
-          var _enWasOff = (_lpExisting.routes || []).filter(function(r) { return r.enabled === false; });
+          var _enBefore = (_lpExisting.routes || []).map(function(r) { return r.enabled !== false; }).join();
           if (!(_lpExisting.groups || []).some(function(g) { return _enSet.has(g.name); })) {
             return jsonResponse({ error: 'no_groups', message: _lpPaid ? 'Keep at least one customer group on.' : 'Start your plan to choose your customer groups.' }, 400);
           }
@@ -13753,8 +13880,9 @@ export default {
             var _enTwin = _lpExisting.groups.filter(function(g) { return r.id && g.id === r.id; })[0];
             r.enabled = _enTwin ? _enTwin.enabled : _enSet.has(r.name);
           });
-          /* Searches of a route that was off were passed over: go back for them */
-          if (_enWasOff.some(function(r) { return r.enabled; })) _lpExisting._queuePtr = 0;
+          /* The search list has moved past groups that were off, and past earlier searches of
+             the ones kept on. After any change start it again, or the next morning can be empty. */
+          if (_lpExisting.routes && _lpExisting.routes.map(function(r) { return !!r.enabled; }).join() !== _enBefore) _lpExisting._queuePtr = 0;
           reviveGroups(_lpExisting);
         }
         /* Apply group edits: when queries or placesTypes change, regenerate the group name via Haiku */
@@ -13910,7 +14038,7 @@ export default {
       if (!_ltActive) {
         /* Return free preview stub so the frontend can show the unlock card */
         var _ltFP = await env.G7_KV.get('scout:freelead:' + _ltSess.firmCode, 'json');
-        return jsonResponse({ free: true, leads: [], preview: previewForBrowser(_ltFP) || null });
+        return jsonResponse({ free: true, leads: [], preview: await previewForBrowser(env, _ltSess.firmCode, _ltFP) || null });
       }
       var _ltDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
 
@@ -15168,6 +15296,15 @@ export default {
       var _faActive = await isBillingActive(env, _faSess.firmCode);
       if (!_faActive) return jsonResponse({ error: 'payment_required', reason: 'billing' }, 402);
       var _faText = await env.G7_KV.get('scout:fullanalysis:' + _faSess.firmCode);
+      if (!_faText) {
+        /* Firms that analysed while paying have it in their saved state */
+        var _faState = await env.G7_KV.get('firms:' + _faSess.firmCode + ':scout_state', 'json') || {};
+        if (analysisKind(_faState.scout_pending_result) === 'full') {
+          var _faPend = _faState.scout_pending_result;
+          if (typeof _faPend === 'string') _faPend = JSON.parse(_faPend);
+          _faText = typeof _faPend.scoutOutput === 'string' ? _faPend.scoutOutput : JSON.stringify(_faPend.scoutOutput);
+        }
+      }
       if (!_faText) return jsonResponse({ noAnalysis: true });
       return jsonResponse({ output: _faText });
     }
@@ -15447,7 +15584,7 @@ export default {
 
         /* Merge into scout_state */
         var _qaExistingState = await env.G7_KV.get('firms:' + _qaSess.firmCode + ':scout_state', 'json') || {};
-        _qaExistingState.scout_pending_result = JSON.stringify(_qaPendingResult);
+        _qaExistingState.scout_pending_result = await keepFullAnalysis(env, _qaSess.firmCode, _qaExistingState.scout_pending_result, JSON.stringify(_qaPendingResult));
         _qaExistingState.businessData = _qaBizData;
         await kvPut(env, 'firms:' + _qaSess.firmCode + ':scout_state', JSON.stringify(_qaExistingState));
 
@@ -15481,7 +15618,7 @@ export default {
             competitorGap: _qaParsed.competitorGap || ''
           },
           projectionInputs: _qaProjection,
-          preview: previewForBrowser(_qaPreview),
+          preview: await previewForBrowser(env, _qaSess.firmCode, _qaPreview),
           costUsd: parseFloat(_qaCost.usd.toFixed(4))
         });
       } catch (e) {
@@ -15511,7 +15648,7 @@ export default {
       if (_flActive) return jsonResponse({ paid: true });
       /* Already done: just return it */
       var _flHave = await env.G7_KV.get('scout:freelead:' + _flSess.firmCode, 'json');
-      if (_flHave) return jsonResponse(previewForBrowser(_flHave));
+      if (_flHave) return jsonResponse(await previewForBrowser(env, _flSess.firmCode, _flHave));
       var _flG = await spendGuard(env, ctx, _flSess.firmCode, 'free-lead-run', { free: true });
       if (!_flG.ok) return _flG.response;
       if (!await takeLock(env, 'freelead:' + _flSess.firmCode, 300)) return jsonResponse({ error: 'in_progress' }, 409);
@@ -15530,7 +15667,7 @@ export default {
           await addCount(env, 'use:' + _flDay + ':' + _flSess.firmCode + ':free-lead-run', -1, 172800);
           return jsonResponse({ error: 'search_failed', retry: true });
         }
-        return jsonResponse(previewForBrowser(_flResult));
+        return jsonResponse(await previewForBrowser(env, _flSess.firmCode, _flResult));
       } catch (e) {
         await flushCost(env, _flDay, _flSess.firmCode, _flCost);
         return jsonResponse({ error: 'free_lead_run_failed', detail: String(e.message || e).slice(0, 300) }, 500);
@@ -15551,7 +15688,7 @@ export default {
       if (_fpActive) return jsonResponse({ paid: true });
       var _fpData = await env.G7_KV.get('scout:freelead:' + _fpSess.firmCode, 'json');
       if (!_fpData) return jsonResponse({ noPreview: true });
-      return jsonResponse(previewForBrowser(_fpData));
+      return jsonResponse(await previewForBrowser(env, _fpSess.firmCode, _fpData));
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -15819,6 +15956,8 @@ export default {
       if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
       const ist = new Date(Date.now() + 5.5 * 3600 * 1000);
       const today = ist.toISOString().slice(0, 10);
+      /* Part of the plan: checked before today's saved move, which names a customer group */
+      if (!await isBillingActive(env, session.firmCode)) return jsonResponse({ move: null, reason: 'billing' });
       const cached = await env.G7_KV.get('move:' + session.firmCode + ':' + today, 'json');
       if (cached) return jsonResponse({ move: cached });
       const saved = await getMarketContext(env, session.firmCode);
@@ -17061,7 +17200,8 @@ export default {
       await upsertBilling(env, _abaFirm, {
         plan: _abaPlan, status: 'active',
         current_period_end: _abaEnd, first_paid_at: (_abaBefore && _abaBefore.first_paid_at) || _abaNow,
-        cancel_at_period_end: 0, refunded_at: null
+        cancel_at_period_end: 0, refunded_at: null,
+        razorpay_refund_id: (_abaBefore && (_abaBefore.razorpay_refund_id || (_abaBefore.refunded_at && 'refunded_earlier'))) || null
       });
       await logBillingEvent(env, 'admin_activate_' + _abaFirm + '_' + Date.now(), 'admin.activate', _abaFirm, { by: 'admin' });
 
