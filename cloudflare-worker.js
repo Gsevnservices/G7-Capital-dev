@@ -2282,6 +2282,117 @@ function sanitiseProfileKeywords(profile) {
   });
 }
 
+/* ── The owner's on/off choice for customer groups ──
+   Kept apart from the profile (firm setting 'groupchoice'), because profiles get rebuilt.
+   Written only when the owner presses a switch. Put on top of the profile each time it is
+   read or saved, so no refresh, upgrade, rebuild or slow lead run can undo it.
+   { off: [{ name, types }], on: [{ name, types }] } */
+async function getGroupChoice(env, firmCode) {
+  if (env.DB) return getFirmSetting(env, firmCode, 'groupchoice');
+  return env.G7_KV.get('scout:groupchoice:' + firmCode, 'json');
+}
+async function saveGroupChoice(env, firmCode, choice) {
+  if (env.DB) await saveFirmSetting(env, firmCode, 'groupchoice', choice);
+  else await kvPut(env, 'scout:groupchoice:' + firmCode, JSON.stringify(choice));
+}
+
+/* "Gyms & Fitness Centres" -> ['centre','fitness','gym'] : the words that matter, singular */
+var GROUP_SMALL_WORDS = new Set(['and', 'the', 'a', 'an', 'of', 'for', 'in', 'near', 'nearby', 'local', 'with', 'to', 'at']);
+function groupWords(name) {
+  var w = String(name || '').toLowerCase().replace(/center/g, 'centre').split(/[^\p{L}\p{N}\p{M}]+/u).filter(function(x) { return x && !GROUP_SMALL_WORDS.has(x); }).map(function(x) {
+    return /ies$/.test(x) && x.length > 4 ? x.slice(0, -3) + 'y' : /(ch|sh|ss|x|z)es$/.test(x) ? x.slice(0, -2) : /[^s]s$/.test(x) && x.length > 3 ? x.slice(0, -1) : x;
+  });
+  return Array.from(new Set(w)).sort();
+}
+/* How alike are two group names? 1 = the same, 0 = different. A name inside the other
+   ("Gyms" and "Gyms and fitness centres") counts as alike. */
+function groupLikeness(a, b) {
+  a = groupWords(a); b = groupWords(b);
+  var both = a.filter(function(w) { return b.indexOf(w) !== -1; }).length;
+  if (!both || (both < a.length && both < b.length)) return 0;
+  return both / (a.length + b.length - both);
+}
+/* Place types too wide to say what a group is */
+var WIDE_PLACE_TYPES = new Set(['store', 'establishment', 'point_of_interest', 'corporate_office', 'food', 'health', 'finance']);
+
+/* Did the owner say no to this group? True for the same name, the same kind under a new
+   name, or the same kind of place when no group kept on uses it. */
+function ownerSaidNo(choice, g) {
+  if (!choice || !(choice.off || []).length) return false;
+  var key = function(n) { return groupWords(n).join(' '); }, k = key(g.name);
+  var same = function(c) { return c.name === g.name; }, alike = function(c) { return key(c.name) === k; };
+  var on = choice.on || [];
+  if (choice.off.some(same)) return true;
+  if (on.some(same)) return false;
+  if (choice.off.some(alike)) return true;
+  if (on.some(alike)) return false;
+  var best = function(list) { return list.reduce(function(m, c) { return Math.max(m, groupLikeness(c.name, g.name)); }, 0); };
+  var no = best(choice.off), yes = best(on);
+  if (no > 0 || yes > 0) return no >= yes;
+  var types = (g.placesTypes || []).filter(function(t) { return !WIDE_PLACE_TYPES.has(t); });
+  var usedBy = function(list, t) { return list.some(function(c) { return (c.types || []).some(function(x) { return typesMatch(x, t); }); }); };
+  return types.length > 0 && types.every(function(t) { return usedBy(choice.off, t) && !usedBy(on, t); });
+}
+
+/* The profile's own lists of groups (new profiles hold the same list twice) */
+function groupLists(profile) {
+  return [profile.groups, profile.routes].filter(function(l, i, a) { return Array.isArray(l) && a.indexOf(l) === i; });
+}
+function applyGroupChoice(profile, choice) {
+  if (!choice) return;
+  groupLists(profile).forEach(function(list) {
+    list.forEach(function(g) {
+      if (ownerSaidNo(choice, g)) g.enabled = false;
+      /* Switched on by the owner. A group Scout itself replaced (used up) stays off. */
+      else if (!g._replacedBy && (choice.on || []).some(function(c) { return c.name === g.name; })) g.enabled = true;
+    });
+  });
+}
+
+/* Note what is on and off now. before = the choice so far, turnedOn = names just switched on. */
+function readGroupChoice(profile, before, turnedOn) {
+  var c = { off: [], on: [], at: new Date().toISOString() }, seen = {};
+  groupLists(profile).forEach(function(list) {
+    list.forEach(function(g) {
+      if (!g.name || seen[g.name] || (g.enabled === false && g._replacedBy)) return;
+      seen[g.name] = 1;
+      c[g.enabled === false ? 'off' : 'on'].push({ name: g.name, types: (g.placesTypes || []).slice(0, 8) });
+    });
+  });
+  /* Groups switched off earlier that this profile no longer lists stay off */
+  ((before && before.off) || []).forEach(function(o) {
+    if (!seen[o.name] && !(turnedOn || []).some(function(n) { return groupLikeness(n, o.name) > 0; })) c.off.push(o);
+  });
+  c.off = c.off.slice(0, 60);
+  return c;
+}
+
+/* A new profile in which the owner said no to every group would leave nobody to search for.
+   Keep the groups the owner has on from the old profile instead. */
+function carryOverGroups(profile, old) {
+  var lists = groupLists(profile);
+  var isOn = function(g) { return g.enabled !== false; };
+  if (!lists.length || !profile.groups || profile.groups.some(isOn) || !old) return;
+  var keep = (profile.version === 2 && old.routes ? old.routes : old.groups || []).filter(isOn).map(function(g, i) {
+    var kw = String((g.queries && g.queries[0]) || g.name).replace(/ near .*$/i, '');
+    return Object.assign({ score: 6, searchSpec: { placeType: '', keywords: kw } }, g, { id: 'k' + (i + 1) });
+  });
+  lists.forEach(function(l) { keep.forEach(function(g) { l.push(Object.assign({}, g)); }); });
+  if (profile.version === 2 && keep.length) {
+    var a = profile._areas || {};
+    profile.searchQueue = buildSearchQueue(profile.routes, a.localities || [], (a.customerTravelKm || profile.radiusKm || 5) * 2);
+    profile._queuePtr = 0;
+  }
+}
+
+/* For the AI prompts that invent new groups */
+async function ownerOffNote(env, firmCode) {
+  var c = await getGroupChoice(env, firmCode);
+  if (!c || !(c.off || []).length) return '';
+  return 'THE OWNER SWITCHED THESE CUSTOMER GROUPS OFF. Never suggest them, or the same kind of place under another name:\n' +
+    c.off.map(function(o) { return '- ' + o.name; }).join('\n') + '\n\n';
+}
+
 /* Read lead profile from D1. Falls back to KV scout:leadprofile:{firmCode}
    on first read and migrates. Sanitises keywords on load. */
 async function getLeadProfile(env, firmCode) {
@@ -2301,7 +2412,11 @@ async function getLeadProfile(env, firmCode) {
     }
   }
   /* Strip locality names from keywords on every load */
-  if (profile) { sanitiseProfileKeywords(profile); reviveGroups(profile); }
+  if (profile) {
+    sanitiseProfileKeywords(profile);
+    var choice = await getGroupChoice(env, firmCode);
+    if (choice) applyGroupChoice(profile, choice); else reviveGroups(profile);
+  }
   return profile;
 }
 
@@ -2329,6 +2444,15 @@ var PROFILE_OWNER_FIELDS = ['ownPlaceId', 'ownName', 'ownLocation', 'ownPrimaryT
 /* Save lead profile to both D1 and KV (dual-write during transition). */
 async function saveLeadProfile(env, firmCode, profile) {
   var _slpNow = await getLeadProfile(env, firmCode);
+  /* The owner's on/off choice wins over whatever made this profile */
+  var _slpChoice = await getGroupChoice(env, firmCode);
+  if (!_slpChoice && _slpNow && groupLists(_slpNow).some(function(l) { return l.some(function(g) { return g.enabled === false && !g._replacedBy; }); })) {
+    /* Switched off before we kept this note: write it now, before the profile is replaced */
+    _slpChoice = readGroupChoice(_slpNow);
+    await saveGroupChoice(env, firmCode, _slpChoice);
+  }
+  applyGroupChoice(profile, _slpChoice);
+  carryOverGroups(profile, _slpNow);
   /* A v2 profile (routes, from the paid analysis) is never replaced by an older-style one */
   if (profile.version !== 2 && _slpNow && _slpNow.version === 2) return _slpNow;
   if (_slpNow) PROFILE_OWNER_FIELDS.forEach(function(k) {
@@ -5914,7 +6038,7 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
   var prompt = 'You are a lead-generation strategist for small businesses in India.\n\n' +
     'BUSINESS ANALYSIS:\n' + analysisText.slice(0, 6000) + '\n\nCITY: ' + (city || 'not specified') +
     partnerHint +
-    '\n\nGenerate a lead profile as JSON. The profile tells a search engine WHO to find for this business.\n\n' +
+    '\n\n' + await ownerOffNote(env, firmCode) + 'Generate a lead profile as JSON. The profile tells a search engine WHO to find for this business.\n\n' +
     'Rules:\n' +
     '- 2-4 groups, each a distinct type of potential customer/partner\n' +
     '- Each group gets 2-4 Google Places search queries (specific, local, realistic)\n' +
@@ -7046,6 +7170,8 @@ async function plainLeadProfile(env, firmCode, context, city) {
     profile.areaCoords = {};
     profile.areaCoords[profile.areas[0]] = { lat: profile.ownLocation.lat, lng: profile.ownLocation.lng };
   }
+  applyGroupChoice(profile, await getGroupChoice(env, firmCode));
+  carryOverGroups(profile, own);
   return applyGroupTypeRules(correctProfileTypes(profile));
 }
 
@@ -7613,6 +7739,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
     '- novelty: obvious routes score 4\u20135, creative non-obvious routes score 7\u20139\n' +
     'Composite score = weighted average: (buyLikelihood + dealSize + mapsPrecision + phoneReachability + volume + novelty\u00d72) / 7.\n\n' +
 
+    await ownerOffNote(env, firmCode) +
     /* If this is a refresh, include spent routes context */
     (spentRoutes && spentRoutes.length > 0 ?
       '\u2500\u2500 CONTEXT: PREVIOUS ROUTES (SPENT) \u2500\u2500\n' +
@@ -8088,28 +8215,31 @@ function profileForBrowser(profile, paid) {
     shortName: profile.shortName, regularsConfig: profile.regularsConfig, deliveryPlatforms: profile.deliveryPlatforms };
 }
 /* Replace customer group names inside a text ("We help dental clinics" -> "We help
-   businesses"), in any case, singular or plural. Names in keep (the lead's own name,
-   the sender's name) are left alone even when they contain a group name. */
-function hideGroupNames(text, names, keep) {
+   businesses"), in any case, singular or plural. own = the lead's and the sender's names:
+   they stay, also when they contain a group name ("Smile Dental Clinic"). A business named
+   just like the group ("Dental Clinic") keeps its name once, where it is written exactly so. */
+function hideGroupNames(text, names, own) {
   var esc = function(n) { return n.replace(/[.*+?^${}()|[\]\\]/g, '\\$&').replace(/\s*(&|\band\b)\s*/gi, '\\s*(?:&|and)\\s*').replace(/[\s-]+/g, '[\\s-]+'); };
-  var longest = function(a, b) { return b.length - a.length; };
-  var held = [];
-  keep = keep.filter(function(k) { return k && k.length > 2; }).sort(longest);
-  if (keep.length) text = text.replace(new RegExp(keep.map(esc).join('|'), 'giu'), function(m) { return '\u0001' + String.fromCharCode(0xE000 + held.push(m) - 1) + '\u0001'; });
+  var plain = function(n) { return String(n).toLowerCase().replace(/&/g, ' and ').replace(/[\s-]+/g, ' ').trim(); };
   var words = {};
   names.forEach(function(n) {
     n = String(n || '').trim().replace(/\s+/g, ' ');
     if (n.length < 3) return;
     var one = /ies$/i.test(n) ? n.slice(0, -3) + 'y' : /(ch|sh|ss|x|z)es$/i.test(n) ? n.slice(0, -2) : /[^s]s$/i.test(n) ? n.slice(0, -1) : n;
     var many = /[^aeiou]y$/i.test(one) ? one.slice(0, -1) + 'ies' : /(ch|sh|ss|x|z)$/i.test(one) ? one + 'es' : one + 's';
-    words[many.toLowerCase()] = 'businesses';
-    if (n !== one) words[n.toLowerCase()] = 'businesses';
-    words[one.toLowerCase()] = 'business';
+    words[plain(many)] = words[plain(n)] = 'businesses';
+    words[plain(one)] = 'business';
   });
-  Object.keys(words).sort(longest).forEach(function(w) {
-    text = text.replace(new RegExp('(?<![\\p{L}\\p{N}])' + esc(w) + '(?![\\p{L}\\p{N}])', 'giu'), words[w]);
+  own = own.map(function(o) { return String(o || '').trim(); }).filter(function(o) { return o.length > 2; });
+  var kept = {}, all = Object.keys(words).concat(own).sort(function(a, b) { return b.length - a.length; });
+  if (!all.length) return text;
+  /* One pass, longest name first, so "Dental Clinics" is seen before "Dental Clinic" */
+  return text.replace(new RegExp('(?<![\\p{L}\\p{N}])(?:' + all.map(esc).join('|') + ')(?![\\p{L}\\p{N}])', 'giu'), function(m) {
+    var p = plain(m);
+    if (!words[p]) return m; /* a longer own name */
+    if (own.indexOf(m) !== -1 && !kept[p]) { kept[p] = 1; return m; }
+    return words[p];
   });
-  return text.replace(/\u0001(.)\u0001/gu, function(_, c) { return held[c.charCodeAt(0) - 0xE000]; });
 }
 
 /* The free preview, without any customer group name */
@@ -8132,7 +8262,9 @@ async function previewForBrowser(env, firmCode, p) {
       return v;
     };
     l.messages = clean(l.messages);
-    if (clean(l.fitReason) !== l.fitReason) l.fitReason = 'Located nearby' + (l.distance ? ' (' + l.distance + ' km)' : '');
+    /* "Why this lead": no group name at all, not even as the lead's own name */
+    var ownLonger = keep.filter(function(k) { return k && hideGroupNames(k, names, []) !== 'business' && hideGroupNames(k, names, []) !== 'businesses'; });
+    if (typeof l.fitReason === 'string' && hideGroupNames(l.fitReason, names, ownLonger) !== l.fitReason) l.fitReason = 'Located nearby' + (l.distance ? ' (' + l.distance + ' km)' : '');
   }
   return p;
 }
@@ -8150,22 +8282,24 @@ function analysisKind(saved) {
   return !o || typeof o !== 'object' || o._redacted || !Object.keys(o).length ? 'cut' : 'full';
 }
 
+/* When was this saved result last changed (new analysis or check-in)? 0 = not known */
+function analysisTime(saved) {
+  try { if (typeof saved === 'string') saved = JSON.parse(saved); } catch (e) { return 0; }
+  return Math.max(new Date((saved && saved.timestamp) || 0).getTime() || 0, new Date((saved && saved.submittedAt) || 0).getTime() || 0);
+}
+
 /* The full analysis on the server is never replaced or removed by a cut-down copy,
    with or without a plan. Returns the value to store: the other details in the new
    copy (business name, area) are still saved. */
-async function keepFullAnalysis(env, firmCode, stored, incoming) {
-  if (analysisKind(stored) !== 'full' || analysisKind(incoming) === 'full') return incoming;
+function keepFullAnalysis(stored, incoming) {
+  if (analysisKind(stored) !== 'full') return incoming;
+  /* Two full ones: the newest wins. An old phone or tab can still hold last month's. */
+  if (analysisKind(incoming) === 'full') return analysisTime(incoming) < analysisTime(stored) ? stored : incoming;
   var now = incoming, old = stored;
   try { if (typeof now === 'string') now = JSON.parse(now); } catch (e) { now = null; }
   if (!now || typeof now !== 'object') return stored;
   if (typeof old === 'string') old = JSON.parse(old);
-  var output = old.scoutOutput;
-  /* A new analysis run without a plan: the browser holds its cut-down copy, we hold the full one */
-  try {
-    var latest = await env.G7_KV.get('scout:fullanalysis:' + firmCode);
-    if (latest && JSON.stringify(redactScoutOutput(JSON.parse(latest.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim()))) === now.scoutOutput) output = latest;
-  } catch (e) {}
-  var out = Object.assign({}, old, now, { scoutOutput: output });
+  var out = Object.assign({}, old, now, { scoutOutput: old.scoutOutput });
   if (now.type === 'quick' && old.type !== 'quick') { if (old.type === undefined) delete out.type; else out.type = old.type; }
   return typeof stored === 'string' ? JSON.stringify(out) : out;
 }
@@ -8197,7 +8331,7 @@ async function safeStateSave(env, firmCode, stored, data) {
   var active = await isBillingActive(env, firmCode);
   for (var k of Object.keys(data)) {
     var had = stored[k] !== undefined && stored[k] !== null;
-    if (k === 'scout_pending_result' || k === 'scout_pending_result_' + firmCode) data[k] = await keepFullAnalysis(env, firmCode, stored[k], data[k]);
+    if (k === 'scout_pending_result' || k === 'scout_pending_result_' + firmCode) data[k] = keepFullAnalysis(stored[k], data[k]);
     else if (k.indexOf('scout_icp_names') === 0 && data[k] !== null && areStandInNames(data[k])) { if (had) data[k] = stored[k]; else delete data[k]; }
     /* Without a plan the browser never got these, so what it sends back can't be trusted */
     else if (!active && had && isGroupStateKey(k, firmCode)) data[k] = stored[k];
@@ -8282,7 +8416,9 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
           profileJson = _rfProfile;
           _rfBad = null;
           await env.G7_KV.delete(_refreshKey);
-          await saveFirmSetting(env, firmCode, 'refreshFailedAt', null);
+          /* If the owner has most of the new groups off, they run out in a day or two.
+             Keep the 7-day wait then, or we would pay for a refresh almost daily. */
+          if (_rfProfile.routes.filter(function(r) { return r.enabled !== false; }).length > 2) await saveFirmSetting(env, firmCode, 'refreshFailedAt', null);
           console.log(JSON.stringify({ v2RefreshDone: firmCode, newRoutes: _rfProfile.routes.length, newQueue: (_rfProfile.searchQueue || []).length }));
         }
       }
@@ -9843,7 +9979,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
               'TYPICAL SALE: ₹' + (_grBizAvg || 'unknown') + '\n' +
               'AREA: ' + _grArea + (city ? ', ' + city : '') + '\n' +
               'Current groups (some exhausted): ' + _grExisting + '\n' +
-              'Exhausted groups: ' + _grExhNames.join(', ') + '\n\n' +
+              'Exhausted groups: ' + _grExhNames.join(', ') + '\n\n' + await ownerOffNote(env, firmCode) +
               'Suggest 1 NEW customer group (different from all existing ones) that:\n' +
               '1. Maps to PHYSICAL PLACES findable on Google Maps near ' + _grArea + '\n' +
               '2. Would DIRECTLY PAY this business for ' + (_grBizSells || 'its products/services') + '\n' +
@@ -9862,7 +9998,8 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
               var _grClean = _grText.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim();
               var _grNew = JSON.parse(_grClean);
               /* Reject placeholder/generic names */
-              var _grNameBad = !_grNew.name || /^customer\s*group|^group\s*\d|^\s*$/i.test(_grNew.name);
+              var _grNameBad = !_grNew.name || /^customer\s*group|^group\s*\d|^\s*$/i.test(_grNew.name) ||
+                ownerSaidNo(await getGroupChoice(env, firmCode), _grNew);
               /* Validate placesTypes: at least 2 valid types */
               var _grValidTypes = (_grNew.placesTypes || []).filter(function(t) { return VALID_PLACE_TYPES.has(t); });
               if (!_grNameBad && _grValidTypes.length >= 2 && _grNew.queries && _grNew.queries.length > 0) {
@@ -13869,11 +14006,13 @@ export default {
         /* Apply group toggles if provided */
         if (Array.isArray(_lpBody.enabledGroups)) {
           var _enSet = new Set(_lpBody.enabledGroups);
+          var _enWasOff = groupLists(_lpExisting).reduce(function(a, l) { return a.concat(l.filter(function(g) { return g.enabled === false; }).map(function(g) { return g.name; })); }, []);
           var _enBefore = (_lpExisting.routes || []).map(function(r) { return r.enabled !== false; }).join();
           if (!(_lpExisting.groups || []).some(function(g) { return _enSet.has(g.name); })) {
             return jsonResponse({ error: 'no_groups', message: _lpPaid ? 'Keep at least one customer group on.' : 'Start your plan to choose your customer groups.' }, 400);
           }
           _lpExisting.groups.forEach(function(g) { g.enabled = _enSet.has(g.name); });
+          groupLists(_lpExisting).forEach(function(l) { l.forEach(function(g) { if (_enSet.has(g.name)) delete g._replacedBy; }); });
           /* v2 profiles store the same list twice, and the lead search reads
              routes, not groups. Without this, switching a route off did nothing. */
           (_lpExisting.routes || []).forEach(function(r) {
@@ -13883,7 +14022,6 @@ export default {
           /* The search list has moved past groups that were off, and past earlier searches of
              the ones kept on. After any change start it again, or the next morning can be empty. */
           if (_lpExisting.routes && _lpExisting.routes.map(function(r) { return !!r.enabled; }).join() !== _enBefore) _lpExisting._queuePtr = 0;
-          reviveGroups(_lpExisting);
         }
         /* Apply group edits: when queries or placesTypes change, regenerate the group name via Haiku */
         if (Array.isArray(_lpBody.groupEdits)) {
@@ -13946,6 +14084,11 @@ export default {
             _arRes.error === 'area_not_found' ? 'Scout could not find \u201C' + _arRes.area + '\u201D on the map.' :
             _arRes.error === 'no_areas' ? 'Keep at least one area.' :
             'Google Maps isn\u2019t answering right now. Please try again in a few minutes.' }, _arRes.error === 'search_failed' ? 503 : 400);
+        }
+        /* Note the owner's choice first: saving the profile follows it */
+        if (Array.isArray(_lpBody.enabledGroups) || Array.isArray(_lpBody.groupEdits)) {
+          await saveGroupChoice(env, _lpSess2.firmCode, readGroupChoice(_lpExisting, await getGroupChoice(env, _lpSess2.firmCode),
+            (_enWasOff || []).filter(function(n) { return _enSet.has(n); })));
         }
         await saveLeadProfile(env, _lpSess2.firmCode, _lpExisting);
         /* Lead generation now runs via POST /scout/leads/generate when the
@@ -15295,16 +15438,16 @@ export default {
       if (!_faSess) return jsonResponse({ error: 'unauthorized' }, 401);
       var _faActive = await isBillingActive(env, _faSess.firmCode);
       if (!_faActive) return jsonResponse({ error: 'payment_required', reason: 'billing' }, 402);
-      var _faText = await env.G7_KV.get('scout:fullanalysis:' + _faSess.firmCode);
-      if (!_faText) {
-        /* Firms that analysed while paying have it in their saved state */
-        var _faState = await env.G7_KV.get('firms:' + _faSess.firmCode + ':scout_state', 'json') || {};
-        if (analysisKind(_faState.scout_pending_result) === 'full') {
-          var _faPend = _faState.scout_pending_result;
-          if (typeof _faPend === 'string') _faPend = JSON.parse(_faPend);
-          _faText = typeof _faPend.scoutOutput === 'string' ? _faPend.scoutOutput : JSON.stringify(_faPend.scoutOutput);
-        }
+      /* The saved state first: it has every check-in change. The separate copy is from the
+         firm's first analysis, so it is only used when there is nothing newer. */
+      var _faText = null;
+      var _faState = await env.G7_KV.get('firms:' + _faSess.firmCode + ':scout_state', 'json') || {};
+      if (analysisKind(_faState.scout_pending_result) === 'full') {
+        var _faPend = _faState.scout_pending_result;
+        if (typeof _faPend === 'string') _faPend = JSON.parse(_faPend);
+        _faText = typeof _faPend.scoutOutput === 'string' ? _faPend.scoutOutput : JSON.stringify(_faPend.scoutOutput);
       }
+      if (!_faText) _faText = await env.G7_KV.get('scout:fullanalysis:' + _faSess.firmCode);
       if (!_faText) return jsonResponse({ noAnalysis: true });
       return jsonResponse({ output: _faText });
     }
@@ -15584,7 +15727,7 @@ export default {
 
         /* Merge into scout_state */
         var _qaExistingState = await env.G7_KV.get('firms:' + _qaSess.firmCode + ':scout_state', 'json') || {};
-        _qaExistingState.scout_pending_result = await keepFullAnalysis(env, _qaSess.firmCode, _qaExistingState.scout_pending_result, JSON.stringify(_qaPendingResult));
+        _qaExistingState.scout_pending_result = keepFullAnalysis(_qaExistingState.scout_pending_result, JSON.stringify(_qaPendingResult));
         _qaExistingState.businessData = _qaBizData;
         await kvPut(env, 'firms:' + _qaSess.firmCode + ':scout_state', JSON.stringify(_qaExistingState));
 

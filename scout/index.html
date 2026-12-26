@@ -1123,7 +1123,7 @@ function renderTransformationArc(weekNum) {
 /* ═══════════════════════════════════════════
    VIEW A PAST WEEK'S PLAYBOOK
    Loads that week's scoutOutput into
-   scout_pending_result → navigates to result.html
+   result.html for viewing; the current plan is not changed
 ═══════════════════════════════════════════ */
 function viewWeek(idx) {
   var history = [];
@@ -1131,10 +1131,8 @@ function viewWeek(idx) {
   if (!history[idx]) return;
 
   var week    = history[idx];
-  var pending = {};
-  try { pending = JSON.parse(localStorage.getItem(scoutKey('scout_pending_result')) || '{}'); } catch(e) {}
-  if (week.scoutOutput) pending.scoutOutput = week.scoutOutput;
-  localStorage.setItem(scoutKey('scout_pending_result'), JSON.stringify(pending));
+  /* Only to look at: the current plan stays saved as it is */
+  if (week.scoutOutput) sessionStorage.setItem('scout_view_output', week.scoutOutput);
   window.location.href = 'result.html';
 }
 
@@ -1935,7 +1933,7 @@ function ccRender() {
           headers: { 'Authorization': 'Bearer ' + (localStorage.getItem('g7_session_token') || '') }
         });
         if (!mr.ok) throw new Error('move');
-        var mv = await mr.json();
+        var mv = (await mr.json()).move; /* the server wraps it: { move: {...} } */
         if (!mv || !mv.headline) {
           moveEl.innerHTML = '<div style="font-size:12px;color:var(--grey2);line-height:1.5">No move for today yet. Check back soon.</div>';
           return;

@@ -571,6 +571,16 @@ Free plan: 100 emails/day, 3,000/month. For N paying firms:
 
 ---
 
+## Post-launch fixes
+
+Known small faults, left on purpose until after launch.
+
+| Severity | Fault | Where |
+|---|---|---|
+| Low | Weekly email: a win is not counted if the customer was added weeks ago, marked Won on the Customers page, and a reply is logged for them later the same day through the lead buttons. The two places write times in different formats, so the later event sorts first. | `cloudflare-worker.js`, `WON_ONCE` (sort by `REPLACE(e.at, ' ', 'T')`) |
+
+---
+
 ## Risks
 
 1. **Prod D1 not connected yet.** The database is ready, but until the new worker is deployed, any route that touches D1 returns null or skips silently. Billing, leads, customers, errors, link tracking all depend on D1.

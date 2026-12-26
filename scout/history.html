@@ -358,7 +358,7 @@ function renderHistory(history) {
 /* ═══════════════════════════════════════
    VIEW A PAST WEEK'S PLAYBOOK
    Loads that week's scoutOutput into
-   scout_pending_result → navigates to result.html
+   result.html for viewing; the current plan is not changed
 ═══════════════════════════════════════ */
 function viewWeek(idx) {
   var history = [];
@@ -366,11 +366,8 @@ function viewWeek(idx) {
   if (!history[idx]) return;
 
   var week = history[idx];
-  /* Merge into pending result so result.html renders it */
-  var pending = {};
-  try { pending = JSON.parse(localStorage.getItem(scoutKey('scout_pending_result')) || '{}'); } catch(e) {}
-  if (week.scoutOutput) pending.scoutOutput = week.scoutOutput;
-  localStorage.setItem(scoutKey('scout_pending_result'), JSON.stringify(pending));
+  /* Only to look at: the current plan stays saved as it is */
+  if (week.scoutOutput) sessionStorage.setItem('scout_view_output', week.scoutOutput);
   window.location.href = 'result.html';
 }
 
