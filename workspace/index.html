@@ -8,7 +8,7 @@
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
 
-<script src="../assets/env.js?v=1"></script>
+<script src="../assets/env.js?v=2"></script>
 <script src="../assets/alex-master-v1.js?v=16"></script>
 <script src="../assets/auth.js?v=19"></script>
 <script src="../assets/workspace.js?v=17"></script>
@@ -752,7 +752,7 @@ function decisionHtml(decision) {
 }
 
 function escHtml(s) {
-  return s ? String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;') : '';
+  return s ? String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;') : '';
 }
 
 
@@ -860,7 +860,7 @@ function init() {
     // Desktop table
     var tbHtml = '';
     recent.forEach(function(deal) {
-      tbHtml += '<tr onclick="viewDeal(\'' + deal.id + '\')">';
+      tbHtml += '<tr ' + act('viewDeal', deal.id) + '>';
       tbHtml += '<td><span class="r-company">' + escHtml(deal.companyName) + '</span></td>';
       tbHtml += '<td style="color:var(--grey2);white-space:nowrap">' + formatDate(deal.dateScreened) + '</td>';
       tbHtml += '<td>' + statusBadgeHtml(deal._status) + '</td>';
@@ -873,7 +873,7 @@ function init() {
     // Mobile cards
     var mcHtml = '';
     recent.forEach(function(deal) {
-      mcHtml += '<div class="recent-mobile-card" onclick="viewDeal(\'' + deal.id + '\')">';
+      mcHtml += '<div class="recent-mobile-card" ' + act('viewDeal', deal.id) + '>';
       mcHtml += '<div class="rmc-top"><span class="rmc-name">' + escHtml(deal.companyName) + '</span>' + scoreHtml(deal._score) + '</div>';
       mcHtml += '<div class="rmc-meta">' + statusBadgeHtml(deal._status) + decisionHtml(deal.partnerDecision) + '</div>';
       mcHtml += '<span class="rmc-date">' + formatDate(deal.dateScreened) + '</span>';

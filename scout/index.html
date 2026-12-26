@@ -6,10 +6,10 @@
 <title>Scout — Dashboard</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
-<script src="../assets/env.js?v=1"></script>
+<script src="../assets/env.js?v=2"></script>
 <script src="../assets/scout-master-v1.js?v=20"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=55"></script>
+<script src="../assets/scout.js?v=56"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -1953,7 +1953,7 @@ function ccRender() {
             '</div></div>';
         }
         if (mv.sourceTitle && mv.sourceUrl) {
-          mh += '<div style="font-size:10px;color:var(--grey2);line-height:1.4">Based on: <a href="' + escHtml(mv.sourceUrl) + '" target="_blank" rel="noopener" style="color:var(--amber);text-decoration:none">' + escHtml(mv.sourceTitle) + '</a></div>';
+          mh += '<div style="font-size:10px;color:var(--grey2);line-height:1.4">Based on: <a href="' + escHtml(scoutSafeUrl(mv.sourceUrl)) + '" target="_blank" rel="noopener" style="color:var(--amber);text-decoration:none">' + escHtml(mv.sourceTitle) + '</a></div>';
         } else if (mv.basedOn) {
           mh += '<div style="font-size:10px;color:var(--grey2);line-height:1.4">Based on: ' + escHtml(mv.basedOn) + '</div>';
         }

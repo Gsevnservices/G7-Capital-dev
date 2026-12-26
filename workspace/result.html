@@ -10,7 +10,7 @@
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
 
 <!-- Alex's system prompt (required by workspace.js) -->
-<script src="../assets/env.js?v=1"></script>
+<script src="../assets/env.js?v=2"></script>
 <script src="../assets/alex-master-v1.js?v=16"></script>
 <script src="../assets/auth.js?v=19"></script>
 
@@ -2211,7 +2211,8 @@ function escapeHtml(str) {
     .replace(/&/g,'&amp;')
     .replace(/</g,'&lt;')
     .replace(/>/g,'&gt;')
-    .replace(/"/g,'&quot;');
+    .replace(/"/g,'&quot;')
+    .replace(/'/g,'&#39;');
 }
 
 // Convert plain text to paragraphs (split on blank lines)
@@ -3744,61 +3745,13 @@ async function sendFounderEmail() {
   try { pending = JSON.parse(localStorage.getItem('g7_pending_result') || '{}'); } catch(e) {}
   var companyName = pending.companyName || '—';
 
-  sendBtn.disabled    = true;
-  sendBtn.textContent = 'Sending...';
-  statusEl.textContent = '';
-  statusEl.className   = 'email-status';
-
-  try {
-    var token = localStorage.getItem('g7_session_token') || '';
-    var workerUrl = G7_WORKER_URL + '/email/send-founder-questions';
-
-    console.log('[G7] Sending email to:', toEmail);
-    console.log('[G7] Company:', companyName);
-    console.log('[G7] Worker URL:', workerUrl);
-    console.log('[G7] Token present:', !!token);
-
-    var response = await fetch(workerUrl, {
-      method:  'POST',
-      headers: {
-        'Content-Type':  'application/json',
-        'Authorization': 'Bearer ' + token
-      },
-      body: JSON.stringify({
-        sessionToken: token,
-        founderEmail: toEmail,
-        companyName:  companyName,
-        emailBody:    body,
-        subject:      subject
-      })
-    });
-
-    console.log('[G7] Email response status:', response.status);
-
-    if (!response.ok) {
-      const errBody = await response.text();
-      throw new Error('Send failed: ' + response.status + ' ' + errBody);
-    }
-
-    var data = await response.json();
-    console.log('[G7] Email response data:', JSON.stringify(data));
-
-    if (data.success) {
-      statusEl.textContent = '\u2713 Email sent to ' + toEmail;
-      statusEl.className   = 'email-status success';
-      sendBtn.textContent  = 'Sent \u2713';
-      logEmailSent(toEmail, companyName);
-      setTimeout(closeEmailPanel, 2000);
-    } else {
-      throw new Error(data.error || 'Send failed — status ' + response.status);
-    }
-  } catch(err) {
-    console.error('[G7] Email send error:', err.message, err);
-    statusEl.textContent = 'Failed to send: ' + err.message;
-    statusEl.className   = 'email-status error';
-    sendBtn.disabled    = false;
-    sendBtn.textContent = 'Send Email \u2192';
-  }
+  /* Opens the member's own email app with everything filled in,
+     so the founder gets it from a real person's address. */
+  window.location.href = 'mailto:' + encodeURIComponent(toEmail) +
+    '?subject=' + encodeURIComponent(subject) + '&body=' + encodeURIComponent(body);
+  statusEl.textContent = 'Opened in your email app. Press send there.';
+  statusEl.className   = 'email-status success';
+  logEmailSent(toEmail, companyName);
 }
 
 function logEmailSent(toEmail, companyName) {

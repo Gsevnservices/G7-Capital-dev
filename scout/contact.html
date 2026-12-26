@@ -84,7 +84,7 @@ footer{border-top:1px solid var(--border2);padding:32px;text-align:center}
 
 <script>
 /* Helper to escape HTML */
-function esc(s) { var d = document.createElement('div'); d.textContent = s; return d.innerHTML; }
+function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
 (function() {
   var S = SCOUT_SITE;

@@ -19,7 +19,7 @@
 
 ## 1. Create the prod D1 database
 
-Prod currently has **no D1 binding**. All 18 tables (customers, billing, leads, etc.) must be created.
+Prod currently has **no D1 binding**. All 20 tables (customers, billing, leads, etc.) must be created.
 
 ```bash
 source .env.local && npx wrangler d1 create g7-scout-prod
@@ -34,13 +34,13 @@ database_name = "g7-scout-prod"
 database_id = "<paste-id-here>"
 ```
 
-## 2. Run all migrations (0001-0015)
+## 2. Run all migrations (0001-0017)
 
 ```bash
 source .env.local && npx wrangler d1 migrations apply g7-scout-prod --remote
 ```
 
-This runs all 15 migrations in order:
+This runs all 17 migrations in order:
 
 | Migration | Creates |
 |-----------|---------|
@@ -59,13 +59,15 @@ This runs all 15 migrations in order:
 | 0013_lead_runs.sql | `lead_runs` (D1 dedup lock for daily lead generation) |
 | 0014_search_log.sql | `search_log` + indexes (tracks Places searches to avoid repeats) |
 | 0015_cost_opus.sql | Adds `opus` column to `cost_daily` |
+| 0016_billing_payments.sql | `billing_payments` (each payment ID works once), `past_due_since` on `billing` |
+| 0017_counters.sql | `counters` (login limits and daily spending limits; login protection needs it) |
 
 Verify:
 ```bash
 source .env.local && npx wrangler d1 execute g7-scout-prod --remote --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
 ```
 
-Expected: 18 tables + `d1_migrations`.
+Expected: 20 tables + `d1_migrations`.
 
 ## 3. Set prod secrets
 
@@ -100,6 +102,9 @@ Already in `wrangler.toml` top-level `[vars]`:
 **Not set (intentional):** `ENVIRONMENT` is undefined in prod. This gates dev-only routes (they return 403/404 when `ENVIRONMENT !== 'dev'`).
 
 **Defaults in code (not in wrangler.toml):**
+- `FREE_SIGNUP_CAP_USD` defaults to `$5` a day for everything firms without a plan cost us, added together. When it is used up, new free sign-ups still work but the free analysis says "full for today".
+- `WORKSPACE_CAP_FIRM_USD` (default `$5`) and `WORKSPACE_CAP_TOTAL_USD` (default `$20`): daily limits for G7 Workspace (Alex) calls. Only accounts with `product: "alex"` can call `/api/message`. Older accounts without that field are refused until it is set.
+- All these limits, and the daily limits on every paid route, are counted in D1. Without the D1 database those routes refuse to spend, so section 1 must come first.
 - `COST_CAP_SHARED` defaults to `$0.30` — covers shared news feed generation (industry + category feeds, generated once per industry/city per day, cached in KV). Charged to the `SHARED` cost bucket.
 
 ## 5. Prod Cloudflare Queues
@@ -287,6 +292,41 @@ curl -s $PROD/admin/test-reset-link -X POST -H 'Content-Type: application/json' 
 # If ANY route returns 200 or leaks data, it is a CRITICAL security issue.
 ```
 
+### Admin routes that stay open on prod
+
+These 28 work on prod on purpose. Every one except the retired one needs the admin password in the request body, and an address that gets it wrong 5 times in 15 minutes is blocked for an hour.
+
+| Route | Why it is open |
+|---|---|
+| `/admin/create-firm` | Create an account by hand from admin.html. Refuses a code that already exists. |
+| `/admin/list-firms` | The firm list in admin.html. |
+| `/admin/set-firm-flags` | Mark a firm as a test firm or pause its daily jobs. |
+| `/admin/cron-pause` | Emergency stop for the daily jobs. |
+| `/admin/reset-password` | Help a member who has lost their password and email. |
+| `/admin/firm-usage` | See how many Alex calls a firm has used. |
+| `/admin/reset-usage` | Give a firm its Alex allowance back. |
+| `/admin/run-morning` | Run the morning news job again after a failure. Costs money. |
+| `/admin/regen-move` | Rebuild one firm's Scout's Move. Costs money. |
+| `/admin/email/morning` | Re-send or preview one firm's morning email. |
+| `/admin/email/weekly` | Re-send or preview one firm's weekly email. |
+| `/admin/email/news` | Re-send or preview one firm's news email. |
+| `/admin/email/actions` | Retired. Only answers that it has been removed; does nothing, so it asks for no password. |
+| `/admin/links/create` | Create a tracked link for a firm. |
+| `/admin/leads/regen-messages` | Rewrite a firm's lead messages. Costs money. |
+| `/admin/regen-news` | Rebuild today's news for a firm. Costs money. |
+| `/admin/cost-today` | See today's spending. |
+| `/admin/cron-status` | See whether the daily jobs ran. |
+| `/admin/scout-stats` | Totals shown in admin.html. |
+| `/admin/set-plan` | Change a firm's old-style plan label (free or paid). Does not touch Razorpay billing. |
+| `/admin/scout-usage` | See a firm's Scout usage. |
+| `/admin/analysis-failures` | See which analyses failed and why. |
+| `/admin/generate-leads` | Run one firm's daily leads by hand. Costs money. |
+| `/admin/leads` | Look up a firm's leads for support. |
+| `/admin/errors` | The error log in admin.html. |
+| `/admin/billing/activate` | Give a real firm a paid plan by hand, for example after a bank transfer. |
+| `/admin/billing/expire` | End a firm's plan by hand. |
+| `/admin/billing/list` | See every firm's plan and payment status. |
+
 ### /billing/status works
 
 ```bash
@@ -326,7 +366,7 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 | Cron pipeline | Queue + shared feeds + expire/creators/rank/error-digest | Queue + email pipeline only |
 | Razorpay keys | Live (`rzp_live_*`) | Test (`rzp_test_*`) |
 | Dev-only admin routes (24) | Return 403/404 | Active |
-| Prod admin routes (3) | `/admin/billing/activate`, `/admin/billing/expire`, `/admin/billing/list` | Active |
+| Prod admin routes (28) | Listed with reasons in section 11 | Active |
 
 ## Code that still assumes dev
 

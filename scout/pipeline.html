@@ -6,9 +6,9 @@
 <title>Customers — Scout</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
-<script src="../assets/env.js?v=1"></script>
+<script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=55"></script>
+<script src="../assets/scout.js?v=56"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -431,8 +431,8 @@ function renderChase() {
       } else {
         html += '<div class="chase-msg">' + escHtml(item.msg) + '</div>';
         html += '<div class="chase-btns">';
-        html += '<button class="copy-btn primary" onclick="chaseSend(' + idx + ', this)">Send on WhatsApp</button>';
-        html += '<button class="copy-btn" onclick="markReviewDone(\'' + p.id + '\')">Done</button>';
+        html += '<button class="copy-btn primary" ' + act('chaseSend', idx, ACT_EL) + '>Send on WhatsApp</button>';
+        html += '<button class="copy-btn" ' + act('markReviewDone', p.id) + '>Done</button>';
         html += '</div>';
       }
     } else {
@@ -448,11 +448,11 @@ function renderChase() {
         html += '</div>';
       }
       html += '<div class="chase-btns">';
-      html += '<button class="copy-btn primary" onclick="chaseSend(' + idx + ', this)">Send on WhatsApp</button>';
-      html += '<button class="copy-btn" onclick="openReplyModal(\'' + p.id + '\',\'' + escHtml(p.name) + '\',\'' + escHtml(p.phone || '') + '\')">' + escHtml(stageLabel('replied')) + '</button>';
-      html += '<button class="copy-btn" onclick="chaseStatus(\'' + p.id + '\', \'trial_booked\')">' + escHtml(stageLabel('trial_booked')) + '</button>';
-      html += '<button class="copy-btn" onclick="chaseStatus(\'' + p.id + '\', \'joined\')">' + escHtml(stageLabel('joined')) + '</button>';
-      html += '<button class="copy-btn" onclick="chaseStatus(\'' + p.id + '\', \'not_interested\')">Not interested</button>';
+      html += '<button class="copy-btn primary" ' + act('chaseSend', idx, ACT_EL) + '>Send on WhatsApp</button>';
+      html += '<button class="copy-btn" ' + act('openReplyModal', p.id, p.name, p.phone || '') + '>' + escHtml(stageLabel('replied')) + '</button>';
+      html += '<button class="copy-btn" ' + act('chaseStatus', p.id, 'trial_booked') + '>' + escHtml(stageLabel('trial_booked')) + '</button>';
+      html += '<button class="copy-btn" ' + act('chaseStatus', p.id, 'joined') + '>' + escHtml(stageLabel('joined')) + '</button>';
+      html += '<button class="copy-btn" ' + act('chaseStatus', p.id, 'not_interested') + '>Not interested</button>';
       html += '</div>';
     }
     html += '</div>';
@@ -517,16 +517,16 @@ function renderEveryone() {
     /* Actions */
     html += '<div class="ev-actions ev-cell">';
     if (p.status !== 'replied' && p.status !== 'trial_booked' && p.status !== 'joined' && p.status !== 'not_interested') {
-      html += '<button class="copy-btn" onclick="openReplyModal(\'' + p.id + '\',\'' + escHtml(p.name) + '\',\'' + escHtml(p.phone || '') + '\')">' + escHtml(stageLabel('replied')) + '</button>';
+      html += '<button class="copy-btn" ' + act('openReplyModal', p.id, p.name, p.phone || '') + '>' + escHtml(stageLabel('replied')) + '</button>';
     }
     if (p.status !== 'trial_booked' && p.status !== 'joined' && p.status !== 'not_interested') {
-      html += '<button class="copy-btn" onclick="evStatus(\'' + p.id + '\', \'trial_booked\')">' + escHtml(stageLabel('trial_booked')) + '</button>';
+      html += '<button class="copy-btn" ' + act('evStatus', p.id, 'trial_booked') + '>' + escHtml(stageLabel('trial_booked')) + '</button>';
     }
     if (p.status !== 'joined' && p.status !== 'not_interested') {
-      html += '<button class="copy-btn" onclick="evStatus(\'' + p.id + '\', \'joined\')">' + escHtml(stageLabel('joined')) + '</button>';
+      html += '<button class="copy-btn" ' + act('evStatus', p.id, 'joined') + '>' + escHtml(stageLabel('joined')) + '</button>';
     }
     if (p.status !== 'not_interested' && p.status !== 'joined') {
-      html += '<button class="copy-btn" onclick="evStatus(\'' + p.id + '\', \'not_interested\')">Not interested</button>';
+      html += '<button class="copy-btn" ' + act('evStatus', p.id, 'not_interested') + '>Not interested</button>';
     }
     html += '</div>';
     html += '</div>';
@@ -832,7 +832,7 @@ async function grankInlineSearch() {
   var auth = { 'Authorization': 'Bearer ' + (localStorage.getItem('g7_session_token') || '') };
   try {
     var sr = await fetch(G7_WORKER_URL + '/scout/own-listing/search?q=' + encodeURIComponent(q), { headers: auth });
-    if (!sr.ok) { res.innerHTML = '<div style="font-size:11px;color:#c44">Search failed</div>'; return; }
+    if (!sr.ok) { var se = await sr.json().catch(function(){return {}}); res.innerHTML = '<div style="font-size:11px;color:#c44">' + escHtml(se.message || 'Search failed') + '</div>'; return; }
     var sd = await sr.json();
     if (!sd.results || sd.results.length === 0) { res.innerHTML = '<div style="font-size:11px;color:var(--grey2)">No results found</div>'; return; }
     var rh = '';
@@ -986,13 +986,13 @@ async function loadGoogleRank() {
     if (dp && (dp.zomatoUrl || dp.swiggyUrl)) {
       html += '<div style="margin-top:16px;display:flex;gap:12px;flex-wrap:wrap;align-items:center">';
       if (dp.zomatoUrl) {
-        html += '<a href="' + escHtml(dp.zomatoUrl) + '" target="_blank" rel="noopener" class="grank-btn" style="background:rgba(203,60,51,0.12);border-color:rgba(203,60,51,0.3);color:#e23744;text-decoration:none">Zomato';
+        html += '<a href="' + escHtml(scoutSafeUrl(dp.zomatoUrl)) + '" target="_blank" rel="noopener" class="grank-btn" style="background:rgba(203,60,51,0.12);border-color:rgba(203,60,51,0.3);color:#e23744;text-decoration:none">Zomato';
         if (dp.zomatoRating) html += ' ' + dp.zomatoRating + '\u2605';
         if (dp.zomatoReviews) html += ' (' + dp.zomatoReviews + ')';
         html += '</a>';
       }
       if (dp.swiggyUrl) {
-        html += '<a href="' + escHtml(dp.swiggyUrl) + '" target="_blank" rel="noopener" class="grank-btn" style="background:rgba(252,92,15,0.12);border-color:rgba(252,92,15,0.3);color:#fc5c0f;text-decoration:none">Swiggy';
+        html += '<a href="' + escHtml(scoutSafeUrl(dp.swiggyUrl)) + '" target="_blank" rel="noopener" class="grank-btn" style="background:rgba(252,92,15,0.12);border-color:rgba(252,92,15,0.3);color:#fc5c0f;text-decoration:none">Swiggy';
         if (dp.swiggyRating) html += ' ' + dp.swiggyRating + '\u2605';
         if (dp.swiggyReviews) html += ' (' + dp.swiggyReviews + ')';
         html += '</a>';
@@ -1062,7 +1062,7 @@ async function manualRankCheck() {
       await loadGoogleRank();
     } else {
       var d = await r.json().catch(function() { return {}; });
-      alert(d.error || 'Check failed');
+      alert(d.message || d.error || 'Check failed');
       if (btn) { btn.disabled = false; btn.textContent = 'Check now'; }
     }
   } catch (e) {

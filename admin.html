@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>G7 Admin Panel</title>
 
-<script src="assets/env.js?v=1"></script>
+<script src="assets/env.js?v=2"></script>
 <style>
 /* Simple, functional admin styles — not customer-facing */
 *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
@@ -559,7 +559,7 @@ async function resetFirmPassword() {
 
 // ─────────────────────────────────────────────────────────────
 // LOAD FIRMS
-// Calls GET /admin/list-firms and fetches usage for each firm.
+// Calls POST /admin/list-firms and fetches usage for each firm.
 // Renders table with Product column. Supports filter buttons.
 // ─────────────────────────────────────────────────────────────
 
@@ -590,10 +590,7 @@ async function loadFirms() {
   btn.textContent = 'Loading…';
 
   try {
-    const listUrl = WORKER + '/admin/list-firms?adminPassword=' +
-      encodeURIComponent(adminPassword);
-
-    const response = await fetch(listUrl);
+    const response = await adminPost('/admin/list-firms');
     const data = await response.json();
 
     if (!response.ok) {
@@ -622,10 +619,7 @@ async function loadFirms() {
       firms.map(function(firm) {
         var prod = getProduct(firm);
         if (prod === 'scout') {
-          var scoutUrl = WORKER + '/admin/scout-usage?firmCode=' +
-            encodeURIComponent(firm.firmCode) + '&adminPassword=' +
-            encodeURIComponent(adminPassword);
-          return fetch(scoutUrl)
+          return adminPost('/admin/scout-usage', { firmCode: firm.firmCode })
             .then(function(r) { return r.json(); })
             .then(function(d) {
               d._product = 'scout';
@@ -633,10 +627,7 @@ async function loadFirms() {
             })
             .catch(function() { return { _product: 'scout', freeAnalyses: 0, freeCheckins: 0, paidAnalyses: 0, paidCheckins: 0 }; });
         } else {
-          var alexUrl = WORKER + '/admin/firm-usage?firmCode=' +
-            encodeURIComponent(firm.firmCode) + '&adminPassword=' +
-            encodeURIComponent(adminPassword);
-          return fetch(alexUrl)
+          return adminPost('/admin/firm-usage', { firmCode: firm.firmCode })
             .then(function(r) { return r.json(); })
             .then(function(d) {
               d._product = 'alex';
@@ -729,11 +720,11 @@ function renderFirmsTable(filter) {
     var cronBtnColor = cronOn ? '#7BC47B' : '#e08080';
     var cronBtnLabel = cronOn ? 'On' : 'Paused';
     var cronToggle = '<button class="btn" style="font-size:9px;padding:3px 8px;background:' + cronBtnColor + ';color:#0a0a0a;min-width:52px" ' +
-      'onclick="toggleFirmCron(\'' + fc + '\',' + cronOn + ')">' + cronBtnLabel + '</button>';
+      act('toggleFirmCron', fc, cronOn) + '>' + cronBtnLabel + '</button>';
 
     // Test checkbox
     var testChecked = firm.isTest ? ' checked' : '';
-    var testCb = '<input type="checkbox"' + testChecked + ' onchange="toggleFirmTest(\'' + fc + '\',this.checked)" style="cursor:pointer;width:14px;height:14px">';
+    var testCb = '<input type="checkbox"' + testChecked + ' ' + actChange('toggleFirmTest', fc, ACT_CHECKED) + ' style="cursor:pointer;width:14px;height:14px">';
 
     // Emails
     var emailParts = [];
@@ -776,14 +767,14 @@ function renderFirmsTable(filter) {
     html += '<td style="font-size:11px">' + usageCellHtml + '</td>';
 
     var planBtn = firm.plan === 'paid'
-      ? '<button class="btn" style="font-size:9px;padding:4px 8px;background:#2a2a2a;color:#ccc" onclick="setPlan(\'' + fc + '\',\'free\')">↓Free</button>'
-      : '<button class="btn" style="font-size:9px;padding:4px 8px;background:#7BC47B;color:#0a0a0a" onclick="setPlan(\'' + fc + '\',\'paid\')">↑Paid</button>';
+      ? '<button class="btn" style="font-size:9px;padding:4px 8px;background:#2a2a2a;color:#ccc" ' + act('setPlan', fc, 'free') + '>↓Free</button>'
+      : '<button class="btn" style="font-size:9px;padding:4px 8px;background:#7BC47B;color:#0a0a0a" ' + act('setPlan', fc, 'paid') + '>↑Paid</button>';
     var regenNewsBtn = product === 'scout'
-      ? ' <button class="btn" style="font-size:9px;padding:4px 8px;background:#2a2a2a;color:#C9A84C" onclick="regenNews(\'' + fc + '\',false)">Regen News</button>' +
-        ' <button class="btn" style="font-size:9px;padding:4px 8px;background:#2a2a2a;color:#E0922F" onclick="regenNews(\'' + fc + '\',true)">Regen + Shared</button>' +
-        ' <button class="btn" style="font-size:9px;padding:4px 8px;background:#2a2a2a;color:#7BC47B" onclick="testNewsEmail(\'' + fc + '\')">Test Email</button>'
+      ? ' <button class="btn" style="font-size:9px;padding:4px 8px;background:#2a2a2a;color:#C9A84C" ' + act('regenNews', fc, false) + '>Regen News</button>' +
+        ' <button class="btn" style="font-size:9px;padding:4px 8px;background:#2a2a2a;color:#E0922F" ' + act('regenNews', fc, true) + '>Regen + Shared</button>' +
+        ' <button class="btn" style="font-size:9px;padding:4px 8px;background:#2a2a2a;color:#7BC47B" ' + act('testNewsEmail', fc) + '>Test Email</button>'
       : '';
-    html += '<td>' + planBtn + ' <button class="btn btn-danger" style="font-size:9px;padding:4px 8px" onclick="resetUsage(\'' + fc + '\',\'' + product + '\')">Reset</button>' + regenNewsBtn + '</td>';
+    html += '<td>' + planBtn + ' <button class="btn btn-danger" style="font-size:9px;padding:4px 8px" ' + act('resetUsage', fc, product) + '>Reset</button>' + regenNewsBtn + '</td>';
     html += '</tr>';
   });
 
@@ -986,7 +977,7 @@ async function setPlan(firmCode, plan) {
 
 // ─────────────────────────────────────────────────────────────
 // LOAD SCOUT STATS
-// Calls GET /admin/scout-stats and also fetches Alex firm count
+// Calls POST /admin/scout-stats and also fetches Alex firm count
 // from /admin/list-firms so all 4 tiles render together.
 // ─────────────────────────────────────────────────────────────
 async function loadCostToday() {
@@ -1014,7 +1005,7 @@ async function loadErrors() {
   var el = document.getElementById('errorLogList');
   el.textContent = 'Loading…';
   try {
-    var r = await fetch(WORKER + '/admin/errors?adminPassword=' + encodeURIComponent(adminPassword));
+    var r = await adminPost('/admin/errors');
     if (!r.ok) { el.textContent = 'Failed (' + r.status + ')'; return; }
     var d = await r.json();
     if (!d.errors || d.errors.length === 0) { el.innerHTML = '<span style="color:#4a4">No errors today or yesterday.</span>'; return; }
@@ -1052,15 +1043,10 @@ async function loadScoutStats() {
 
   try {
     // Fetch Scout stats and Alex firm list in parallel
-    var statsUrl = WORKER + '/admin/scout-stats?adminPassword=' + encodeURIComponent(adminPassword);
-    var firmsUrl = WORKER + '/admin/list-firms?adminPassword='  + encodeURIComponent(adminPassword);
-
-    var failuresUrl = WORKER + '/admin/analysis-failures?adminPassword=' + encodeURIComponent(adminPassword);
-
     var results = await Promise.all([
-      fetch(statsUrl).then(function(r) { return r.json(); }),
-      fetch(firmsUrl).then(function(r) { return r.json(); }).catch(function() { return { firms: [] }; }),
-      fetch(failuresUrl).then(function(r) { return r.json(); }).catch(function() { return { failures: [] }; })
+      adminPost('/admin/scout-stats').then(function(r) { return r.json(); }),
+      adminPost('/admin/list-firms').then(function(r) { return r.json(); }).catch(function() { return { firms: [] }; }),
+      adminPost('/admin/analysis-failures').then(function(r) { return r.json(); }).catch(function() { return { failures: [] }; })
     ]);
 
     var stats = results[0];
@@ -1395,13 +1381,22 @@ async function toggleFirmTest(firmCode, checked) {
 }
 
 
+/* Every admin call: the password goes in the request body, never in the web address */
+function adminPost(path, extra) {
+  return fetch(WORKER + path, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(Object.assign({ adminPassword: adminPassword }, extra || {}))
+  });
+}
+
 function escapeHtml(str) {
   if (!str) return '';
   return String(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
 
 </script>

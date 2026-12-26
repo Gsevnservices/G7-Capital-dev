@@ -6,10 +6,10 @@
 <title>Weekly Check-In — G7 Scout</title>
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
-<script src="../assets/env.js?v=1"></script>
+<script src="../assets/env.js?v=2"></script>
 <script src="../assets/scout-master-v1.js?v=20"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=55"></script>
+<script src="../assets/scout.js?v=56"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -448,7 +448,7 @@ function goStep(n) {
 ═══════════════════════════════════════ */
 function buildTapRow(hiddenId, options, label) {
   var opts = options.map(function(o) {
-    return '<button type="button" class="tap-opt" onclick="selectTap(this,\'' + hiddenId + '\',' + o.val + ')">' + o.label + '</button>';
+    return '<button type="button" class="tap-opt" ' + act('selectTap', ACT_EL, hiddenId, o.val) + '>' + o.label + '</button>';
   }).join('');
   return '<div><span class="tap-label">' + label + '</span><div class="tap-row">' + opts + '</div></div>';
 }

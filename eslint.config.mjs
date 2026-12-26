@@ -6,6 +6,10 @@ var appGlobals = {
   ...globals.browser,
   /* env.js */
   G7_WORKER_URL: 'readonly',
+  act: 'readonly',
+  actChange: 'readonly',
+  ACT_EL: 'readonly',
+  ACT_CHECKED: 'readonly',
   /* auth.js */
   getSession: 'readonly',
   getToken: 'readonly',

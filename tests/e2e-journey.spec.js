@@ -89,11 +89,10 @@ const profileOf = async (s) => (await api('GET', '/scout/lead-profile', { token:
 
 // Simulated payment: the same activation work as the real webhook, including the Opus upgrade.
 async function pay(s) {
-  let r = null;
-  try { r = await admin('/admin/test-webhook', { event: 'subscription.activated', firmCode: s.firm, plan: 'monthly' }); } catch (e) { /* long request dropped: check below */ }
-  if (r && r.status !== 200) throw new Error('test-webhook: ' + r.status + ' ' + (r.json.error || ''));
-  await expect.poll(async () => (await profileOf(s)).source || 'opus', { timeout: 240000, intervals: [3000] }).not.toBe('sonnet_preview');
-  return r ? r.json : {};
+  const r = await admin('/admin/test-webhook', { event: 'subscription.activated', firmCode: s.firm, plan: 'monthly' });
+  if (r.status !== 200) throw new Error('test-webhook: ' + r.status + ' ' + (r.json.error || ''));
+  // The Opus upgrade runs on the queue, a minute or two after the reply
+  await expect.poll(async () => (await profileOf(s)).source || 'opus', { timeout: 300000, intervals: [5000] }).not.toBe('sonnet_preview');
 }
 
 // Print the cost, soft-delete the firm, then prove it from the stored records.
@@ -217,10 +216,10 @@ test('3 payment activates and upgrades', async ({ page }, info) => {
     s = await signUp(newOwner(info));
     await step('free profile is the Sonnet preview', async () => { await quickAnalyse(s); expect((await profileOf(s)).source).toBe('sonnet_preview'); });
     await step('payment runs the Opus upgrade', async () => {
-      const r = await pay(s);
-      const cost = await d1(`SELECT opus FROM cost_daily WHERE firm_code = '${s.firm}' AND day LIKE '%:activation'`);
-      expect(cost[0] && cost[0].opus).toBeGreaterThan(0);
-      return 'Opus $' + cost[0].opus.toFixed(4) + ', payment email ' + (r.emailId ? 'accepted' : 'not confirmed');
+      await pay(s);
+      const opus = async () => ((await d1(`SELECT opus FROM cost_daily WHERE firm_code = '${s.firm}' AND day LIKE '%:activation'`))[0] || {}).opus || 0;
+      await expect.poll(opus, { timeout: 30000 }).toBeGreaterThan(0);
+      return 'Opus $' + (await opus()).toFixed(4);
     });
     await step('billing is active', async () => {
       const b = (await api('GET', '/billing/status', { token: s.token })).json;
