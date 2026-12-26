@@ -3720,6 +3720,19 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
     textParts.unshift('NEW LEADS TODAY (' + leads.length + ')');
   }
 
+  /* ── 1b. SHORT OF LEADS because few customer groups are on ── */
+  var _fewNote = (dryRun || _outageNote) ? '' : await fewGroupsNote(env, firmCode, day, !!(await env.G7_KV.get('scout:leads:' + firmCode + ':' + day)));
+  if (_zeroLeadsNote && _fewNote) {
+    htmlParts.push(emailHeading('No new businesses today'));
+    textParts.push('No new businesses today.');
+  }
+  if (_fewNote) {
+    sections.push('few_groups');
+    var _fewUrl = _siteBase + '/scout/' + FEW_GROUPS_LINK;
+    htmlParts.push(emailRow(escEmail(_fewNote).replace('Settings', '<a href="' + escEmail(_fewUrl) + '" style="color:#B8862B;font-weight:600">Settings</a>')));
+    textParts.push(_fewNote + '\n  Settings: ' + _fewUrl);
+  }
+
   /* ── 2. FOLLOW-UPS DUE ── */
   if (due.length > 0) {
     sections.push('followups');
@@ -3828,7 +3841,7 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   }
 
   /* ── 6. ZERO LEADS NOTE (when no leads and no other content) ── */
-  if (_zeroLeadsNote) {
+  if (_zeroLeadsNote && !_fewNote) {
     sections.push('zero_leads');
     htmlParts.push(emailHeading('No new businesses today'));
     htmlParts.push(emailRow('Scout is widening your search area. New leads will arrive soon.'));
@@ -8048,6 +8061,31 @@ async function upgradeToIntelligenceProfile(env, firmCode, oldProfile, cost) {
 /* An Opus try that cost money but gave nothing usable is allowed twice a day.
    A try that Anthropic refused (outage) costs nothing and isn't counted. */
 var REFRESH_WAIT_MS = 7 * 86400000;
+/* How many leads did the firm get on this day? Leads it messaged or deleted since still count. */
+async function leadsFoundOn(env, firmCode, day) {
+  var got = await env.DB.prepare(
+    "SELECT COUNT(*) as c FROM customers WHERE firm_code = ? AND source = 'places' AND json_extract(data, '$.lead_day') = ? " +
+    "AND (json_extract(data, '$.test') IS NULL OR json_extract(data, '$.test') != 1)"
+  ).bind(firmCode, day).first();
+  return (got && got.c) || 0;
+}
+
+/* One line for a firm that is short of leads today because it has only 1 or 2 customer
+   groups on. Empty when today's search has not finished, or when there is no other group
+   to turn on. No AI call. Shown on Today and in the morning email. */
+var FEW_GROUPS_LINK = 'settings.html#customer-finder';
+async function fewGroupsNote(env, firmCode, day, searched) {
+  try {
+    var profile = await getLeadProfile(env, firmCode);
+    var groups = (profile && (profile.routes || profile.groups)) || [];
+    var on = groups.filter(function(g) { return g.enabled !== false; }).length;
+    if (on < 1 || on > 2 || on === groups.length || !env.DB) return '';
+    var got = await leadsFoundOn(env, firmCode, day);
+    if (got >= 5 || (got === 0 && !searched)) return '';
+    return 'You have only ' + on + ' customer group' + (on === 1 ? '' : 's') + ' on, so Scout is running out of places to search. Turn more on in Settings for 5 leads every day.';
+  } catch (e) { return ''; }
+}
+
 /* After a refresh that worked, a firm that got fewer than 5 leads on each of the last 2
    mornings waits only 2 days. A refresh that failed always waits 7: trying again costs money.
      (an hour less, as runs don't start at exactly the same minute). Leads the owner deleted
@@ -8057,10 +8095,7 @@ async function refreshWaitMs(env, firmCode, day, last) {
   try {
     for (var back = 1; back <= 2; back++) {
       var d = new Date(new Date(day + 'T00:00:00Z').getTime() - back * 86400000).toISOString().slice(0, 10);
-      var got = await env.DB.prepare(
-        "SELECT COUNT(*) as c FROM customers WHERE firm_code = ? AND " + LEAD_WHERE_SRC + " AND json_extract(data, '$.lead_day') = ?"
-      ).bind(firmCode, d).first();
-      if (!got || got.c >= 5) return REFRESH_WAIT_MS;
+      if (await leadsFoundOn(env, firmCode, d) >= 5) return REFRESH_WAIT_MS;
     }
     return 2 * 86400000 - 3600000;
   } catch (e) { return REFRESH_WAIT_MS; }
@@ -14360,6 +14395,7 @@ export default {
         shortfall: _ltShortfall, generatedAt: _ltGeneratedAt,
         todayCount: _ltTodayCount,
         generating: _ltGenerating || false,
+        fewGroupsNote: _ltGenerating ? '' : await fewGroupsNote(env, _ltSess.firmCode, _ltDay, !!_ltCached),
         profileSummary: _ltProfSummary
       });
     }
