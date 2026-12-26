@@ -577,6 +577,14 @@ Known small faults, left on purpose until after launch.
 
 | Severity | Fault | Where |
 |---|---|---|
+| Medium | A firm with few areas can get no leads for several days. If a refresh leaves 2 or fewer groups on (because the owner has the rest off), the next refresh waits 7 days. In a 16-day test, days 4-7 and 11-14 had no leads. The wait is there so we don't pay for an Opus refresh almost daily. | `_runLeadsV2`, `refreshFailedAt` after a refresh |
+| Medium | A group the owner turned off can come back under a new name when Google's place type also differs: "Dentists" off, "Dental Clinics" on; "Corporate Offices" off, "IT Companies" on. The AI is told not to do this, but for choices made before 27 Dec 2026 the first refresh does not tell it. | `ownerSaidNo`, `ownerOffNote` |
+| Low | Same, in an AI outage for a firm whose profile is missing: "Fitness Centres" off, "Gyms" on (the plain profile has no place types). | `plainLeadProfile` |
+| Low | Free leads: part of a group name can stay ("Gyms love us" for "Gyms & Fitness Centres"). | `hideGroupNames` |
+| Low | Free leads: a lead name shortened by the AI can read badly ("Hi Smile business"), and a sentence can start with a small "businesses". | `hideGroupNames` |
+| Low | A check-in from a phone whose clock is slow can lose to the older saved plan, without a message. Found by reading, not tested. | `analysisTime`, `keepFullAnalysis` |
+| Low | A Settings page left open during a refresh, then used, turns off the new groups it did not show. | `POST /scout/lead-profile`, confirm |
+| Low | A group turned on during a lead run may not be searched until the next refresh. | `_queuePtr` saved by the lead run |
 | Low | Weekly email: a win is not counted if the customer was added weeks ago, marked Won on the Customers page, and a reply is logged for them later the same day through the lead buttons. The two places write times in different formats, so the later event sorts first. | `cloudflare-worker.js`, `WON_ONCE` (sort by `REPLACE(e.at, ' ', 'T')`) |
 
 ---
