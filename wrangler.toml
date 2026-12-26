@@ -46,15 +46,17 @@ crons = ["*/30 * * * *"]
 
 
 # ═══════════════════════════════════════════════════════════════
-# Dev environment — isolated KV, email-only cron
+# Dev environment — isolated KV, cron switched off
 # ═══════════════════════════════════════════════════════════════
 [env.dev]
 name = "g7-proxy-dev"
 minify = true
 
-# Dev cron: every 30 min — email-only (no news, digest, creators, rank)
+# Dev cron: OFF since 26 Dec 2026 to stop all spending on dev.
+# Keep the empty list: without it dev inherits the prod cron above.
+# To turn it back on, see "Turning dev cron back on" in docs/LAUNCH.md.
 [env.dev.triggers]
-crons = ["*/30 * * * *"]
+crons = []
 
 [env.dev.placement]
 mode = "targeted"

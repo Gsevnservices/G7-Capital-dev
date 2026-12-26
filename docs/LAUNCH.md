@@ -392,6 +392,35 @@ Events to subscribe: `subscription.activated`, `subscription.charged`, `subscrip
 | Dev-only admin routes (24) | Return 403/404 | Active |
 | Prod admin routes (28) | Listed with reasons in section 11 | Active |
 
+## Turning dev cron back on
+
+Dev's daily jobs were switched off on 26 Dec 2026 to stop all spending: the cron list for dev in `wrangler.toml` is empty, and all 324 dev accounts are set to `cronPaused: true`.
+
+**The pause flag alone does not stop dev's daily jobs.** The code that prepares and sends the morning email does not check it. What stops them is the empty cron list. So unpausing is for tidiness, and turning cron on starts jobs for every active firm, paused or not.
+
+1. Check that Anthropic has credits, and soft-delete test firms you no longer need, so they don't cost money.
+2. In `wrangler.toml`, under `[env.dev.triggers]`, change `crons = []` to:
+
+   ```toml
+   crons = ["*/30 * * * *"]
+   ```
+
+   To keep it off, leave the empty list in place. If the lines are deleted, dev copies the prod cron.
+3. Unpause only the firms you want:
+
+   ```bash
+   source .env.local
+   for F in PSH967 VGM917 TEST18 TEST19 TEST20 TEST21; do
+     curl -s -X POST https://g7-proxy-dev.gsevnservices.workers.dev/admin/set-firm-flags \
+       -H 'Content-Type: application/json' \
+       -d "{\"adminPassword\":\"$ADMIN_PASSWORD\",\"firmCode\":\"$F\",\"cronPaused\":false}"; echo
+   done
+   ```
+
+   Each line should say `"success":true` and `"cronPaused":false`.
+4. Deploy dev: `source .env.local && npx wrangler deploy --env dev`. The output should show `schedule: */30 * * * *`.
+5. The first jobs run at the next half hour. A firm whose email time has already passed that day may get a late catch-up email.
+
 ## Code that still assumes dev
 
 | File | Line | Issue | Risk |
