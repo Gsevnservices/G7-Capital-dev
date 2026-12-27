@@ -271,6 +271,7 @@ var _currentStep = 0;
 var _selectedLang = 'Hinglish';
 var _selectedPlaceId = null;
 var _emailOn = true;
+var _hasEmail = true;      /* does the account have an email address yet? */
 var _morningEmailTime = '08:00';
 
 /* ── Helpers ── */
@@ -669,12 +670,15 @@ async function renderEmailStep() {
     var r = await fetch(SCOUT_WORKER + '/scout/recovery-email', { headers: _auth });
     if (r.ok) {
       var d = await r.json();
+      _hasEmail = !!d.email;
       if (d.email) {
         curEl.innerHTML = 'Sending to: <strong style="color:var(--white)">' + escHtml(d.email) + '</strong>';
         editEl.innerHTML = '<button class="listing-change" id="emailChangeBtn">Change email</button>' +
           '<div id="emailEditForm" style="display:none;margin-top:10px">' +
-          '<div class="email-edit-row"><input type="email" id="newEmailInput" placeholder="new@email.com">' +
-          '<button class="btn-skip" style="padding:10px 16px" onclick="saveNewEmail()">Save</button></div></div>';
+          '<div class="email-edit-row"><input type="email" id="newEmailInput" placeholder="new@email.com" autocomplete="email"></div>' +
+          /* Changing an email needs the password, the same as in Settings */
+          '<div class="email-edit-row"><input type="password" id="emailPassword" placeholder="Current password" autocomplete="current-password" style="min-width:0">' +
+          '<button class="btn-skip" id="newEmailSave" style="padding:10px 16px" onclick="saveNewEmail()">Save</button></div></div>';
         var changeBtn = document.getElementById('emailChangeBtn');
         if (changeBtn) changeBtn.onclick = function() {
           document.getElementById('emailEditForm').style.display = '';
@@ -684,8 +688,8 @@ async function renderEmailStep() {
       } else {
         curEl.textContent = '';
         editEl.innerHTML = '<div style="margin-top:8px"><label style="font-size:12px;color:var(--grey1);margin-bottom:6px;display:block">Your email address</label>' +
-          '<div class="email-edit-row"><input type="email" id="newEmailInput" placeholder="you@email.com">' +
-          '<button class="btn-skip" style="padding:10px 16px" onclick="saveNewEmail()">Save</button></div></div>';
+          '<div class="email-edit-row"><input type="email" id="newEmailInput" placeholder="you@email.com" autocomplete="email" style="min-width:0">' +
+          '<button class="btn-skip" id="newEmailSave" style="padding:10px 16px" onclick="saveNewEmail()">Save</button></div></div>';
       }
     }
   } catch(e) { curEl.textContent = ''; }
@@ -703,23 +707,49 @@ async function saveNewEmail() {
   var input = document.getElementById('newEmailInput');
   var val = (input.value || '').trim();
   if (!val || !val.match(/.+@.+\..+/)) { flashErr('emailErr', 'Enter a valid email'); input.focus(); return; }
+  var body = { email: val };
+  /* The password box is only there when an email is being replaced */
+  var pwEl = document.getElementById('emailPassword');
+  if (pwEl) {
+    if (!pwEl.value) { flashErr('emailErr', 'Enter your current password'); pwEl.focus(); return; }
+    body.currentPassword = pwEl.value;
+  }
+  var btn = document.getElementById('newEmailSave');
+  btn.disabled = true;
   try {
     var r = await fetch(SCOUT_WORKER + '/scout/recovery-email', {
       method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ email: val })
+      body: JSON.stringify(body)
     });
+    if (r.status === 401) { scoutSessionExpired(); return; }
     if (r.ok) {
       var rj = await r.json();
       if (rj.token) { localStorage.setItem('g7_session_token', rj.token); _auth = { 'Authorization': 'Bearer ' + rj.token }; }
+      _morningEmailTime = document.getElementById('emailTime').value;   /* keep the time just picked */
+      document.getElementById('emailErr').style.display = 'none';
+      stepError('');
+      await renderEmailStep();
       flashSaved('emailSaved');
-      renderEmailStep();
-    } else { var ej = await r.json().catch(function(){return {}}); flashErr('emailErr', ej.error || 'Could not save'); }
-  } catch(e) { flashErr('emailErr', 'Error saving'); }
+      return;
+    }
+    var ej = await r.json().catch(function(){return {}});
+    flashErr('emailErr', (r.status < 500 && ej.error) || 'Could not save. Please try again.');
+  } catch(e) { flashErr('emailErr', 'Could not save. Check your internet and try again.'); }
+  btn.disabled = false;
 }
 
 async function saveEmail() {
-  var timeVal = document.getElementById('emailTime').value || '08:00';
-  await saveStep([['/scout/brief-email', { actions: _emailOn, morningEmail: { on: _emailOn, time: timeVal } }], markStep('done')]);
+  var typed = ((document.getElementById('newEmailInput') || {}).value || '').trim();
+  /* A new address was typed but not saved: don't lose it */
+  if (_hasEmail && typed) { stepError('Press Save to change your email, or clear the box.'); return; }
+  /* No address yet and emails off: there is nothing to save */
+  if (!_hasEmail && !_emailOn && !typed) { await saveStep([markStep('skipped')]); return; }
+  var body = { actions: _emailOn, morningEmail: { on: _emailOn, time: document.getElementById('emailTime').value || '08:00' } };
+  if (!_hasEmail) {
+    if (!typed.match(/.+@.+\..+/)) { stepError('Enter your email address, or turn the morning email off.'); return; }
+    body.email = typed;
+  }
+  await saveStep([['/scout/brief-email', body], markStep('done')]);
 }
 
 /* ═══════════════════════════════════════
