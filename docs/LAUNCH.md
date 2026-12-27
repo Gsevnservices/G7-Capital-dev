@@ -586,6 +586,27 @@ Known small faults, left on purpose until after launch.
 | Low | A Settings page left open during a refresh, then used, turns off the new groups it did not show. | `POST /scout/lead-profile`, confirm |
 | Low | A group turned on during a lead run may not be searched until the next refresh. | `_queuePtr` saved by the lead run |
 | Low | Weekly email: a win is not counted if the customer was added weeks ago, marked Won on the Customers page, and a reply is logged for them later the same day through the lead buttons. The two places write times in different formats, so the later event sorts first. | `cloudflare-worker.js`, `WON_ONCE` (sort by `REPLACE(e.at, ' ', 'T')`) |
+| Medium | Regulars QR: only 10 customers a day can join from one internet address, so on shop Wi-Fi the 11th sees "Too many requests. Please try again tomorrow". Fix this one first. | `POST /r/join` |
+| Medium | Regulars page shows the firm code (also the owner's login code) instead of the business name if Google was not connected when regulars was set up. Connecting Google later does not correct it until regulars is saved again. The printed card says only "Welcome". | regulars setup, `regular:code:` |
+| Medium | The language picked in the full analysis form is ignored for messages: Hindi or Tamil still gives Hinglish. For Hindi, choosing it in Setup or Settings works. | `scout/onboard.html` |
+| Medium | Setup moves on, and can end at "You're all set", when the language, email or regulars step failed to save (server error, offline, session ended). The groups step stays put but shows no message. | `scout/setup.html` |
+| Medium | "Saved" and most error notes never become visible in Setup and Settings, so Next can seem dead (for example with no group on). Some of the Settings notes were found by reading only. | `scout/setup.html`, `scout/settings.html` |
+| Medium | The email address can't be changed in Setup: it needs the current password, but there is no box for it. Found by reading. Settings has the box. | `scout/setup.html` |
+| Medium | A Zomato or Swiggy link pasted without https, with spaces, or as the app's share text is accepted but gives a dead button. | order links save |
+| Medium | The bring-back message for regulars is always English, and without a Google listing reads "We miss you at . 10% off". | regulars bring-back |
+| Low | If an AI message over 500 characters is cut exactly through an emoji, the whole Today list goes blank. Very rare. | `generateLeadMessages` (`slice(0, 500)`), `scout/today.html` |
+| Low | Setup: a double click on Next in the Google, language or email step skips the next step. Back works. | `scout/setup.html` |
+| Low | Setup: if the email step fails to load and the owner presses Next, a morning email that was off is turned on. | `scout/setup.html` |
+| Low | Setup: Print before Finish says "Regulars not set up yet". Regulars set up before any analysis is reported as saved but is not. | `scout/setup.html`, regulars setup |
+| Low | Two joins by one phone at the same instant make a duplicate regular. A real double tap does not. | `POST /r/join` |
+| Low | A deleted firm's join page still accepts customers. | `/r/join` |
+| Low | The Zomato box accepts any website, including look-alikes and Swiggy links. Only the owner sees them. The buttons appear only if Google is connected, and the analysis does not use the links. | order links save |
+| Low | "My link" with a zoma.to short link shows customers a "leaving" page. | My link redirect |
+| Low | After a language switch, reminders for leads already contacted keep the old language. Hindi reply drafts come in Hinglish when the AI is down. | `regenBatch5`, reply drafts |
+| Low | A failed language save in Settings gives no message. | `scout/settings.html` |
+| Low | The quick form loses its 3 answers on reload, and shows only "unauthorized" if the session has ended. | `scout/quick.html` |
+| Low | Renamed groups (the app has no rename button, only the server route): new leads still come under the old name, a name of only spaces is accepted, and two groups with the same name can't be switched separately. | `POST /scout/lead-profile` |
+| Low | A refund at the same instant as a "payment pending" message from Razorpay sometimes leaves a refunded firm active for a while. No money is lost. | `handleRazorpayEvent` |
 
 ---
 
