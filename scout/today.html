@@ -580,6 +580,7 @@ function checkMessageLangMismatch(leads) {
       var mismatched = leads.filter(function(l) {
         if (l.group === 'creators') return false; /* these have a DM, not a WhatsApp message */
         if (!l.messages || !l.messages.first) return true;
+        if (l.messages.edited) return false; /* the owner's own words stay */
         return l.messages.lang !== target;
       });
       if (mismatched.length === 0) return;
@@ -636,8 +637,19 @@ function regenBatchLoop(targetLang, textEl) {
   });
 }
 
+/* Text the owner typed into a message box but has not sent yet. The list is drawn again
+   after a language change, and that must not wipe it. */
+function typedMessages(containerId) {
+  var kept = {};
+  document.querySelectorAll('#' + containerId + ' .lead-msg[data-orig]').forEach(function(m) {
+    if (m._shown !== undefined && m.innerText !== m._shown) kept[m.id] = m.innerText;
+  });
+  return kept;
+}
+
 function renderLeads(leads, containerId) {
   containerId = containerId || 'leadsList';
+  var typed = typedMessages(containerId);
   var html = '';
   for (var i = 0; i < leads.length; i++) {
     var l = leads[i];
@@ -779,6 +791,10 @@ function renderLeads(leads, containerId) {
     html += '</div>';
   }
   document.getElementById(containerId).innerHTML = html;
+  document.querySelectorAll('#' + containerId + ' .lead-msg[data-orig]').forEach(function(m) {
+    m._shown = m.innerText;
+    if (typed[m.id] !== undefined) m.innerText = typed[m.id];
+  });
 }
 
 function renderReminders(reminders) {

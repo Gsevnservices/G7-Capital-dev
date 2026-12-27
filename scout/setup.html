@@ -168,7 +168,6 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
       <button class="btn-skip" onclick="skipStep()">Skip</button>
       <button class="btn-next" id="groupsNext" onclick="saveGroups()">Next</button>
     </div>
-    <div class="s-saved" id="groupsSaved">Saved</div>
   </div>
 
   <!-- STEP 2: Your Google listing -->
@@ -245,8 +244,10 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
       <button class="btn-skip" onclick="skipStep()">Skip</button>
       <button class="btn-next" onclick="saveRegulars()">Finish</button>
     </div>
-    <div class="s-saved" id="regSaved">Saved</div>
   </div>
+
+  <!-- Why this step was not saved. Stays until the owner tries again or changes step. -->
+  <div class="s-err" id="stepErr" role="alert" style="font-size:13px;line-height:1.6;margin-top:16px"></div>
 
   <!-- DONE state -->
   <div class="step" id="step-done">
@@ -273,8 +274,50 @@ var _emailOn = true;
 var _morningEmailTime = '08:00';
 
 /* ── Helpers ── */
-function flashSaved(id){var el=document.getElementById(id);if(!el)return;el.style.display='';clearTimeout(el._t);el._t=setTimeout(function(){el.style.display='none'},2000)}
-function flashErr(id,msg){var el=document.getElementById(id);if(!el)return;el.textContent=msg;el.style.display='';clearTimeout(el._t);el._t=setTimeout(function(){el.style.display='none'},4000)}
+/* Notes under a button: "Saved" (2 seconds) or an error (8 seconds). The CSS hides them,
+   so they must be switched to block. An error may borrow the "Saved" line and gives it back. */
+function showNote(id,msg,bad){var el=document.getElementById(id);if(!el)return;if(el._ok===undefined)el._ok=el.textContent;el.textContent=bad?msg:el._ok;el.style.color=bad?'#C45A5A':'';el.style.display='block';clearTimeout(el._t);el._t=setTimeout(function(){el.style.display='none'},bad?8000:2000)}
+function flashSaved(id){showNote(id)}
+function flashErr(id,msg){showNote(id,msg,true)}
+/* Save something. Returns '' when saved, or what went wrong in words. */
+async function trySave(path, body) {
+  try {
+    var r = await fetch(SCOUT_WORKER + path, {
+      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth), body: JSON.stringify(body)
+    });
+    if (r.ok) return '';
+    if (r.status === 401) { scoutSessionExpired(); return 'Please sign in again. This was not saved.'; }
+    var j = await r.json().catch(function(){return {}});
+    /* A server fault or a code like "bad_json" is for us, not for the owner */
+    var why = r.status < 500 ? j.message || (/ /.test(j.error || '') ? j.error : '') : '';
+    return why || 'Could not save. Please try again.';
+  } catch(e) { return 'Could not save. Check your internet and try again.'; }
+}
+
+/* ── Saving a step ──
+   Goes to the next step only when everything was saved. saves = list of [path, body]. */
+var _saving = false, _loadFailed = false;
+function stepError(msg) {
+  var el = document.getElementById('stepErr');
+  el.textContent = msg || '';
+  el.style.display = msg ? 'block' : 'none';
+}
+async function saveStep(saves) {
+  if (_saving) return;                      /* a second tap must not skip the next step */
+  if (_loadFailed) { stepError('Scout could not load your settings, so nothing was saved. Please reload this page.'); return; }
+  _saving = true;
+  stepError('');
+  var btns = document.querySelectorAll('.step.active .step-btns button');
+  btns.forEach(function(b){ b.disabled = true; });
+  var err = '';
+  for (var i = 0; i < saves.length && !err; i++) err = await trySave(saves[i][0], saves[i][1]);
+  btns.forEach(function(b){ b.disabled = false; });
+  _saving = false;
+  if (err) { stepError(err); return; }
+  _currentStep++;
+  renderStep();
+}
+function markStep(status) { return ['/scout/setup/step', { step: _stepNames[_currentStep], status: status }]; }
 
 /* ── INIT ── */
 window.addEventListener('DOMContentLoaded', async function() {
@@ -285,11 +328,12 @@ window.addEventListener('DOMContentLoaded', async function() {
   document.body.style.visibility = 'visible';
   _auth = { 'Authorization': 'Bearer ' + token };
 
-  /* Load setup state + profile in parallel */
-  var setupP = fetch(SCOUT_WORKER + '/scout/setup', { headers: _auth }).then(function(r){return r.json()});
-  var profileP = fetch(SCOUT_WORKER + '/scout/lead-profile', { headers: _auth }).then(function(r){return r.json()});
-  var langP = fetch(SCOUT_WORKER + '/scout/message-lang', { headers: _auth }).then(function(r){return r.json()});
-  var emailP = fetch(SCOUT_WORKER + '/scout/brief-email', { headers: _auth }).then(function(r){return r.json()});
+  /* Load setup state + profile in parallel. An error answer counts as not loaded. */
+  var readJson = function(r) { if (!r.ok) throw new Error('not loaded'); return r.json(); };
+  var setupP = fetch(SCOUT_WORKER + '/scout/setup', { headers: _auth }).then(readJson);
+  var profileP = fetch(SCOUT_WORKER + '/scout/lead-profile', { headers: _auth }).then(readJson);
+  var langP = fetch(SCOUT_WORKER + '/scout/message-lang', { headers: _auth }).then(readJson);
+  var emailP = fetch(SCOUT_WORKER + '/scout/brief-email', { headers: _auth }).then(readJson);
 
   try {
     var results = await Promise.all([setupP, profileP, langP, emailP]);
@@ -307,6 +351,7 @@ window.addEventListener('DOMContentLoaded', async function() {
     _stepNames = _setupData.stepNames || ['groups','google','language','email'];
     if (!_isB2C) _stepNames = _stepNames.filter(function(s){return s !== 'regulars'});
   } catch(e) {
+    _loadFailed = true;
     _setupData = { setup: { steps: {} }, stepNames: ['groups','google','language','email'], isB2C: false };
     _stepNames = ['groups','google','language','email'];
   }
@@ -325,12 +370,14 @@ window.addEventListener('DOMContentLoaded', async function() {
   }
 
   renderStep();
+  if (_loadFailed) stepError('Scout could not load your settings. Please reload this page.');
 });
 
 /* ── Render current step ── */
 function renderStep() {
   /* Hide all steps */
   document.querySelectorAll('.step').forEach(function(s){s.classList.remove('active')});
+  stepError('');
 
   /* If past last step, show done */
   if (_currentStep >= _stepNames.length) {
@@ -364,21 +411,10 @@ function updateProgress(current, total) {
 
 /* ── Navigation ── */
 function goBack() {
-  if (_currentStep > 0) { _currentStep--; renderStep(); }
+  if (!_saving && _currentStep > 0) { _currentStep--; renderStep(); }
 }
 
-async function skipStep() {
-  var stepName = _stepNames[_currentStep];
-  try {
-    await fetch(SCOUT_WORKER + '/scout/setup/step', {
-      method: 'POST',
-      headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ step: stepName, status: 'skipped' })
-    });
-  } catch(e) {}
-  _currentStep++;
-  renderStep();
-}
+async function skipStep() { await saveStep([markStep('skipped')]); }
 
 /* ═══════════════════════════════════════
    STEP 1: Groups & Areas
@@ -440,7 +476,7 @@ async function removeArea(name) {
     });
     if (r.ok) { _profile.areas = newAreas; renderAreaTags(); }
     else { document.getElementById('areaMsg').textContent = (await r.json()).message || 'Could not save'; }
-  } catch(e) {}
+  } catch(e) { document.getElementById('areaMsg').textContent = 'Could not save. Check your internet and try again.'; }
 }
 
 async function addArea() {
@@ -473,48 +509,25 @@ async function addArea() {
 }
 
 async function saveGroups() {
+  if (_saving) return;
   /* No groups to choose here yet (no plan, or no analysis): go on. Not marked done, so it is asked again later. */
-  if (!_profile || _profile.locked || !(_profile.groups || []).length) { _currentStep++; renderStep(); return; }
-  var btn = document.getElementById('groupsNext');
-  btn.disabled = true; btn.textContent = 'Saving...';
+  if (!_loadFailed && (!_profile || _profile.locked || !(_profile.groups || []).length)) { _currentStep++; renderStep(); return; }
 
   /* Collect enabled groups */
   var enabledNames = [];
-  var changed = false;
   document.querySelectorAll('.group-toggle[data-idx]').forEach(function(b, i) {
     var on = b.getAttribute('data-on') === 'true';
     if (on) enabledNames.push(_profile.groups[i].name);
-    if (_profile.groups[i] && ((_profile.groups[i].enabled !== false) !== on)) changed = true;
   });
+  if (!_loadFailed && enabledNames.length === 0) { stepError('Turn on at least one group.'); return; }
 
-  if (enabledNames.length === 0) {
-    flashErr('groupsSaved', 'Enable at least one group');
-    btn.disabled = false; btn.textContent = 'Next';
-    return;
-  }
-
-  try {
-    var r = await fetch(SCOUT_WORKER + '/scout/lead-profile', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ action: 'confirm', enabledGroups: enabledNames })
-    });
-    if (!r.ok) { flashErr('groupsSaved', 'Could not save'); btn.disabled = false; btn.textContent = 'Next'; return; }
-    /* Refresh profile */
-    var pj = await r.json();
-    if (pj.profile) _profile = pj.profile;
-  } catch(e) { flashErr('groupsSaved', 'Error'); btn.disabled = false; btn.textContent = 'Next'; return; }
-
-  /* Mark step done */
-  try {
-    await fetch(SCOUT_WORKER + '/scout/setup/step', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ step: 'groups', status: 'done' })
-    });
-  } catch(e) {}
-
-  btn.disabled = false; btn.textContent = 'Next';
-  _currentStep++;
-  renderStep();
+  var btn = document.getElementById('groupsNext');
+  btn.textContent = 'Saving...';
+  var was = _currentStep;
+  await saveStep([['/scout/lead-profile', { action: 'confirm', enabledGroups: enabledNames }], markStep('done')]);
+  btn.textContent = 'Next';
+  /* Remember the choice, so Back shows it */
+  if (_currentStep > was) _profile.groups.forEach(function(g) { g.enabled = enabledNames.indexOf(g.name) !== -1; });
 }
 
 /* ═══════════════════════════════════════
@@ -598,16 +611,7 @@ async function pickGoogleListing(place) {
   } catch(e) { document.getElementById('googleResults').innerHTML = '<div style="font-size:11px;color:#c44">Error</div>'; }
 }
 
-async function saveGoogle() {
-  try {
-    await fetch(SCOUT_WORKER + '/scout/setup/step', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ step: 'google', status: 'done' })
-    });
-  } catch(e) {}
-  _currentStep++;
-  renderStep();
-}
+async function saveGoogle() { await saveStep([markStep('done')]); }
 
 /* ═══════════════════════════════════════
    STEP 3: Message Language
@@ -644,18 +648,7 @@ async function loadPreview(lang) {
 }
 
 async function saveLanguage() {
-  try {
-    await fetch(SCOUT_WORKER + '/scout/message-lang', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ language: _selectedLang })
-    });
-    await fetch(SCOUT_WORKER + '/scout/setup/step', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ step: 'language', status: 'done' })
-    });
-  } catch(e) {}
-  _currentStep++;
-  renderStep();
+  await saveStep([['/scout/message-lang', { language: _selectedLang }], markStep('done')]);
 }
 
 /* ═══════════════════════════════════════
@@ -726,18 +719,7 @@ async function saveNewEmail() {
 
 async function saveEmail() {
   var timeVal = document.getElementById('emailTime').value || '08:00';
-  try {
-    await fetch(SCOUT_WORKER + '/scout/brief-email', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ actions: _emailOn, morningEmail: { on: _emailOn, time: timeVal } })
-    });
-    await fetch(SCOUT_WORKER + '/scout/setup/step', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ step: 'email', status: 'done' })
-    });
-  } catch(e) {}
-  _currentStep++;
-  renderStep();
+  await saveStep([['/scout/brief-email', { actions: _emailOn, morningEmail: { on: _emailOn, time: timeVal } }], markStep('done')]);
 }
 
 /* ═══════════════════════════════════════
@@ -751,20 +733,8 @@ function renderRegularsStep() {
 
 async function saveRegulars() {
   var offerText = (document.getElementById('regOffer').value || '').trim();
-  try {
-    if (offerText) {
-      await fetch(SCOUT_WORKER + '/scout/regulars/setup', {
-        method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-        body: JSON.stringify({ offerText: offerText, bringBackDays: 21 })
-      });
-    }
-    await fetch(SCOUT_WORKER + '/scout/setup/step', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify({ step: 'regulars', status: offerText ? 'done' : 'skipped' })
-    });
-  } catch(e) {}
-  _currentStep++;
-  renderStep();
+  var saves = offerText ? [['/scout/regulars/setup', { offerText: offerText, bringBackDays: 21 }]] : [];
+  await saveStep(saves.concat([markStep(offerText ? 'done' : 'skipped')]));
 }
 
 </script>

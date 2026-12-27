@@ -1116,8 +1116,10 @@ async function getBilling(env, firmCode) {
   } catch (e) { return null; }
 }
 
-/* Upsert billing row — merges fields into existing row or creates new. */
-async function upsertBilling(env, firmCode, fields) {
+/* Upsert billing row — merges fields into existing row or creates new.
+   when (optional): column values the row must still have, so a slow event can't write over
+   a newer payment. Returns how many rows changed: 0 = the row had moved on. */
+async function upsertBilling(env, firmCode, fields, when) {
   var existing = await getBilling(env, firmCode);
   if (existing) {
     var sets = [];
@@ -1129,7 +1131,12 @@ async function upsertBilling(env, firmCode, fields) {
     }
     sets.push("updated_at = datetime('now')");
     vals.push(firmCode);
-    await env.DB.prepare("UPDATE billing SET " + sets.join(', ') + " WHERE firm_code = ?").bind(...vals).run();
+    var only = '';
+    for (var w in when || {}) { only += ' AND ' + w + ' IS ?'; vals.push(when[w] == null ? null : when[w]); }
+    var res = await env.DB.prepare("UPDATE billing SET " + sets.join(', ') + " WHERE firm_code = ?" + only).bind(...vals).run();
+    return res.meta.changes;
+  } else if (when) {
+    return 0;
   } else {
     fields.firm_code = firmCode;
     fields.updated_at = new Date().toISOString();
@@ -1137,6 +1144,7 @@ async function upsertBilling(env, firmCode, fields) {
     var placeholders = cols.map(function() { return '?'; });
     await env.DB.prepare("INSERT INTO billing (" + cols.join(', ') + ") VALUES (" + placeholders.join(', ') + ")")
       .bind(...cols.map(function(c) { return fields[c]; })).run();
+    return 1;
   }
 }
 
@@ -1222,8 +1230,8 @@ async function checkRazorpayPayment(env, p) {
 }
 
 /* Put a job on the queue. Without a queue, run it after the reply instead. */
-async function enqueueBillingJob(env, ctx, job) {
-  if (env.CRON_QUEUE) { await env.CRON_QUEUE.send(job); return; }
+async function enqueueBillingJob(env, ctx, job, delaySeconds) {
+  if (env.CRON_QUEUE) { await env.CRON_QUEUE.send(job, delaySeconds ? { delaySeconds: delaySeconds } : undefined); return; }
   ctx.waitUntil(runBillingJob(env, job).catch(function(e) {
     return recordError(env, { source: 'worker', route: 'billing-job', firmCode: job.firmCode, kind: job.type, message: String(e.message || e) });
   }));
@@ -1231,10 +1239,22 @@ async function enqueueBillingJob(env, ctx, job) {
 
 /* Runs one billing job. Throws on failure so the queue tries again. */
 async function runBillingJob(env, job) {
+  var waits = [];
+  if (job.type === 'settle_refund') {
+    /* Razorpay never answered a refund request: ask it what happened */
+    var late = { waitUntil: function(w) { waits.push(w); } };
+    var look = await paymentRefunded(env, job.paymentId);
+    if (look.refunded) await settleRefund(env, late, job.firmCode, job.paymentId, '', job.subscriptionId);
+    if (look.unknown) await alertBillingProblem(env, late, 'refund_unknown_' + job.paymentId, job.firmCode,
+      'Firm ' + job.firmCode + ' asked for a refund of payment ' + job.paymentId + ' and Razorpay did not answer, so we do not know if it was refunded. Please check it in the Razorpay Dashboard. ' + CANCEL_TOO);
+    await Promise.allSettled(waits);
+    if (look.unknown) throw new Error('Razorpay did not answer about payment ' + job.paymentId);
+    return;
+  }
   if (job.type === 'cancel_subscription') {
-    var c = await cancelRazorpaySubscription(env, job.subscriptionId, false);
+    var c = await cancelRazorpaySubscription(env, job.subscriptionId, !!job.atPeriodEnd);
     if (c.ok) return;
-    var waits = [], why = 'Subscription ' + job.subscriptionId + ' of firm ' + job.firmCode + ' should be cancelled but Razorpay refused: ' + c.error;
+    var why = 'Subscription ' + job.subscriptionId + ' of firm ' + job.firmCode + ' should be cancelled but Razorpay refused: ' + c.error;
     await alertBillingProblem(env, { waitUntil: function(w) { waits.push(w); } }, 'cancel_' + job.subscriptionId, job.firmCode, why);
     await Promise.allSettled(waits);
     throw new Error(why);
@@ -1295,6 +1315,65 @@ async function cancelRazorpaySubscription(env, subId, atPeriodEnd) {
   return { ok: false, error: (r.body.error && r.body.error.description) || 'HTTP ' + r.status };
 }
 
+/* Added to every admin email that asks for a refund */
+var CANCEL_TOO = 'If you refund it, cancel the subscription in Razorpay too, so the customer is not charged again. (Scout also cancels it when Razorpay reports the refund.)';
+
+/* Was this payment fully refunded? Returns { refunded } or { unknown: true } if Razorpay did not answer. */
+async function paymentRefunded(env, paymentId) {
+  var p = await razorpayApi(env, 'GET', 'payments/' + paymentId);
+  if (!p.ok) return { unknown: true };
+  return { refunded: p.body.status === 'refunded' || (p.body.amount > 0 && p.body.amount_refunded >= p.body.amount) };
+}
+
+/* A payment was fully refunded, whichever way: the Settings button, the Razorpay Dashboard,
+   or a refund whose answer we never got. Stops its subscription so it can't charge again,
+   and ends the plan, but only if the plan still rests on that payment. A plan bought in
+   the meantime stays on, and the admin is told. Safe to run twice.
+   Returns { ended } : did the plan rest on this payment? */
+async function settleRefund(env, ctx, firmCode, paymentId, refundId, subscriptionId) {
+  var ended = await upsertBilling(env, firmCode,
+    { status: 'refunded', refunded_at: new Date().toISOString(), razorpay_refund_id: refundId || 'refunded_at_razorpay' },
+    { razorpay_payment_id: paymentId, refunded_at: null });
+  var now = await getBilling(env, firmCode);
+  if (now && now.razorpay_payment_id === paymentId) ended = 1;
+  /* An earlier month was refunded: the month paid for since then runs out, then it stops */
+  var laterMonth = !ended && !!subscriptionId && !!now && now.razorpay_subscription_id === subscriptionId;
+  if (subscriptionId && !(laterMonth && now.cancel_at_period_end)) {
+    await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: firmCode, subscriptionId: subscriptionId, atPeriodEnd: laterMonth });
+  }
+  if (laterMonth) await upsertBilling(env, firmCode, { cancel_at_period_end: 1 }, { razorpay_subscription_id: subscriptionId });
+  if (!ended && now) {
+    /* The one refund per account is used up, even though a newer plan is running */
+    var isNew = await upsertBilling(env, firmCode, { razorpay_refund_id: refundId || 'refunded_at_razorpay' }, { razorpay_refund_id: null });
+    if (isNew || laterMonth) await alertBillingProblem(env, ctx, 'refund_moved_' + paymentId, firmCode,
+      'Firm ' + firmCode + ': payment ' + paymentId + ' was refunded, but the firm has paid again since then (now: ' + now.plan + ' plan, ' + now.status + ', payment ' + (now.razorpay_payment_id || 'none') + '). ' +
+      'The current plan was kept' + (laterMonth ? ' and will not renew' : '') + '. Please check that this is what the customer wanted.');
+  }
+  return { ended: !!ended };
+}
+
+/* Which subscription does a payment belong to? For payments we did not record, Razorpay is asked.
+   Returns { sub, firm } (sub '' = none of ours) or { retry } if Razorpay did not answer. */
+async function subscriptionOfPayment(env, paymentId) {
+  var row = await env.DB.prepare("SELECT firm_code, subscription_id FROM billing_payments WHERE payment_id = ?").bind(paymentId).first();
+  if (row && row.subscription_id) return { sub: row.subscription_id, firm: row.firm_code };
+  if (row) return { sub: '', firm: row.firm_code };
+  var ask = { retry: 'Razorpay did not say which subscription payment ' + paymentId + ' belongs to' };
+  var gone = function(x) { return x.status === 400 || x.status === 404; };
+  var p = await razorpayApi(env, 'GET', 'payments/' + paymentId);
+  if (!p.ok) return gone(p) ? { sub: '', firm: '' } : ask;
+  if (!p.body.invoice_id) return { sub: '', firm: '' };
+  var inv = await razorpayApi(env, 'GET', 'invoices/' + p.body.invoice_id);
+  if (!inv.ok) return gone(inv) ? { sub: '', firm: '' } : ask;
+  if (!inv.body.subscription_id) return { sub: '', firm: '' };
+  var sub = await razorpayApi(env, 'GET', 'subscriptions/' + inv.body.subscription_id);
+  if (!sub.ok) return gone(sub) ? { sub: '', firm: '' } : ask;
+  var n = sub.body.notes || {};
+  var bySub = await env.DB.prepare("SELECT firm_code FROM billing WHERE razorpay_subscription_id = ?").bind(sub.body.id).first();
+  if (!bySub && !n.firm_code && !n.pending_id) return { sub: '', firm: '' };     /* not a Scout subscription */
+  return { sub: sub.body.id, firm: (bySub && bySub.firm_code) || n.firm_code || '' };
+}
+
 /* Is this firm on a yearly plan that has not ended yet? */
 async function yearlyRunning(env, firmCode, bill) {
   return !!bill && bill.plan === 'yearly' && !!bill.current_period_end && await isBillingActive(env, firmCode);
@@ -1347,7 +1426,7 @@ async function activateFirm(env, ctx, firmCode, p) {
       /* The browser and the webhook both report the same payment: the second one changes nothing */
       if (before && before.razorpay_payment_id === p.paymentId && !before.refunded_at && await isBillingActive(env, firmCode)) {
         /* Razorpay may only now know the exact end of the month that was paid for */
-        if (p.realEnd && p.periodEnd > (before.current_period_end || '')) await upsertBilling(env, firmCode, { current_period_end: p.periodEnd });
+        if (p.realEnd && p.periodEnd > (before.current_period_end || '')) await upsertBilling(env, firmCode, { current_period_end: p.periodEnd }, { razorpay_payment_id: p.paymentId });
         return { ok: true, already: true };
       }
       return { error: 'This payment was already used', status: 409 };
@@ -1356,7 +1435,7 @@ async function activateFirm(env, ctx, firmCode, p) {
   /* A monthly payment must never cut a paid year short: stop it and have it refunded */
   if (p.plan === 'monthly' && await yearlyRunning(env, firmCode, before)) {
     if (p.subscriptionId) await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: firmCode, subscriptionId: p.subscriptionId });
-    await alertBillingProblem(env, ctx, 'yearly_' + p.paymentId, firmCode, 'Firm ' + firmCode + ' is on the yearly plan but also paid for a monthly plan (payment ' + p.paymentId + '). The yearly plan was kept and the monthly subscription is being cancelled. Please refund that payment.');
+    await alertBillingProblem(env, ctx, 'yearly_' + p.paymentId, firmCode, 'Firm ' + firmCode + ' is on the yearly plan but also paid for a monthly plan (payment ' + p.paymentId + '). The yearly plan was kept and the monthly subscription is being cancelled. Please refund that payment. ' + CANCEL_TOO);
     return { error: 'You are already on the yearly plan, so it was kept. We will refund this monthly payment.', status: 409 };
   }
   var wasActive = await isBillingActive(env, firmCode);
@@ -1375,7 +1454,9 @@ async function activateFirm(env, ctx, firmCode, p) {
       before.current_period_end || before.refunded_at || before.razorpay_refund_id);
     fields.first_paid_at = hadPlan ? '2020-01-01T00:00:00.000Z' : new Date().toISOString();
   }
-  await upsertBilling(env, firmCode, fields);
+  /* A monthly payment must not write over a yearly one that arrived a moment ago: look again */
+  var wrote = await upsertBilling(env, firmCode, fields, p.plan === 'monthly' && before ? { razorpay_payment_id: before.razorpay_payment_id, plan: before.plan } : null);
+  if (!wrote) return activateFirm(env, ctx, firmCode, p);
   if (p.paymentId) await env.DB.prepare("UPDATE billing_payments SET applied = 1 WHERE payment_id = ?").bind(p.paymentId).run();
 
   /* A different plan or subscription replaces the old one, which must stop charging */
@@ -1458,7 +1539,7 @@ async function handleRazorpayEvent(env, ctx, type, event) {
       if ((replaced || bill.refunded_at) && !seen && (replaced || !stale)) {
         /* A subscription that was replaced or refunded has charged again */
         await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: firm, subscriptionId: sub.id });
-        await alertBillingProblem(env, ctx, pay.id, firm, 'Firm ' + firm + ' was charged by an old subscription (' + sub.id + ', payment ' + pay.id + '). Please refund it.');
+        await alertBillingProblem(env, ctx, pay.id, firm, 'Firm ' + firm + ' was charged by an old subscription (' + sub.id + ', payment ' + pay.id + '). Please refund it. ' + CANCEL_TOO);
         return { firm: firm, skipped: 'old_subscription' };
       }
     }
@@ -1479,22 +1560,33 @@ async function handleRazorpayEvent(env, ctx, type, event) {
     await alertBillingProblem(env, ctx, 'dispute_' + (dis.id || disPay) + '_' + type, disFirm,
       'Payment dispute (' + type.slice(16).replace(/_/g, ' ') + '): firm ' + (disFirm || 'unknown') + ', payment ' + (disPay || 'unknown') + ', dispute ' + (dis.id || 'unknown') +
       ', Rs ' + ((dis.amount || 0) / 100) + (dis.reason_code ? ', reason ' + dis.reason_code : '') +
-      (dis.respond_by ? '. Answer before ' + new Date(dis.respond_by * 1000 + 5.5 * 3600000).toISOString().slice(0, 16).replace('T', ' ') + ' IST' : '') + '. Open Razorpay Dashboard, Disputes.');
+      (dis.respond_by ? '. Answer before ' + new Date(dis.respond_by * 1000 + 5.5 * 3600000).toISOString().slice(0, 16).replace('T', ' ') + ' IST' : '') + '. Open Razorpay Dashboard, Disputes. If the customer gets the money back, cancel the subscription in Razorpay too.');
     return { firm: disFirm };
   }
 
-  /* ── Refund ── only the payment the plan rests on, and only a full refund */
+  /* ── Refund ── made anywhere, for any payment of ours. Only a full refund counts,
+     and it always stops the subscription that payment belongs to. */
   if (type === 'refund.processed') {
     if (!refund || !refund.payment_id) return { skipped: 'no_payment' };
     var rb = await env.DB.prepare("SELECT * FROM billing WHERE razorpay_payment_id = ?").bind(refund.payment_id).first();
-    if (!rb) return { skipped: 'not_a_current_payment' };
-    if (refund.amount < BILLING_PRICE_PAISE[rb.plan]) return { firm: rb.firm_code, skipped: 'partial_refund' };
-    await upsertBilling(env, rb.firm_code, { status: 'refunded', refunded_at: rb.refunded_at || new Date().toISOString(), razorpay_refund_id: rb.razorpay_refund_id || refund.id || null });
-    await sendBillingNotice(env, ctx, rb.firm_code, {
+    var of = rb && (rb.razorpay_subscription_id || rb.plan === 'yearly') ? { firm: rb.firm_code, sub: rb.razorpay_subscription_id } : await subscriptionOfPayment(env, refund.payment_id);
+    if (of.retry) return { retry: of.retry };
+    if (rb) of.firm = rb.firm_code;
+    if (!rb && !of.sub) return { firm: of.firm, skipped: 'not_a_current_payment' };
+    /* Several part refunds can add up to a full one */
+    var back = Math.max(refund.amount || 0, (pay && pay.amount_refunded) || 0);
+    if (back < BILLING_PRICE_PAISE[(rb && rb.plan) || 'monthly']) return { firm: of.firm, skipped: 'partial_refund' };
+    if (!of.firm) {
+      await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: '', subscriptionId: of.sub });
+      return { firm: '' };
+    }
+    var done = await settleRefund(env, ctx, of.firm, refund.payment_id, refund.id, of.sub);
+    await sendBillingNotice(env, ctx, of.firm, {
       refund: true, subject: 'Your refund has been processed', heading: 'Your refund is on its way.',
-      line: 'The full amount will be credited to your account within 5–7 business days.', grey: 'Your plan access has ended.', button: 'View Account'
+      line: 'The full amount will be credited to your account within 5–7 business days.',
+      grey: done.ended ? 'Your plan access has ended.' : 'This refund is for an earlier payment.', button: 'View Account'
     });
-    return { firm: rb.firm_code };
+    return { firm: of.firm };
   }
 
   /* ── Bad news about a subscription ── */
@@ -1513,12 +1605,16 @@ async function handleRazorpayEvent(env, ctx, type, event) {
   if (cur.status === 'refunded') return { firm: f, skipped: 'refunded' };     /* refunded is final */
   if (sub && cur.razorpay_subscription_id !== sub.id) return { firm: f, skipped: 'old_subscription' };
 
+  /* Written only if nothing changed since we looked. If a refund or a new payment came in
+     at the same moment, start again from what is true now. */
+  var same = { status: cur.status, razorpay_payment_id: cur.razorpay_payment_id, razorpay_subscription_id: cur.razorpay_subscription_id };
+  var again = function() { return handleRazorpayEvent(env, ctx, type, event); };
   if (isFail) {
     if (cur.status !== 'active') return { firm: f, skipped: 'not_active' };
     /* Events can arrive late: ignore a failure older than the last good payment */
     var lastPaid = await env.DB.prepare("SELECT created_at FROM billing_payments WHERE firm_code = ? AND applied = 1 ORDER BY created_at DESC LIMIT 1").bind(f).first();
     if (lastPaid && event.created_at && event.created_at * 1000 < new Date(lastPaid.created_at.replace(' ', 'T') + 'Z').getTime()) return { firm: f, skipped: 'older_than_last_payment' };
-    await upsertBilling(env, f, { status: 'past_due', past_due_since: new Date().toISOString() });
+    if (!await upsertBilling(env, f, { status: 'past_due', past_due_since: new Date().toISOString() }, same)) return again();
     await sendBillingNotice(env, ctx, f, {
       subject: 'Payment failed — update your payment method', heading: 'Your payment could not be processed.',
       line: 'Please update your payment method to keep getting leads and emails.', grey: 'Your features will pause in 3 days if payment is not updated.', button: 'Update Payment'
@@ -1526,9 +1622,9 @@ async function handleRazorpayEvent(env, ctx, type, event) {
   } else if (type === 'subscription.halted') {
     if (cur.status !== 'active' && cur.status !== 'past_due') return { firm: f, skipped: 'not_active' };
     /* Razorpay gave up retrying. isBillingActive still honours the 3 days and any paid time. */
-    await upsertBilling(env, f, { status: 'past_due', past_due_since: cur.past_due_since || new Date().toISOString() });
+    if (!await upsertBilling(env, f, { status: 'past_due', past_due_since: cur.past_due_since || new Date().toISOString() }, same)) return again();
   } else {
-    await upsertBilling(env, f, { status: 'cancelled', cancel_at_period_end: 1 });
+    if (!await upsertBilling(env, f, { status: 'cancelled', cancel_at_period_end: 1 }, same)) return again();
     var endDate = cur.current_period_end ? cur.current_period_end.slice(0, 10) : 'your period end';
     await sendBillingNotice(env, ctx, f, {
       subject: 'Your Scout plan has been cancelled', heading: 'Your plan has been cancelled.',
@@ -6855,6 +6951,21 @@ async function generateLeadMessages(env, leads, profile, businessContext, lang, 
   return leads;
 }
 
+/* Which leads may a message rewrite touch? Only ones the owner has not used or edited yet. */
+var UNTOUCHED_LEAD = "stage = 'found' AND source = 'places' AND deleted_at IS NULL AND json_extract(data, '$.messages.edited') IS NULL " +
+  "AND json_extract(data, '$.contactedAt') IS NULL AND json_extract(data, '$.repliedAt') IS NULL";
+
+/* Save a rewritten message. Writing it takes the AI a while, and the owner may use the lead
+   meanwhile: so only the messages are replaced, and only if the lead is still untouched and
+   its messages are the ones we started from. Returns true if saved. */
+async function saveRewrittenMessages(env, firmCode, lead) {
+  var res = await env.DB.prepare(
+    "UPDATE customers SET data = json_set(data, '$.messages', json(?)), updated_at = datetime('now'), synced_at = datetime('now') " +
+    "WHERE firm_code = ? AND id = ? AND " + UNTOUCHED_LEAD + " AND json_extract(data, '$.messages') IS ?"
+  ).bind(JSON.stringify(lead.messages), firmCode, lead._rowId, lead._oldMsgs == null ? null : lead._oldMsgs).run();
+  return res.meta.changes > 0;
+}
+
 /* ── Regenerate messages for uncontacted leads (stage=found) in batches of 5.
      Shared by POST /admin/leads/regen-messages and POST /scout/message-lang. */
 async function regenFoundMessages(env, firmCode, lang, ctx, opts) {
@@ -6867,7 +6978,7 @@ async function regenFoundMessages(env, firmCode, lang, ctx, opts) {
   if (!bc.ok) return { ok: false, error: 'budget_exceeded' };
 
   var rows = await env.DB.prepare(
-    "SELECT id, name, phone, data FROM customers WHERE firm_code = ? AND stage = 'found' AND source = 'places' AND deleted_at IS NULL LIMIT 40"
+    "SELECT id, name, phone, data, json_extract(data, '$.messages') as msgs FROM customers WHERE firm_code = ? AND " + UNTOUCHED_LEAD + " LIMIT 40"
   ).bind(firmCode).all();
   if (!rows.results || rows.results.length === 0) return { ok: true, count: 0, cost: 0 };
 
@@ -6881,7 +6992,7 @@ async function regenFoundMessages(env, firmCode, lang, ctx, opts) {
   /* Process in batches of 5 */
   var allLeads = rows.results.map(function(r) {
     var d; try { d = JSON.parse(r.data || '{}'); } catch(e) { d = {}; }
-    return { name: r.name, _groupName: d.group || '', _groupOffer: d.offer || '', fitReason: (d.fit_reason || '').replace(/^[a-z_]+:\s*/i, ''), _rowId: r.id, _data: d };
+    return { name: r.name, _groupName: d.group || '', _groupOffer: d.offer || '', fitReason: (d.fit_reason || '').replace(/^[a-z_]+:\s*/i, ''), _rowId: r.id, _oldMsgs: r.msgs, _data: d };
   });
 
   var _rfMyLink = await getFirmSetting(env, firmCode, 'myLink');
@@ -6902,11 +7013,8 @@ async function regenFoundMessages(env, firmCode, lang, ctx, opts) {
           var _rfGoUrl = await getOrCreateLeadLink(env, firmCode, lead._rowId, _rfMyLink.url);
           if (_rfGoUrl) lead.messages.first = lead.messages.first + '\n\n' + _rfIntro + '\n' + _rfGoUrl;
         }
-        lead._data.messages = lead.messages;
-        await env.DB.prepare(
-          "UPDATE customers SET data = ?, updated_at = datetime('now'), synced_at = datetime('now') WHERE firm_code = ? AND id = ?"
-        ).bind(JSON.stringify(lead._data), firmCode, lead._rowId).run();
-        updated++;
+        lead._saved = await saveRewrittenMessages(env, firmCode, lead);
+        if (lead._saved) updated++;
       }
     }
   }
@@ -6915,7 +7023,7 @@ async function regenFoundMessages(env, firmCode, lang, ctx, opts) {
   var cached = await env.G7_KV.get('scout:leads:' + firmCode + ':' + day, 'json');
   if (cached && Array.isArray(cached.leads)) {
     var msgMap = {};
-    allLeads.forEach(function(l) { if (l._rowId && l.messages) msgMap[l._rowId] = l.messages; });
+    allLeads.forEach(function(l) { if (l._saved) msgMap[l._rowId] = l.messages; });
     cached.leads.forEach(function(cl) { if (msgMap[cl.id]) cl.messages = msgMap[cl.id]; });
     await kvPut(env, 'scout:leads:' + firmCode + ':' + day, JSON.stringify(cached), { expirationTtl: 2 * 86400 });
   }
@@ -6943,7 +7051,7 @@ async function regenBatch5(env, firmCode, lang, nonceKey, myNonce) {
 
   /* Find leads whose messages.lang != target lang (or have no messages at all) */
   var rows = await env.DB.prepare(
-    "SELECT id, name, phone, data FROM customers WHERE firm_code = ? AND stage = 'found' AND source = 'places' AND deleted_at IS NULL AND (json_extract(data, '$.messages.lang') IS NULL OR json_extract(data, '$.messages.lang') != ? OR json_extract(data, '$.messages.first') IS NULL OR json_extract(data, '$.messages.first') = '') LIMIT 40"
+    "SELECT id, name, phone, data, json_extract(data, '$.messages') as msgs FROM customers WHERE firm_code = ? AND " + UNTOUCHED_LEAD + " AND (json_extract(data, '$.messages.lang') IS NULL OR json_extract(data, '$.messages.lang') != ? OR json_extract(data, '$.messages.first') IS NULL OR json_extract(data, '$.messages.first') = '') LIMIT 40"
   ).bind(firmCode, lang).all();
   if (!rows.results || rows.results.length === 0) return { ok: true, updated: 0, remaining: 0 };
 
@@ -6959,7 +7067,7 @@ async function regenBatch5(env, firmCode, lang, nonceKey, myNonce) {
 
   var allLeads = batch5.map(function(r) {
     var d; try { d = JSON.parse(r.data || '{}'); } catch(e) { d = {}; }
-    return { name: r.name, _groupName: d.group || '', _groupOffer: d.offer || '', fitReason: (d.fit_reason || '').replace(/^[a-z_]+:\s*/i, ''), _rowId: r.id, _data: d };
+    return { name: r.name, _groupName: d.group || '', _groupOffer: d.offer || '', fitReason: (d.fit_reason || '').replace(/^[a-z_]+:\s*/i, ''), _rowId: r.id, _oldMsgs: r.msgs, _data: d };
   });
 
   var withMsgs = await generateLeadMessages(env, allLeads, profile, context, lang, totalCost, city);
@@ -6969,7 +7077,7 @@ async function regenBatch5(env, firmCode, lang, nonceKey, myNonce) {
     var _rb5Ind = await resolveIndustryForFirm(env, firmCode);
     _rb5Intro = linkIntroLine(_rb5Ind, lang);
   }
-  var updated = 0;
+  var updated = 0, inUse = 0;     /* inUse: the owner got to the lead first, nothing left to do */
   for (var mi = 0; mi < withMsgs.length; mi++) {
     var lead = withMsgs[mi];
     if (lead.messages && lead._data) {
@@ -6977,11 +7085,8 @@ async function regenBatch5(env, firmCode, lang, nonceKey, myNonce) {
         var _rb5GoUrl = await getOrCreateLeadLink(env, firmCode, lead._rowId, _rb5MyLink.url);
         if (_rb5GoUrl) lead.messages.first = lead.messages.first + '\n\n' + _rb5Intro + '\n' + _rb5GoUrl;
       }
-      lead._data.messages = lead.messages;
-      await env.DB.prepare(
-        "UPDATE customers SET data = ?, updated_at = datetime('now'), synced_at = datetime('now') WHERE firm_code = ? AND id = ?"
-      ).bind(JSON.stringify(lead._data), firmCode, lead._rowId).run();
-      updated++;
+      lead._saved = await saveRewrittenMessages(env, firmCode, lead);
+      if (lead._saved) updated++; else inUse++;
     }
   }
 
@@ -6989,13 +7094,13 @@ async function regenBatch5(env, firmCode, lang, nonceKey, myNonce) {
   var cached = await env.G7_KV.get('scout:leads:' + firmCode + ':' + day, 'json');
   if (cached && Array.isArray(cached.leads)) {
     var msgMap = {};
-    allLeads.forEach(function(l) { if (l._rowId && l.messages) msgMap[l._rowId] = l.messages; });
+    allLeads.forEach(function(l) { if (l._saved) msgMap[l._rowId] = l.messages; });
     cached.leads.forEach(function(cl) { if (msgMap[cl.id]) cl.messages = msgMap[cl.id]; });
     await kvPut(env, 'scout:leads:' + firmCode + ':' + day, JSON.stringify(cached), { expirationTtl: 2 * 86400 });
   }
 
   await flushCost(env, day, firmCode, totalCost);
-  var remaining = total - updated;
+  var remaining = total - updated - inUse;
   return { ok: true, updated: updated, remaining: remaining > 0 ? remaining : 0, cost: totalCost.usd };
 }
 
@@ -14662,6 +14767,7 @@ export default {
           _laData.contactChannel = _laBody.channel || 'whatsapp';
           /* Update the message if user edited it */
           if (_laBody.message && _laData.messages) {
+            if (String(_laBody.message).trim() !== String(_laData.messages.first || '').trim()) _laData.messages.edited = true;
             _laData.messages.first = _laBody.message;
           }
           break;
@@ -14976,6 +15082,7 @@ export default {
 
       /* Load or create opaque code */
       var _rsProfile = await getLeadProfile(env, _rsSess.firmCode);
+      if (!_rsProfile) return jsonResponse({ error: 'no_profile', message: 'Run a business analysis first. Then you can set up regulars.' }, 400);
       var _rsBizName = (_rsProfile && cleanBusinessName(_rsProfile.ownName)) || _rsSess.firmCode;
 
       var _rsCodeKey = 'scout:regulars:code:' + _rsSess.firmCode;
@@ -16719,10 +16826,10 @@ export default {
       var _rjIp = request.headers.get('cf-connecting-ip') || 'unknown';
       var _rjDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
 
-      /* IP rate limit: 10 per day */
+      /* 200 joins a day from one internet address: everyone on a shop's Wi-Fi shares one */
       var _rjIpKey = 'regular:rl:ip:' + _rjIp + ':' + _rjDay;
       var _rjIpCount = parseInt(await env.G7_KV.get(_rjIpKey) || '0', 10);
-      if (_rjIpCount >= 10) return jsonResponse({ error: 'Too many requests. Please try again tomorrow.' }, 429);
+      if (_rjIpCount >= 200) return jsonResponse({ error: 'Too many requests. Please try again tomorrow.' }, 429);
 
       var _rjBody;
       try { _rjBody = await request.json(); } catch (e) { return jsonResponse({ error: 'bad_json' }, 400); }
@@ -16752,11 +16859,17 @@ export default {
       if (_rjPhone.length !== 10 || !/^[6-9]/.test(_rjPhone)) return jsonResponse({ error: 'Please enter a valid 10-digit Indian mobile number.' }, 400);
       if (!_rjConsent) return jsonResponse({ error: 'Consent is required.' }, 400);
 
+      /* 10 joins a day for one phone number */
+      var _rjPhoneKey = 'regular:rl:phone:' + _rjPhone + ':' + _rjDay;
+      var _rjPhoneCount = parseInt(await env.G7_KV.get(_rjPhoneKey) || '0', 10);
+      if (_rjPhoneCount >= 10) return jsonResponse({ error: 'This number was already used many times today. Please try again tomorrow.' }, 429);
+
       var _rjNow = new Date().toISOString();
       var _rjConsentText = 'I agree to receive offers from ' + (_rjData.businessName || 'this business') + ' on WhatsApp.';
 
       /* Increment rate limits */
       await kvPut(env, _rjIpKey, String(_rjIpCount + 1), { expirationTtl: 2 * 86400 });
+      await kvPut(env, _rjPhoneKey, String(_rjPhoneCount + 1), { expirationTtl: 2 * 86400 });
       await kvPut(env, _rjCodeKey, String(_rjCodeCount + 1), { expirationTtl: 2 * 86400 });
 
       /* Dedup by phone: check if this phone already exists for this firm */
@@ -17251,7 +17364,9 @@ export default {
         }
       }
 
-      await upsertBilling(env, _bcanSess.firmCode, { cancel_at_period_end: 1 });
+      if (!await upsertBilling(env, _bcanSess.firmCode, { cancel_at_period_end: 1 }, { razorpay_payment_id: _bcanBill.razorpay_payment_id })) {
+        return jsonResponse({ error: 'Your plan changed a moment ago. Please reload this page to see it.' }, 409);
+      }
       await logBillingEvent(env, 'cancel_' + Date.now(), 'user.cancel', _bcanSess.firmCode, { at: new Date().toISOString() });
       return jsonResponse({ ok: true, cancelAtPeriodEnd: true, currentPeriodEnd: _bcanBill.current_period_end });
     }
@@ -17264,7 +17379,7 @@ export default {
       var _brOk = await refundCheck(env, _brSess.firmCode, _brBill);
       if (_brOk.unsure) {
         await alertBillingProblem(env, ctx, 'refund_' + _brSess.firmCode, _brSess.firmCode, 'Firm ' + _brSess.firmCode + ' asked for a refund, but our records do not prove that this is its first payment. ' +
-          'Nothing was refunded. Please look up the firm\u2019s payments in the Razorpay Dashboard, refund it there if it is due, and write to the customer.');
+          'Nothing was refunded. Please look up the firm\u2019s payments in the Razorpay Dashboard, refund it there if it is due, and write to the customer. ' + CANCEL_TOO);
       }
       if (!_brOk.ok) return jsonResponse({ error: _brOk.error }, 400);
 
@@ -17272,31 +17387,26 @@ export default {
       if (!env.RAZORPAY_KEY_ID || !env.RAZORPAY_KEY_SECRET) {
         return jsonResponse({ error: 'Refunds are not available right now. Please contact support.' }, 503);
       }
-      var _brAuth = 'Basic ' + btoa(env.RAZORPAY_KEY_ID + ':' + env.RAZORPAY_KEY_SECRET);
-      var _brRefRes = await fetch('https://api.razorpay.com/v1/payments/' + _brBill.razorpay_payment_id + '/refund', {
-        method: 'POST',
-        headers: { 'Authorization': _brAuth, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ notes: { firm_code: _brSess.firmCode, reason: 'User requested refund within 7 days' } })
-      });
-      /* Only mark refunded if Razorpay returns HTTP 2xx with a rfnd_ ID */
-      if (!_brRefRes.ok) {
-        var _brErrBody; try { _brErrBody = await _brRefRes.json(); } catch { _brErrBody = {}; }
-        return jsonResponse({ error: (_brErrBody.error && _brErrBody.error.description) || 'Razorpay refund failed (HTTP ' + _brRefRes.status + ')' }, 502);
-      }
-      var _brRefBody = await _brRefRes.json();
-      var _brRefId = _brRefBody.id || '';
+      var _brPay = _brBill.razorpay_payment_id, _brSub = _brBill.razorpay_subscription_id;
+      var _brRes = await razorpayApi(env, 'POST', 'payments/' + _brPay + '/refund', { notes: { firm_code: _brSess.firmCode, reason: 'User requested refund within 7 days' } });
+      var _brRefId = String((_brRes.ok && _brRes.body.id) || '');
       if (!_brRefId.startsWith('rfnd_')) {
-        return jsonResponse({ error: 'Unexpected Razorpay response — no refund ID' }, 502);
+        /* No clear yes: the refund may still have been made, so ask before saying it failed */
+        _brRefId = '';
+        var _brLook = await paymentRefunded(env, _brPay);
+        if (!_brLook.refunded) {
+          var _brRefused = _brRes.status >= 400 && _brRes.status < 500;
+          if (_brRefused && !_brLook.unknown) return jsonResponse({ error: (_brRes.body.error && _brRes.body.error.description) || 'Razorpay refund failed (HTTP ' + _brRes.status + ')' }, 502);
+          await enqueueBillingJob(env, ctx, { type: 'settle_refund', firmCode: _brSess.firmCode, paymentId: _brPay, subscriptionId: _brSub }, 120);
+          return jsonResponse({ error: 'Our payment provider did not answer, so we don\u2019t know yet if your refund went through. We are checking. Please open this page again in 5 minutes: if it still offers a refund, press it again. You will not be refunded twice.' }, 502);
+        }
       }
 
-      var _brNow = new Date().toISOString();
-      await upsertBilling(env, _brSess.firmCode, { status: 'refunded', refunded_at: _brNow, razorpay_refund_id: _brRefId, razorpay_payment_id: _brBill.razorpay_payment_id });
-      /* Stop the monthly subscription. The queue keeps trying if Razorpay is down. */
-      if (_brBill.razorpay_subscription_id) {
-        await enqueueBillingJob(env, ctx, { type: 'cancel_subscription', firmCode: _brSess.firmCode, subscriptionId: _brBill.razorpay_subscription_id });
-      }
+      /* Ends the plan and stops the monthly subscription. If a new plan was paid for in the
+         meantime, that one stays on. The queue keeps trying if Razorpay is down. */
+      var _brDone = await settleRefund(env, ctx, _brSess.firmCode, _brPay, _brRefId, _brSub);
       await logBillingEvent(env, 'refund_' + Date.now(), 'user.refund', _brSess.firmCode, { refundId: _brRefId });
-      return jsonResponse({ ok: true, status: 'refunded', refundId: _brRefId });
+      return jsonResponse({ ok: true, status: 'refunded', refundId: _brRefId, planKept: !_brDone.ended });
     }
 
     // ── GET /billing/status — current billing status ──
@@ -18366,7 +18476,7 @@ export default {
         console.log(JSON.stringify({ queue_job: job.type, firm: job.firmCode, day: job.day, slot: job.slot, attempt: msg.attempts + 1 }));
 
         /* Billing jobs: an old subscription must be cancelled even if the firm is no longer active */
-        if (job.type === 'opus_upgrade' || job.type === 'cancel_subscription') {
+        if (job.type === 'opus_upgrade' || job.type === 'cancel_subscription' || job.type === 'settle_refund') {
           await runBillingJob(env, job);
           msg.ack();
           continue;
