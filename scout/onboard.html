@@ -1401,7 +1401,9 @@ async function handleSubmit() {
 
     await saveScoutStateToServer();
 
-    /* Save email preferences — never block or fail the analysis */
+    /* Save email preferences — never fails the analysis. Both saves change the same
+       account record, so they go one after the other: at the same moment, one
+       wiped out the other. Waits for both before leaving the page. */
     try {
       var _authH = { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + sessionToken };
       var _newsPrefs = [];
@@ -1409,14 +1411,12 @@ async function handleSubmit() {
         var cb = document.getElementById(id);
         if (cb && cb.checked) _newsPrefs.push(cb.value);
       });
-      fetch(SCOUT_WORKER + '/scout/news-prefs', { method: 'POST', headers: _authH,
-        body: JSON.stringify({ prefs: _newsPrefs }) }).catch(function(){});
       var _emailBody = { actions: !!document.getElementById('emailActions').checked,
                          news: !!document.getElementById('emailNews').checked };
       var _briefAddr = (document.getElementById('briefEmailAddr').value || '').trim();
       if (_briefAddr) _emailBody.email = _briefAddr;
-      fetch(SCOUT_WORKER + '/scout/brief-email', { method: 'POST', headers: _authH,
-        body: JSON.stringify(_emailBody) }).catch(function(){});
+      await savePref('/scout/news-prefs', { prefs: _newsPrefs }, _authH);
+      await savePref('/scout/brief-email', _emailBody, _authH);
     } catch (e) {}
 
     /* For free users: kick off the free lead preview in the background
@@ -1443,6 +1443,19 @@ async function handleSubmit() {
     } else {
       alert('Scout encountered an error: ' + (err.message || 'Please try again.'));
     }
+  }
+}
+
+/* Save one choice: a second try if the first fails, 10 seconds at most each. */
+async function savePref(path, body, headers) {
+  for (var i = 0; i < 2; i++) {
+    var stop = new AbortController();
+    var timer = setTimeout(function() { stop.abort(); }, 10000);
+    try {
+      var r = await fetch(SCOUT_WORKER + path, { method: 'POST', headers: headers, body: JSON.stringify(body), signal: stop.signal });
+      if (r.ok || (r.status >= 400 && r.status < 500)) return;
+    } catch (e) {}
+    finally { clearTimeout(timer); }
   }
 }
 

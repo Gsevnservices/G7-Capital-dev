@@ -41,6 +41,8 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
 .page-header{margin-top:80px;padding:56px 64px 40px;border-bottom:1px solid var(--border2)}
 .eyebrow{font-size:9px;letter-spacing:.25em;text-transform:uppercase;color:var(--amber);margin-bottom:16px}
 .page-heading{font-family:'Cormorant Garamond',serif;font-size:clamp(28px,4vw,42px);font-weight:300;line-height:1.2;color:var(--white);margin-bottom:12px}
+.page-trade{font-size:13px;line-height:1.9;color:var(--grey1);margin-top:6px}
+.page-trade a{color:var(--amber);text-decoration:none;display:inline-block;padding:8px 4px}
 .page-subheading{font-size:13px;line-height:1.9;color:var(--grey1);max-width:520px}
 @media(max-width:768px){.page-header{padding:40px 24px 32px}}
 
@@ -80,6 +82,7 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
   <div class="eyebrow">Scout</div>
   <h1 class="page-heading">Today's News</h1>
   <p class="page-subheading" id="newsSubheading">What happened today that matters for your business.</p>
+  <p class="page-trade" id="newsTrade" hidden></p>
 </div>
 
 <div class="news-wrap" id="newsWrap">
@@ -122,6 +125,7 @@ window.addEventListener('DOMContentLoaded', async function() {
   migrateUnscopedScoutKeys();
   await loadScoutStateFromServer();
 
+  showNewsTrade(token);
   var wrap = document.getElementById('newsWrap');
   var news = await scoutNewsLoad();
   /* Update subtitle with generation time. */
@@ -195,6 +199,20 @@ window.addEventListener('DOMContentLoaded', async function() {
     if (target) target.scrollIntoView({ behavior: 'smooth', block: 'center' });
   }
 });
+
+/* "News for: Cloud kitchens · Change" — asked fresh, so a change in Settings shows at once */
+async function showNewsTrade(token) {
+  try {
+    var r = await fetch(SCOUT_WORKER + '/scout/news-prefs', { headers: { 'Authorization': 'Bearer ' + token } });
+    if (!r.ok) return;
+    var j = await r.json();
+    if (!j.trade) return;
+    var el = document.getElementById('newsTrade');
+    el.innerHTML = 'News for: ' + escHtml(j.trade.label) + (j.tradeFromTomorrow ? ' (from tomorrow)' : '') +
+      ' \u00b7 <a href="settings.html#news">Change</a>';
+    el.hidden = false;
+  } catch (e) {}
+}
 
 function handleLogout() { scoutSignOut(); } /* in scout.js: also ends the session on the server */
 

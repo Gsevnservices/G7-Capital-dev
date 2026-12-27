@@ -148,7 +148,7 @@ const BLOCKED_SEARCH_DOMAINS = [
 ];
 
 /* ── INDUSTRIES ──
-   11 industry verticals. Each firm maps to one via resolveIndustry().
+   11 industry verticals. Each firm maps to one via its trade (NEWS_TRADES).
    Industry news is fetched from Google News RSS once per day per industry
    and shared across all firms in that industry.
    feeds = array of Google News search queries (4–6 per industry). */
@@ -294,6 +294,7 @@ const FEED_CATS = {
 };
 
 /* Map a business type string (from onboard.html BT_BUCKET) to an INDUSTRIES key.
+   Only isB2CFirm uses this now; the news trade comes from NEWS_TRADES below.
    1. Exact match on types array.
    2. Keyword match on type text + optional sells context.
    Returns null when no match (caller should fall back to 'services_trade'). */
@@ -327,37 +328,154 @@ function resolveIndustry(businessType, sells) {
   return null;
 }
 
-/* Resolve industry for a firm from its scout state.
-   Cached in its own KV key scout:industry:{FIRM} (no TTL) so it's computed once.
-   Uses loadScoutState + st.pick() like the rest of the worker. */
-async function resolveIndustryForFirm(env, firmCode) {
-  /* Check dedicated KV key first.
-     Skip cache if the value is the default fallback 'services_trade' —
-     it may have been set before the analysis ran and filled businessType. */
-  var cached = await env.G7_KV.get('scout:industry:' + firmCode);
-  if (cached && INDUSTRIES[cached] && cached !== 'services_trade') return cached;
-  /* Resolve from businessType / businessTypeInput / sells. */
-  var st = await loadScoutState(env, firmCode);
-  if (!st) return 'services_trade';
-  var pend = st.pick('scout_pending_result') || {};
-  var bt = (pend.businessData && pend.businessData.businessType) || '';
-  var bti = (pend.businessData && pend.businessData.businessTypeInput) || '';
-  var sells = '';
-  /* Extract SELLS: line from context if available. */
-  var ctx = await getMarketContext(env, firmCode);
-  if (ctx && ctx.context) {
-    var sellsLine = String(ctx.context).split('\n').filter(function(l){ return l.indexOf('SELLS:') === 0; })[0];
-    if (sellsLine) sells = sellsLine.replace('SELLS:', '').trim();
+/* ── YOUR TRADE FOR NEWS ──
+   What the News page calls the firm's trade ("News for: Cloud kitchens") and
+   which of the news lists in INDUSTRIES it reads.
+   Each row: key: [name shown, INDUSTRIES key, exact types, words].
+   Exact types are Google listing types, the full setup's business types and the
+   quick setup's answers. Words are tried from top to bottom, so the narrow
+   trades come first. Whole words only: "spa" must not match "spare parts". */
+var NEWS_TRADES = {
+  pets:        ['Pet shops & vets', 'retail', ['pet_store', 'veterinary_care', 'pet_care', 'pet_boarding_service'], /\bpets?\b|veterinar/i],
+  tiffin:      ['Tiffin services', 'food_service', [], /\btiffins?\b|\bdabba/i],
+  cloud_kitchen: ['Cloud kitchens', 'food_service', ['Cloud Kitchen', 'meal_delivery'], /cloud kitchen/i],
+  catering:    ['Caterers', 'food_service', ['Catering Business', 'catering_service'], /\bcater(ing|ers?)\b/i],
+  interior:    ['Interior designers & architects', 'interior_design', ['Interior Designer / Architect', 'interior_designer', 'architect'], /\binteriors?\b|\barchitects?\b|modular kitchen/i],
+  mithai:      ['Sweet shops', 'retail', ['Sweet Shop / Mithai Store', 'confectionery', 'candy_store', 'dessert_shop'], /\bmithai\b|sweet shop|\bsweets\b|namkeen/i],
+  bakery:      ['Bakeries & cake shops', 'food_service', ['bakery', 'cake_shop', 'pastry_shop'], /\bbaker(y|ies)\b|\bcakes?\b/i],
+  hotel:       ['Hotels & guest houses', 'food_service', ['hotel', 'lodging', 'guest_house', 'resort_hotel', 'motel', 'hostel', 'bed_and_breakfast', 'inn', 'extended_stay_hotel', 'private_guest_room', 'farmstay'], /\bhotels?\b|guest ?house|home ?stay|\bresorts?\b/i],
+  cafe:        ['Cafes', 'food_service', ['cafe', 'coffee_shop', 'tea_house', 'juice_shop', 'ice_cream_shop'], /\bcaf(e|\u00e9)s?\b|\bcoffee shop|ice ?cream|juice (shop|bar)/i],
+  restaurant:  ['Restaurants', 'food_service', ['Restaurant / Dhaba / Cafe', 'restaurant', 'meal_takeaway', 'food_court', 'bar', 'pub', 'diner', 'cafeteria'], /\brestaurants?\b|\bdhaba|\bthalis?\b|\bbiryani\b|\bmeals?\b|fast food|food truck/i],
+  yoga:        ['Yoga & pilates studios', 'health_wellness', ['yoga_studio'], /\byoga\b|\bpilates\b/i],
+  gym:         ['Gyms & fitness centres', 'health_wellness', ['Gym / Fitness Centre', 'gym', 'fitness_center', 'sports_club', 'sports_activity_location', 'sports_complex'], /\bgyms?\b|\bfitness\b|\bzumba\b|\bcrossfit\b/i],
+  ayurveda:    ['Ayurveda & wellness centres', 'health_wellness', ['Ayurvedic Clinic / Wellness Centre', 'wellness_center'], /ayurved|homeopath|naturopath|\bwellness\b/i],
+  salon:       ['Salons, spas & beauty parlours', 'health_wellness', ['Salon / Spa / Beauty Parlour', 'salon', 'beauty_salon', 'hair_salon', 'hair_care', 'barber_shop', 'nail_salon', 'spa', 'massage', 'beautician', 'makeup_artist'], /\bsalons?\b|\bspas?\b|\bbeauty\b|\bhair ?cuts?\b|\bmake-?up\b|\bbarbers?\b|\bmassage\b/i],
+  dentist:     ['Dentists', 'health_wellness', ['dentist', 'dental_clinic'], /\bdent(al|ists?)\b/i],
+  physio:      ['Physiotherapists', 'health_wellness', ['physiotherapist', 'chiropractor'], /physio/i],
+  hospital:    ['Hospitals', 'health_wellness', ['hospital', 'general_hospital'], /\bhospitals?\b|nursing home/i],
+  lab:         ['Diagnostic labs', 'health_wellness', ['Diagnostic Lab / Pathology', 'medical_lab'], /\bdiagnostics?\b|patholog/i],
+  clinic:      ['Doctors & clinics', 'health_wellness', ['Medical Clinic / Doctor', 'clinic', 'doctor', 'medical_clinic', 'medical_center', 'skin_care_clinic'], /\bclinics?\b|\bdoctors?\b/i],
+  driving:     ['Driving schools', 'education', ['Driving School', 'driving_school'], /driving (school|class|lesson)/i],
+  preschool:   ['Preschools & day care', 'education', ['preschool', 'child_care_agency', 'kindergarten'], /\bpre-? ?school|play ?school|kindergarten|\bday ?care\b|\bcreche\b/i],
+  coaching:    ['Coaching centres & tuition', 'education', ['Coaching Centre / Tuition'], /\bcoaching\b|\btuitions?\b|\btutors?\b|\bclass(es)?\b/i],
+  training:    ['Training companies', 'education', ['Training / Corporate Learning'], /\btraining\b/i],
+  school:      ['Schools & colleges', 'education', ['school', 'primary_school', 'secondary_school', 'university', 'educational_institution'], /\bschools?\b|\bcolleges?\b/i],
+  marketing:   ['Marketing agencies', 'digital_agency', ['Digital Marketing Agency', 'marketing_consultant', 'advertising_agency'], /\bmarketing\b|social media|\binstagram\b|\bads\b|\bseo\b|\badvertis|\bbranding\b/i],
+  software:    ['IT & software companies', 'tech', ['IT Services / Software Company', 'SaaS / Software Product'], /\bsoftware\b|\bsaas\b|\bIT (services|company|support|solutions)\b|\bapp development\b|\bwebsites?\b|web (design|develop)/i],
+  accountant:  ['Accountants & tax advisers', 'professional', ['CA / Accounting Firm', 'accounting', 'tax_consultant'], /\baccount(ants?|ing)\b|\baudits?\b|\bGST\b|\btax\b|\bchartered\b|\bbook-?keeping\b|\bca (firm|office|services)\b|\bITR\b/i],
+  lawyer:      ['Lawyers', 'professional', ['Legal Firm / Lawyer', 'lawyer'], /\blawyers?\b|\blegal\b|\badvocates?\b|court cases?|\blaw firm/i],
+  recruitment: ['Recruitment firms', 'professional', ['Recruitment / Staffing Firm', 'employment_agency'], /\brecruit|\bstaffing\b|placement agency/i],
+  finance:     ['Finance & insurance', 'professional', ['insurance_agency', 'bank'], /\binsurance\b|\bloans?\b|mutual funds?|financial/i],
+  property:    ['Property dealers', 'real_estate', ['Real Estate / Property Broker', 'real_estate_agency'], /real estate|\bproperty\b|\bproperties\b|\bplots\b|\bflats\b/i],
+  builder:     ['Builders & contractors', 'real_estate', ['roofing_contractor', 'construction_company'], /\bbuilders?\b|\bconstruction\b|\bcontractors?\b/i],
+  spares:      ['Auto spare parts', 'auto_repair', ['auto_parts_store', 'tire_shop'], /\bspare parts?\b|\bauto parts?\b|\btyres?\b/i],
+  dealer:      ['Car & bike dealers', 'auto_repair', ['car_dealer', 'motorcycle_dealer', 'truck_dealer'], /(car|bike|scooter|vehicle)s? (dealer|showroom)|used cars?/i],
+  garage:      ['Garages & workshops', 'auto_repair', ['Automobile Workshop / Garage', 'car_repair', 'car_wash', 'gas_station', 'electric_vehicle_charging_station'], /\bgarages?\b|\bautomobiles?\b|(car|bike|vehicle)s? (repair|servic|wash)/i],
+  mobile:      ['Mobile shops & repair', 'retail', ['Mobile / Electronics Repair', 'cell_phone_store'], /\bmobiles?\b (shop|store|repair|phone)|\b(smart|cell )?phones?\b/i],
+  courier:     ['Courier & transport', 'services_trade', ['Courier / Logistics', 'courier_service', 'moving_company', 'shipping_service'], /\bcouriers?\b|\blogistics\b|\btransport|packers|\bcargo\b/i],
+  printing:    ['Printing & packaging', 'services_trade', ['Printing / Packaging', 'print_shop'], /\bprint(ing|ers?)\b|\bpackaging\b/i],
+  events:      ['Events & weddings', 'services_trade', ['Event Management', 'event_venue', 'wedding_venue', 'banquet_hall', 'event_planner'], /\bevents?\b|\bweddings?\b|\bbanquet/i],
+  photo:       ['Photographers', 'services_trade', ['Photography / Videography', 'photographer', 'photography_studio'], /photograph|videograph/i],
+  travel:      ['Travel & tours', 'services_trade', ['Travel Agency / Tour Operator', 'travel_agency', 'tour_agency', 'car_rental', 'taxi_service'], /\btravels?\b|\btours?\b|\btaxis?\b/i],
+  security:    ['Security & manpower', 'services_trade', ['Security Agency / Manpower Supply'], /security (agency|guards?|services?)|\bmanpower\b/i],
+  tailor:      ['Tailors', 'services_trade', ['Tailoring / Garment Stitching', 'tailor'], /\btailor|\bstitching\b/i],
+  puja:        ['Priests & puja services', 'services_trade', ['hindu_temple', 'astrologer', 'psychic', 'place_of_worship'], /\bpandits?\b|\bpuja\b|\bpooja\b|\bpriests?\b|astrolog/i],
+  home:        ['Home services & repairs', 'services_trade', ['plumber', 'electrician', 'painter', 'locksmith', 'laundry'], /\bplumb|\belectricians?\b|\bcarpent|\bpest control\b|\bclean(ing|ers?)\b|\blaundry\b|\brepairs?\b/i],
+  grocery:     ['Grocery & kirana shops', 'retail', ['Grocery / Supermart', 'grocery_store', 'supermarket', 'convenience_store', 'food_store', 'butcher_shop'], /\bgrocer|\bkirana\b|\bsupermar(t|ket)/i],
+  pharmacy:    ['Pharmacies & medical stores', 'retail', ['Pharmacy / Medical Store', 'pharmacy', 'drugstore'], /\bpharmac|medical store|\bchemists?\b|\bmedicines?\b/i],
+  clothing:    ['Clothing shops', 'retail', ['Clothing / Apparel Store', 'clothing_store', 'shoe_store'], /\bcloth(es|ing)\b|\bapparel\b|\bsarees?\b|\bboutiques?\b|\bgarments?\b|\bfashion\b/i],
+  jewellery:   ['Jewellers', 'retail', ['Jewellery Store', 'jewelry_store'], /\bjewel/i],
+  furniture:   ['Furniture & home decor', 'retail', ['Furniture / Home Decor', 'furniture_store', 'home_goods_store'], /\bfurniture\b|home d(e|\u00e9)cor/i],
+  electronics: ['Electronics & appliances', 'retail', ['Electronics / Appliance Store', 'electronics_store'], /\belectronics?\b|\bappliances?\b/i],
+  hardware:    ['Hardware & building materials', 'retail', ['Hardware / Building Materials', 'hardware_store', 'building_materials_store', 'home_improvement_store'], /\bhardware\b|building materials?|\bsanitary ?ware\b|\bcement\b/i],
+  stationery:  ['Stationery, books & gifts', 'retail', ['Stationery / Gift Shop', 'book_store', 'gift_shop'], /\bstationery\b|\bgift shop|\bbook ?(shop|store)/i],
+  wholesale:   ['Wholesalers & distributors', 'retail', ['Wholesale / Distribution', 'wholesaler', 'warehouse_store'], /\bwholesale|\bdistribut/i],
+  online:      ['Online brands', 'retail', ['D2C Brand / Online Store'], /\bd2c\b|online store|\be-?commerce\b/i],
+  maker:       ['Manufacturers', 'services_trade', ['manufacturer'], /\bmanufactur|\bfactory\b/i],
+  consultant:  ['Consultants & business services', 'professional', ['Consulting / Advisory Firm', 'B2B Services', 'consultant'], /\bconsult(ants?|ing|ancy)\b|\badvisory\b/i],
+  shop:        ['Shops & retail', 'retail', ['department_store', 'shopping_mall', 'market'], /\bshops?\b|\bstores?\b|\bretail|\btraders?\b|\bshowroom/i],
+  general:     ['Small business (general)', 'services_trade', [], null]
+};
+/* Types that say little on their own ("store", "agency"). Used only when neither
+   the other signals nor what the firm sells say more. */
+var _VAGUE_TRADES = { store: 'shop', food: 'restaurant', health: 'clinic', finance: 'finance', agency: 'consultant', repair: 'home', general_contractor: 'builder' };
+var _NO_TRADE = /^(other( local business)?|local business|establishment|point_of_interest|service|corporate_office|premise)$/i;
+
+/* One business type, or several with commas between them, to a NEWS_TRADES key.
+   Returns { key, vague }: vague is only a last resort. */
+function matchNewsTrade(types) {
+  var parts = String(types || '').split(',').map(function(t) { return t.trim(); }).filter(Boolean);
+  var vague = '';
+  for (var i = 0; i < parts.length; i++) {
+    var t = parts[i];
+    if (_NO_TRADE.test(t)) continue;
+    if (_VAGUE_TRADES[t.toLowerCase()]) { vague = vague || _VAGUE_TRADES[t.toLowerCase()]; continue; }
+    for (var k in NEWS_TRADES) { if (NEWS_TRADES[k][2].indexOf(t) !== -1) return { key: k, vague: '' }; }
+    var byWord = tradeByWords(t.replace(/_/g, ' '));
+    if (byWord) return { key: byWord, vague: '' };
   }
-  var resolved = resolveIndustry(bt, sells) || resolveIndustry(bti, sells) || 'services_trade';
-  console.log(JSON.stringify({ resolveIndustry: firmCode, type: bt || bti, sells: sells.slice(0, 80), key: resolved }));
-  /* Persist in own KV key — skip write if value hasn't changed. */
-  try {
-    var _indKey = 'scout:industry:' + firmCode;
-    var _indOld = await env.G7_KV.get(_indKey);
-    if (_indOld !== resolved) await kvPut(env, _indKey, resolved);
-  } catch (e) {}
-  return resolved;
+  return { key: '', vague: vague };
+}
+function tradeByWords(text) {
+  for (var k in NEWS_TRADES) { if (NEWS_TRADES[k][3] && NEWS_TRADES[k][3].test(text)) return k; }
+  return '';
+}
+
+/* The firm's trade, worked out from its strongest signal:
+   1. its own Google listing  2. the business type in its full analysis
+   3. its quick-setup answer  4. what it sells  5. the analysis' own types. */
+async function autoNewsTrade(env, firmCode) {
+  var st = await loadScoutState(env, firmCode);
+  var bd = (st && (st.pick('scout_pending_result') || {}).businessData) || {};
+  var profile = null;
+  try { profile = await getLeadProfile(env, firmCode); } catch (e) {}
+  var sells = String(bd.whatYouSell || '');
+  if (!sells) {
+    var ctx = await getMarketContext(env, firmCode);
+    var line = String((ctx && ctx.context) || '').split('\n').filter(function(l) { return l.indexOf('SELLS:') === 0; })[0];
+    if (line) sells = line.slice(6).trim();
+  }
+  /* A quick setup done from a Google listing keeps the listing's types as the answer */
+  var signals = [(profile && profile.ownPrimaryType) || '', bd.businessType || '', bd.businessTypeInput || ''];
+  var vague = '';
+  for (var i = 0; i < signals.length; i++) {
+    var m = matchNewsTrade(signals[i]);
+    if (m.key) return m.key;
+    vague = vague || m.vague;
+  }
+  /* "Software for shops" is software: leave out who it is for */
+  var bySells = tradeByWords(sells.replace(/\b(for|to)\b[^,.;]*/gi, ' '));
+  if (bySells) return bySells;
+  if (vague) return vague;
+  return matchNewsTrade(((profile && profile.ownTypes) || []).join(',')).key || 'general';
+}
+
+/* The trade the news is for: the owner's own choice in Settings, else worked out. */
+async function newsTradeFor(env, firmCode) {
+  var picked = await getFirmSetting(env, firmCode, 'newsTrade');
+  var chosen = !!(picked && NEWS_TRADES[picked.key]);
+  var key = chosen ? picked.key : await autoNewsTrade(env, firmCode);
+  return { key: key, label: NEWS_TRADES[key][0], industry: NEWS_TRADES[key][1], chosen: chosen };
+}
+
+/* Which news list (INDUSTRIES key) a firm reads. Worked out fresh each time, so
+   a new Google listing or a new choice in Settings counts from the next news. */
+async function resolveIndustryForFirm(env, firmCode) {
+  return (await newsTradeFor(env, firmCode)).industry;
+}
+
+/* Today's news was already picked for another trade */
+async function tradeFromTomorrow(env, firmCode, key) {
+  var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+  var pick = await env.G7_KV.get('news:firm:' + firmCode + ':' + day, 'json');
+  return !!pick && pick.tradeKey !== key;
+}
+
+/* The trade behind "Our menu:" in messages. Not the owner's news choice (they may
+   just like other news), and a hotel sends people to its page, not a menu. */
+async function linkTradeForFirm(env, firmCode) {
+  var key = await autoNewsTrade(env, firmCode);
+  return key === 'hotel' ? '' : NEWS_TRADES[key][1];
 }
 
 /* Normalise a city string that may contain neighbourhood/state parts.
@@ -2285,7 +2403,7 @@ async function myLinkAdder(env, firmCode, lang) {
   var ml = null;
   try { ml = await getFirmSetting(env, firmCode, 'myLink'); } catch (e) {}
   if (!ml || !ml.on || !ml.url) return async function() {};
-  var intro = linkIntroLine(await resolveIndustryForFirm(env, firmCode), lang);
+  var intro = linkIntroLine(await linkTradeForFirm(env, firmCode), lang);
   return async function(leadId, messages) {
     if (!messages || !messages.first || messages.first.indexOf('/go/') !== -1) return;
     var go = await getOrCreateLeadLink(env, firmCode, leadId, ml.url);
@@ -4297,7 +4415,7 @@ function renderNewsBody(news) {
 
   /* ── SECTIONS ──
      Industry sections render with For you + Do this.
-     Other sections render as "Also worth knowing" style (whatHappened + For you). */
+     Other sections render as "Also worth knowing" style (the same lines, own heading). */
   sections.forEach(function(sec) {
     var items = (sec.items && sec.items.length) ? sec.items : [];
     if (!items.length) return;
@@ -4320,6 +4438,7 @@ function renderNewsBody(news) {
           if (why && why !== noEffect) {
             h += '<div style="margin-top:4px"><span style="color:#B8862B;font-size:11px;letter-spacing:.12em;text-transform:uppercase;margin-right:6px">For you</span>' + escEmail(why) + '</div>';
           }
+          if (it.whatToDo) h += '<div style="margin-top:4px"><span style="color:#B8862B;font-size:11px;letter-spacing:.12em;text-transform:uppercase;margin-right:6px">Do this</span>' + escEmail(it.whatToDo) + '</div>';
         }
         if (url) h += '<div style="margin-top:4px"><a href="' + escEmail(url) + '" style="font-size:12px;color:#888">' + escEmail(it.sourceTitle || 'Source') + '</a></div>';
         htmlParts.push(emailRow(h));
@@ -4328,6 +4447,7 @@ function renderNewsBody(news) {
           if (it.whatHappened) t += '\n  ' + it.whatHappened;
           var twhy = (it.why || it.whyItMatters || '').trim();
           if (twhy && twhy !== noEffect) t += '\n  For you: ' + twhy;
+          if (it.whatToDo) t += '\n  Do this: ' + it.whatToDo;
         }
         if (it.sourceUrl) t += '\n  Source: ' + it.sourceUrl;
         textParts.push(t);
@@ -4368,6 +4488,13 @@ async function sendNewsEmail(env, firmCode, day, opts) {
   /* Guard: deleted/inactive firm */
   var _neActive = await _isFirmActiveForEmail(env, firmCode);
   if (!_neActive) return { status: 'firm_inactive', resendId: null };
+
+  /* Guard: same morning window as the leads email, so never "Good morning" at 22:00.
+     A firm that pays in the evening gets its first news email the next morning. */
+  if (!dryRun) {
+    var _neMe = await getFirmSetting(env, firmCode, 'morningEmail');
+    if (!_morningOpen(_neMe && _neMe.time)) return { status: 'outside_morning_window', resendId: null };
+  }
 
   /* Build news from cache (cacheOnly — never generate from the email path). */
   var saved = await getMarketContext(env, firmCode);
@@ -4625,7 +4752,7 @@ async function runGroupSearch(env, firmCode, groupName, cost) {
   /* Append tracked links if myLink is on */
   var _nlMyLink = await getFirmSetting(env, firmCode, 'myLink');
   if (_nlMyLink && _nlMyLink.on && _nlMyLink.url && env.DB) {
-    var _nlInd = await resolveIndustryForFirm(env, firmCode);
+    var _nlInd = await linkTradeForFirm(env, firmCode);
     var _nlUser = await env.G7_KV.get('auth:users:' + firmCode, 'json');
     var _nlLang = (_nlUser && _nlUser.messageLanguage) || 'English';
     var _nlIntro = linkIntroLine(_nlInd, _nlLang);
@@ -6998,7 +7125,7 @@ async function regenFoundMessages(env, firmCode, lang, ctx, opts) {
   var _rfMyLink = await getFirmSetting(env, firmCode, 'myLink');
   var _rfIntro = '';
   if (_rfMyLink && _rfMyLink.on && _rfMyLink.url) {
-    var _rfInd = await resolveIndustryForFirm(env, firmCode);
+    var _rfInd = await linkTradeForFirm(env, firmCode);
     _rfIntro = linkIntroLine(_rfInd, lang);
   }
   for (var bi = 0; bi < allLeads.length; bi += 5) {
@@ -7074,7 +7201,7 @@ async function regenBatch5(env, firmCode, lang, nonceKey, myNonce) {
   var _rb5MyLink = await getFirmSetting(env, firmCode, 'myLink');
   var _rb5Intro = '';
   if (_rb5MyLink && _rb5MyLink.on && _rb5MyLink.url) {
-    var _rb5Ind = await resolveIndustryForFirm(env, firmCode);
+    var _rb5Ind = await linkTradeForFirm(env, firmCode);
     _rb5Intro = linkIntroLine(_rb5Ind, lang);
   }
   var updated = 0, inUse = 0;     /* inUse: the owner got to the lead first, nothing left to do */
@@ -9984,7 +10111,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
   /* Append tracked links to first_message when myLink is on */
   var _mlSetting = await getFirmSetting(env, firmCode, 'myLink');
   if (_mlSetting && _mlSetting.on && _mlSetting.url) {
-    var _mlInd = await resolveIndustryForFirm(env, firmCode);
+    var _mlInd = await linkTradeForFirm(env, firmCode);
     var _mlUser = await env.G7_KV.get('auth:users:' + firmCode, 'json');
     var _mlLang = (_mlUser && _mlUser.messageLanguage) || 'English';
     var _mlIntro = linkIntroLine(_mlInd, _mlLang);
@@ -10595,7 +10722,7 @@ var _civicRe = /\b(water supply|water cut|traffic|power cut|load.?shedding|crime
 /* ── NEWS PICKER ──
    One Haiku call per firm: receives numbered candidate titles + context,
    returns indexes + For you / Do this for each picked item. */
-async function pickNewsForFirm(env, firmCode, day, context, industryCandidates, categoryCandidates, cost) {
+async function pickNewsForFirm(env, firmCode, day, context, industryCandidates, categoryCandidates, cost, trade) {
   var cacheKey = 'news:firm:' + firmCode + ':' + day;
   var cached = await env.G7_KV.get(cacheKey, 'json');
   if (cached) return cached;
@@ -10654,6 +10781,7 @@ async function pickNewsForFirm(env, firmCode, day, context, industryCandidates, 
       model: 'claude-haiku-5-5', max_tokens: 2000, thinking: { type: 'disabled' },
       system: system,
       messages: [{ role: 'user', content: 'BUSINESS:\n' + String(context).slice(0, 2500) +
+        (trade && trade.chosen ? '\nTRADE (chosen by the owner, goes before the type above): ' + trade.label : '') +
         '\n\nCANDIDATES:\n' + JSON.stringify(numbered) }]
     })
   }, 'cron/news');
@@ -10756,6 +10884,7 @@ async function pickNewsForFirm(env, firmCode, day, context, industryCandidates, 
     industry: industryPicked,
     also: alsoPicked,
     markets: marketsItem,
+    tradeKey: (trade && trade.key) || '',   /* the trade this news was picked for */
     generatedAt: new Date().toISOString()
   };
   await kvPut(env, cacheKey, JSON.stringify(result), { expirationTtl: 172800 });
@@ -10795,6 +10924,7 @@ async function resolveNewsPrefs(env, firmCode, rawPrefs) {
      cost      — cost accumulator
      cacheOnly — when true, return null if nothing cached (never generate)
      industry  — INDUSTRIES key for this firm (from resolveIndustryForFirm)
+     trade     — newsTradeFor() result, needed when the picker runs
    All three consumers — GET /scout/news, sendNewsEmail, sendTestNewsEmail —
    call this so they can never drift. */
 async function assembleNews(env, firmCode, day, opts) {
@@ -10840,8 +10970,10 @@ async function assembleNews(env, firmCode, day, opts) {
     if (!pickerResult && !industryCandidates.length && !Object.keys(catFeeds).length) return null;
     if (!pickerResult) pickerResult = { industry: [], also: [], markets: null };
   } else {
-    pickerResult = await pickNewsForFirm(env, firmCode, day, context, industryCandidates, catFeeds, cost);
+    pickerResult = await pickNewsForFirm(env, firmCode, day, context, industryCandidates, catFeeds, cost, opts.trade);
   }
+  /* A trade changed after today's news was picked counts from tomorrow */
+  if (NEWS_TRADES[pickerResult.tradeKey]) industry = NEWS_TRADES[pickerResult.tradeKey][1];
 
   /* ── 4. Build output sections ── */
   var NO_EFFECT = 'No direct effect on your business.';
@@ -10922,7 +11054,8 @@ async function buildDailyNews(env, firmCode, day, context, city, prefs, cost) {
   var _genError = null;
 
   /* ── 1. Industry feeds (shared, cached by industry key) ── */
-  var industry = await resolveIndustryForFirm(env, firmCode);
+  var trade = await newsTradeFor(env, firmCode);
+  var industry = trade.industry;
   try {
     await fetchIndustryFeeds(env, industry, day);
   } catch (e) {
@@ -10947,7 +11080,7 @@ async function buildDailyNews(env, firmCode, day, context, city, prefs, cost) {
   }
 
   /* ── 3. Assemble from caches + run picker ── */
-  var result = await assembleNews(env, firmCode, day, { context: context, city: city, prefs: prefs, cost: cost, industry: industry });
+  var result = await assembleNews(env, firmCode, day, { context: context, city: city, prefs: prefs, cost: cost, industry: industry, trade: trade });
   if (result) {
     if (_genError) result._genError = _genError;
   }
@@ -11148,7 +11281,7 @@ function _slotToMinutes(slot) {
   return parseInt(p[0], 10) * 60 + parseInt(p[1], 10);
 }
 
-/* collectActiveFirms — every paying firm: [{ firmCode, emailTime, emailOn }].
+/* collectActiveFirms — every paying firm: [{ firmCode, emailTime, emailOn, newsOn }].
    Taken from the lead profiles AND the billing table, so a firm that has paid
    but has no lead profile yet is included (its first run builds the profile).
    Leaves out deleted, paused and not-paying firms. Same on dev and prod. */
@@ -11179,9 +11312,19 @@ async function _collectActiveFirms(env) {
     if (!await isBillingActive(env, fc)) continue;
     var mePref = await getFirmSetting(env, fc, 'morningEmail');
     if (!mePref) mePref = { on: true, time: '08:00' };
-    firms.push({ firmCode: fc, emailTime: mePref.time || '08:00', emailOn: mePref.on !== false });
+    firms.push({ firmCode: fc, emailTime: mePref.time || '08:00', emailOn: mePref.on !== false,
+      newsOn: !!(emailPrefs(u).news && u.recoveryEmail) });
   }
   return firms;
+}
+
+/* The leads email and the news email each have their own switch: a firm with only
+   the news email on still gets a send job at its email time. */
+function _wantsMorningMail(f) { return f.emailOn || f.newsOn; }
+/* Past its email time and still waiting for today's email (cron catch-up) */
+async function _missedMorningMail(env, f, day) {
+  if (f.emailOn) return !await emailAlreadySent(env, f.firmCode, day, 'morning');
+  return f.newsOn && _morningOpen(f.emailTime) && !await emailAlreadySent(env, f.firmCode, day, 'news');
 }
 
 /* Morning emails go out from 06:00 to 11:00 IST. A firm that chose a late time
@@ -12550,7 +12693,7 @@ export default {
       if (simForce && simDryRun) simReport.forceIgnored = 'dry run never deletes';
       if (simForce && !simDryRun) {
         var _forcePrep = simFirms.filter(function(f) { return _prepSlotFor(f.firmCode, f.emailTime) === simSlot; });
-        var _forceSend = simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
+        var _forceSend = simFirms.filter(function(f) { return _wantsMorningMail(f) && f.emailTime === simSlot; });
         var _forceTargets = (simPhase === 'both') ? _forcePrep.concat(_forceSend) : (simPhase === 'send') ? _forceSend : _forcePrep;
         var _forceSeen = new Set();
         for (var _fi = 0; _fi < _forceTargets.length; _fi++) {
@@ -12578,7 +12721,7 @@ export default {
           }
         }
         if (simPhase === 'send' || simPhase === 'both') {
-          var _sqSend = _hasFirmsFilter ? simFirms.filter(function(f) { return f.emailOn; }) : simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
+          var _sqSend = _hasFirmsFilter ? simFirms.filter(_wantsMorningMail) : simFirms.filter(function(f) { return _wantsMorningMail(f) && f.emailTime === simSlot; });
           for (var _ssqi = 0; _ssqi < _sqSend.length; _ssqi++) {
             await env.CRON_QUEUE.send({ type: 'send', firmCode: _sqSend[_ssqi].firmCode, day: simDay, slot: simSlot, emailTime: _sqSend[_ssqi].emailTime, dryRun: simDryRun });
             _simEnq.send++;
@@ -12610,7 +12753,7 @@ export default {
       }
 
       if (simPhase === 'send' || simPhase === 'both') {
-        var toSend = _hasFirmsFilter ? simFirms.filter(function(f) { return f.emailOn; }) : simFirms.filter(function(f) { return f.emailOn && f.emailTime === simSlot; });
+        var toSend = _hasFirmsFilter ? simFirms.filter(_wantsMorningMail) : simFirms.filter(function(f) { return _wantsMorningMail(f) && f.emailTime === simSlot; });
         for (var ssi = 0; ssi < toSend.length; ssi++) {
           if (Date.now() - simT0 > SIM_BUDGET) { simReport.budgetExceeded = true; break; }
           var ssFirm = toSend[ssi].firmCode;
@@ -13044,9 +13187,7 @@ export default {
       try {
         /* Delete caches: per-firm picker + industry feeds. */
         await env.G7_KV.delete('news:firm:' + firmCode + ':' + day);
-        /* Clear industry: delete cached resolution so it re-resolves fresh,
-           then resolve and delete the industry news cache for this day. */
-        await env.G7_KV.delete('scout:industry:' + firmCode);
+        /* Resolve the trade and delete its shared news for this day. */
         var _regenIndustry = 'services_trade';
         try { _regenIndustry = await resolveIndustryForFirm(env, firmCode); } catch(e){}
         await env.G7_KV.delete('news:industry:' + _regenIndustry + ':' + day);
@@ -16083,10 +16224,34 @@ export default {
       if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
       const user = await env.G7_KV.get('auth:users:' + session.firmCode, 'json') || {};
       const effective = await resolveNewsPrefs(env, session.firmCode, user.newsPrefs);
+      const trade = await newsTradeFor(env, session.firmCode);
+      const autoKey = trade.chosen ? await autoNewsTrade(env, session.firmCode) : trade.key;
       return jsonResponse({
+        trade: { key: trade.key, label: trade.label, chosen: trade.chosen },
+        autoTrade: NEWS_TRADES[autoKey][0],
+        tradeFromTomorrow: await tradeFromTomorrow(env, session.firmCode, trade.key),
+        trades: Object.keys(NEWS_TRADES).map(function(k) { return { key: k, label: NEWS_TRADES[k][0], group: INDUSTRIES[NEWS_TRADES[k][1]].label }; }),
         prefs: effective,
         options: Object.keys(NEWS_CATS).map(function(k) { return { key: k, label: NEWS_CATS[k].label }; })
       });
+    }
+
+    // ─────────────────────────────────────────────────────────────
+    // POST /scout/news-trade — { trade: NEWS_TRADES key, or '' for automatic }
+    // Kept in D1, not on the account record, so it can't overwrite another save.
+    // ─────────────────────────────────────────────────────────────
+    if (request.method === 'POST' && path === '/scout/news-trade') {
+      const session = await validateSession(request, env);
+      if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
+      let body;
+      try { body = await request.json(); } catch { return jsonResponse({ error: 'bad_json' }, 400); }
+      const key = String((body && body.trade) || '');
+      if (key && !Object.prototype.hasOwnProperty.call(NEWS_TRADES, key)) return jsonResponse({ error: 'Please pick a trade from the list.' }, 400);
+      if (!env.DB) return jsonResponse({ error: 'D1 not available' }, 501);
+      await saveFirmSetting(env, session.firmCode, 'newsTrade', { key: key });
+      const trade = await newsTradeFor(env, session.firmCode);
+      return jsonResponse({ trade: { key: trade.key, label: trade.label, chosen: trade.chosen },
+        tradeFromTomorrow: await tradeFromTomorrow(env, session.firmCode, trade.key) });
     }
 
     // ─────────────────────────────────────────────────────────────
@@ -18074,18 +18239,18 @@ export default {
       }
 
       /* SEND: firms whose emailTime matches current slot */
-      var _firmsToSend = _allFirms.filter(function(f) { return f.emailOn && f.emailTime === _slot; });
+      var _firmsToSend = _allFirms.filter(function(f) { return _wantsMorningMail(f) && f.emailTime === _slot; });
       for (var _si = 0; _si < _firmsToSend.length; _si++) {
         await env.CRON_QUEUE.send({ type: 'send', firmCode: _firmsToSend[_si].firmCode, day: day, slot: _slot, emailTime: _firmsToSend[_si].emailTime });
         _enqueued.send++;
       }
 
-      /* CATCH-UP: firms past their emailTime with no morning email sent */
+      /* CATCH-UP: firms past their emailTime still waiting for today's email */
       for (var _cui = 0; _cui < _allFirms.length; _cui++) {
         var _cf = _allFirms[_cui];
-        if (!_cf.emailOn) continue;
+        if (!_wantsMorningMail(_cf)) continue;
         if (_slotToMinutes(_cf.emailTime) >= _slotToMinutes(_slot)) continue;
-        if (await emailAlreadySent(env, _cf.firmCode, day, 'morning')) continue;
+        if (!await _missedMorningMail(env, _cf, day)) continue;
         await env.CRON_QUEUE.send({ type: 'send', firmCode: _cf.firmCode, day: day, slot: _slot, emailTime: _cf.emailTime });
         _enqueued.catchup++;
       }
@@ -18177,7 +18342,7 @@ export default {
 
       /* Send */
       var _sendReport = { processed: 0, errors: 0, remaining: 0 };
-      var _fbSendFirms = _allFirms.filter(function(f) { return f.emailOn && f.emailTime === _slot; });
+      var _fbSendFirms = _allFirms.filter(function(f) { return _wantsMorningMail(f) && f.emailTime === _slot; });
       var _inlineSendPending = [];
       for (var _fsi = 0; _fsi < _fbSendFirms.length; _fsi++) {
         if (Date.now() - _t0 > WALL_BUDGET) { _inlineSendPending = _fbSendFirms.slice(_fsi).map(function(f) { return f.firmCode; }); break; }
@@ -18204,9 +18369,9 @@ export default {
       var _catchupFirms = [];
       for (var _fci = 0; _fci < _allFirms.length; _fci++) {
         var _fcf = _allFirms[_fci];
-        if (!_fcf.emailOn) continue;
+        if (!_wantsMorningMail(_fcf)) continue;
         if (_slotToMinutes(_fcf.emailTime) >= _slotToMinutes(_slot) || !_morningOpen(_fcf.emailTime)) continue;
-        if (await emailAlreadySent(env, _fcf.firmCode, day, 'morning')) continue;
+        if (!await _missedMorningMail(env, _fcf, day)) continue;
         _catchupFirms.push(_fcf);
       }
       var _inlineCatchupPending = [];
