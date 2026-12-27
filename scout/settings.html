@@ -728,7 +728,8 @@ async function renderEmails() {
     '<button class="s-toggle ' + (_emailState.actions ? 'on' : 'off') + '" id="emailActionsToggle">' + (_emailState.actions ? 'On' : 'Off') + '</button>' +
     '<div style="font-size:11px;color:var(--grey2);margin-top:4px">Today\u2019s one action, inside the morning email</div></div>';
   html += '<div class="s-row"><span class="s-row-label">News email</span>' +
-    '<button class="s-toggle ' + (_emailState.news ? 'on' : 'off') + '" id="emailNewsToggle">' + (_emailState.news ? 'On' : 'Off') + '</button></div>';
+    '<button class="s-toggle ' + (_emailState.news ? 'on' : 'off') + '" id="emailNewsToggle">' + (_emailState.news ? 'On' : 'Off') + '</button>' +
+    '<div style="font-size:11px;color:var(--grey2);margin-top:4px">Every day at ' + escHtml(String(me.time || '08:00').replace(/^0/, '')) + ' AM, even if the leads email is off</div></div>';
   var we = _emailState.weeklyEmail || { on: true };
   html += '<div class="s-row"><span class="s-row-label">Weekly recap email</span>' +
     '<button class="s-toggle ' + (we.on ? 'on' : 'off') + '" id="emailWeeklyToggle">' + (we.on ? 'On' : 'Off') + '</button></div>';
@@ -766,7 +767,21 @@ async function renderNews() {
     var pj = await r.json();
     var current = pj.prefs || [];
     var options = pj.options || [];
-    var html = '<div class="s-news-cats">';
+    /* Your trade for news: grouped list, first entry = worked out by Scout */
+    var trade = pj.trade || {}, groups = {};
+    (pj.trades || []).forEach(function(t) { (groups[t.group] = groups[t.group] || []).push(t); });
+    var html = '<label for="newsTradeSelect" style="font-size:12px;color:var(--grey1);margin-bottom:4px;display:block">Your trade for news</label>' +
+      '<select class="s-input" id="newsTradeSelect" style="max-width:420px;min-height:44px">' +
+      '<option value="">Automatic: ' + escHtml(pj.autoTrade || '') + '</option>';
+    Object.keys(groups).forEach(function(g) {
+      html += '<optgroup label="' + escHtml(g) + '">';
+      groups[g].forEach(function(t) {
+        html += '<option value="' + escHtml(t.key) + '"' + (trade.chosen && trade.key === t.key ? ' selected' : '') + '>' + escHtml(t.label) + '</option>';
+      });
+      html += '</optgroup>';
+    });
+    html += '</select><div style="font-size:11px;color:var(--grey2);margin:6px 0 14px">Scout picks your industry news for this trade. Change it if it is wrong.</div>';
+    html += '<div class="s-news-cats">';
     options.forEach(function(o) {
       var ck = current.indexOf(o.key) !== -1 ? ' checked' : '';
       html += '<label><input type="checkbox" value="' + escHtml(o.key) + '"' + ck + '>' + escHtml(o.label) + '</label>';
@@ -775,10 +790,13 @@ async function renderNews() {
     html += '<button class="s-btn" id="newsSaveBtn" style="margin-top:12px">Save</button>';
     html += '<div class="s-saved" id="newsSaved">Saved &mdash; takes effect from tomorrow</div>';
     el.innerHTML = html;
+    var savedTrade = trade.chosen ? trade.key : '';
     document.getElementById('newsSaveBtn').onclick = async function() {
       var picks = [];
+      var newTrade = document.getElementById('newsTradeSelect').value;
       el.querySelectorAll('input[type="checkbox"]:checked').forEach(function(cb){picks.push(cb.value)});
-      var nErr = await trySave('/scout/news-prefs', { prefs: picks });
+      var nErr = newTrade === savedTrade ? '' : await trySave('/scout/news-trade', { trade: newTrade });
+      if (!nErr) { savedTrade = newTrade; nErr = await trySave('/scout/news-prefs', { prefs: picks }); }
       if (nErr) flashErr('newsSaved', nErr); else flashSaved('newsSaved');
     };
   } catch(e) { el.innerHTML = '<div class="s-note">Could not load news categories.</div>'; }
