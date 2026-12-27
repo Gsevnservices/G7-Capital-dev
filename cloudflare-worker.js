@@ -3142,11 +3142,15 @@ async function allUnsubUrl(env, firmCode) {
    existing one. Stored both ways so the link never changes. */
 async function unsubToken(env, firmCode) {
   const existing = await env.G7_KV.get('unsub:firm:' + firmCode);
-  if (existing) return existing;
+  if (existing) {
+    /* The link only works with the second record. If that save once failed, put it back. */
+    if (await env.G7_KV.get('unsub:' + existing) !== firmCode) await kvPut(env, 'unsub:' + existing, firmCode);
+    return existing;
+  }
   const bytes = crypto.getRandomValues(new Uint8Array(24));
   const t = Array.from(bytes).map(function(b){ return b.toString(16).padStart(2,'0'); }).join('');
-  await kvPut(env,'unsub:firm:' + firmCode, t);
   await kvPut(env,'unsub:' + t, firmCode);
+  await kvPut(env,'unsub:firm:' + firmCode, t);
   return t;
 }
 
@@ -16763,6 +16767,15 @@ export default {
       const t = url.searchParams.get('t') || '';
       const type = url.searchParams.get('type') || '';
       const firmCode = t ? await env.G7_KV.get('unsub:' + t) : null;
+      /* Never say "unsubscribed" when nothing was switched off */
+      if (!firmCode) {
+        return new Response(
+          '<!doctype html><meta name="viewport" content="width=device-width,initial-scale=1">' +
+          '<div style="font-family:Arial,sans-serif;max-width:420px;margin:80px auto;padding:0 20px;color:#222;line-height:1.6">' +
+          '<h2 style="font-weight:400">Invalid link.</h2>' +
+          '<p>This unsubscribe link is not valid. Open Settings in Scout to manage your email preferences.</p></div>',
+          { status: 400, headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      }
       var stoppedLabel = 'morning emails';
       if (firmCode) {
         const key = 'auth:users:' + firmCode;
