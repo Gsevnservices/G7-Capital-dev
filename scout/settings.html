@@ -321,8 +321,25 @@ window.addEventListener('DOMContentLoaded', async function() {
 });
 
 /* ── Helpers ── */
-function flashSaved(id){var el=document.getElementById(id);if(!el)return;el.style.display='';clearTimeout(el._t);el._t=setTimeout(function(){el.style.display='none'},2000)}
-function flashErr(id,msg){var el=document.getElementById(id);if(!el)return;el.textContent=msg;el.style.display='';clearTimeout(el._t);el._t=setTimeout(function(){el.style.display='none'},4000)}
+/* Notes under a button: "Saved" (2 seconds) or an error (8 seconds). The CSS hides them,
+   so they must be switched to block. An error may borrow the "Saved" line and gives it back. */
+function showNote(id,msg,bad){var el=document.getElementById(id);if(!el)return;if(el._ok===undefined)el._ok=el.textContent;el.textContent=bad?msg:el._ok;el.style.color=bad?'#C45A5A':'';el.style.display='block';clearTimeout(el._t);el._t=setTimeout(function(){el.style.display='none'},bad?8000:2000)}
+function flashSaved(id){showNote(id)}
+function flashErr(id,msg){showNote(id,msg,true)}
+/* Save something. Returns '' when saved, or what went wrong in words. */
+async function trySave(path, body) {
+  try {
+    var r = await fetch(SCOUT_WORKER + path, {
+      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth), body: JSON.stringify(body)
+    });
+    if (r.ok) return '';
+    if (r.status === 401) { scoutSessionExpired(); return 'Please sign in again. This was not saved.'; }
+    var j = await r.json().catch(function(){return {}});
+    /* A server fault or a code like "bad_json" is for us, not for the owner */
+    var why = r.status < 500 ? j.message || (/ /.test(j.error || '') ? j.error : '') : '';
+    return why || 'Could not save. Please try again.';
+  } catch(e) { return 'Could not save. Check your internet and try again.'; }
+}
 
 /* ═══════════════════════════════════════
    1. CUSTOMER FINDER
@@ -401,7 +418,7 @@ async function renderFinder() {
       el.querySelectorAll('.s-toggle[data-gidx]').forEach(function(b) {
         if (b.getAttribute('data-on') === 'true') enabled.push(_profile.groups[parseInt(b.getAttribute('data-gidx'))].name);
       });
-      if (enabled.length === 0) { btn.setAttribute('data-on', 'true'); btn.textContent = 'On'; btn.className = 's-toggle on'; return; }
+      if (enabled.length === 0) { btn.setAttribute('data-on', 'true'); btn.textContent = 'On'; btn.className = 's-toggle on'; flashErr('finderSaved', 'Keep at least one group on.'); return; }
       var gr = null;
       try {
         gr = await fetch(SCOUT_WORKER + '/scout/lead-profile', {
@@ -430,7 +447,7 @@ async function renderFinder() {
         });
         if (r.ok) { _profile.areas = newAreas; renderFinder(); flashSaved('finderSaved'); }
         else { document.getElementById('finderAreaMsg').textContent = (await r.json()).message || 'Could not save'; }
-      } catch(e) {}
+      } catch(e) { document.getElementById('finderAreaMsg').textContent = 'Could not save. Check your internet and try again.'; }
     };
   });
 
@@ -476,8 +493,9 @@ async function renderFinder() {
         method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
         body: JSON.stringify({ action: 'confirm', enabledGroups: enabled })
       });
-      if (cr.ok) { var cj = await cr.json(); if (cj.profile) _profile = cj.profile; flashSaved('finderSaved'); renderFinder(); }
+      if (cr.ok) { var cj = await cr.json(); if (cj.profile) _profile = cj.profile; renderFinder(); flashSaved('finderSaved'); return; }
     } catch(e) {}
+    flashErr('finderSaved', 'Could not save. Please try again.');
     confirmBtn.disabled = false; confirmBtn.textContent = 'Confirm \u2014 start finding leads';
   };
 }
@@ -565,8 +583,10 @@ function renderGoogle() {
                   method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
                   body: JSON.stringify(place)
                 });
-                if (sv.ok) { _profile.ownPlaceId = place.placeId; _profile.ownName = place.name; flashSaved('googleSaved'); renderGoogle(); }
+                if (sv.ok) { _profile.ownPlaceId = place.placeId; _profile.ownName = place.name; renderGoogle(); flashSaved('googleSaved'); return; }
               } catch(e) {}
+              resultsEl.innerHTML = '';
+              flashErr('googleSaved', 'Could not save. Please try again.');
             };
           });
         } catch(e) {}
@@ -593,13 +613,8 @@ function renderGoogle() {
     var searches = [];
     el.querySelectorAll('.ks-input').forEach(function(inp){var v=inp.value.trim();if(v)searches.push(v)});
     saveKsBtn.disabled = true; saveKsBtn.textContent = 'Saving...';
-    try {
-      await fetch(SCOUT_WORKER + '/scout/own-listing/key-searches', {
-        method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-        body: JSON.stringify({ keySearches: searches })
-      });
-      flashSaved('ksSaved');
-    } catch(e) {}
+    var ksErr = await trySave('/scout/own-listing/key-searches', { keySearches: searches });
+    if (ksErr) flashErr('ksSaved', ksErr); else flashSaved('ksSaved');
     saveKsBtn.disabled = false; saveKsBtn.textContent = 'Save key searches';
   };
 }
@@ -622,12 +637,8 @@ async function renderLanguage() {
   lp.querySelectorAll('button').forEach(function(b) {
     b.onclick = async function() {
       var picked = b.getAttribute('data-lang');
-      try {
-        await fetch(SCOUT_WORKER + '/scout/message-lang', {
-          method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-          body: JSON.stringify({ language: picked })
-        });
-      } catch(e) {}
+      var lErr = await trySave('/scout/message-lang', { language: picked });
+      if (lErr) { flashErr('langSaved', lErr); return; }
       flashSaved('langSaved');
       renderLanguage();
     };
@@ -670,12 +681,8 @@ async function renderMyLink() {
   /* Toggle on/off */
   toggleEl.onclick = async function() {
     var newOn = !cur.on;
-    try {
-      await fetch(SCOUT_WORKER + '/scout/my-link', {
-        method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-        body: JSON.stringify({ on: newOn })
-      });
-    } catch(e) {}
+    var mErr = await trySave('/scout/my-link', { on: newOn });
+    if (mErr) { flashErr('myLinkSaved', mErr); return; }
     flashSaved('myLinkSaved');
     cur.on = newOn;
     toggleEl.className = 's-toggle ' + (newOn ? 'on' : 'off');
@@ -743,14 +750,9 @@ async function renderEmails() {
 }
 
 async function saveEmailToggle(body) {
-  try {
-    await fetch(SCOUT_WORKER + '/scout/brief-email', {
-      method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-      body: JSON.stringify(body)
-    });
-  } catch(e) {}
-  flashSaved('emailSaved');
-  renderEmails();
+  var err = await trySave('/scout/brief-email', body);
+  await renderEmails();          /* shows what is really saved */
+  if (err) flashErr('emailSaved', err); else flashSaved('emailSaved');
 }
 
 /* ═══════════════════════════════════════
@@ -776,13 +778,8 @@ async function renderNews() {
     document.getElementById('newsSaveBtn').onclick = async function() {
       var picks = [];
       el.querySelectorAll('input[type="checkbox"]:checked').forEach(function(cb){picks.push(cb.value)});
-      try {
-        await fetch(SCOUT_WORKER + '/scout/news-prefs', {
-          method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-          body: JSON.stringify({ prefs: picks })
-        });
-        flashSaved('newsSaved');
-      } catch(e) { flashErr('newsSaved', 'Could not save'); }
+      var nErr = await trySave('/scout/news-prefs', { prefs: picks });
+      if (nErr) flashErr('newsSaved', nErr); else flashSaved('newsSaved');
     };
   } catch(e) { el.innerHTML = '<div class="s-note">Could not load news categories.</div>'; }
 }
@@ -814,16 +811,17 @@ function renderRegulars() {
   document.getElementById('regSaveBtn').onclick = async function() {
     var btn = document.getElementById('regSaveBtn');
     btn.disabled = true; btn.textContent = 'Saving...';
-    try {
-      var r = await fetch(SCOUT_WORKER + '/scout/regulars/setup', {
-        method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-        body: JSON.stringify({
-          offerText: (document.getElementById('regOfferInput').value || '').trim(),
-          bringBackDays: parseInt(document.getElementById('regDaysInput').value, 10) || 21
-        })
-      });
-      if (r.ok) { flashSaved('regSaved'); try { var pj = await fetch(SCOUT_WORKER + '/scout/lead-profile', { headers: _auth }).then(function(r){return r.json()}); if (pj.profile) _profile = pj.profile; } catch(e2){} renderRegulars(); }
-    } catch(e) {}
+    var rErr = await trySave('/scout/regulars/setup', {
+      offerText: (document.getElementById('regOfferInput').value || '').trim(),
+      bringBackDays: parseInt(document.getElementById('regDaysInput').value, 10) || 21
+    });
+    if (!rErr) {
+      try { var pj = await fetch(SCOUT_WORKER + '/scout/lead-profile', { headers: _auth }).then(function(r){return r.json()}); if (pj.profile) _profile = pj.profile; } catch(e2) {}
+      renderRegulars();
+      flashSaved('regSaved');
+      return;
+    }
+    flashErr('regSaved', rErr);
     btn.disabled = false; btn.textContent = 'Save regulars';
   };
   var printBtn = document.getElementById('regPrintBtn');
@@ -1024,8 +1022,8 @@ async function renderAccount() {
       var rj = await r.json().catch(function(){return {}});
       if (rj.token) { localStorage.setItem('g7_session_token', rj.token); _auth = { 'Authorization': 'Bearer ' + rj.token }; }
     } catch(e) { flashErr('acctErr', 'Error'); return; }
+    await renderAccount();
     flashSaved('acctSaved');
-    renderAccount();
     renderEmails();
   };
 }
@@ -1056,20 +1054,15 @@ function renderDelivery() {
   document.getElementById('dpSaveBtn').onclick = async function() {
     var btn = document.getElementById('dpSaveBtn');
     btn.disabled = true; btn.textContent = 'Saving...';
-    try {
-      await fetch(SCOUT_WORKER + '/scout/delivery-platforms', {
-        method: 'POST', headers: Object.assign({'Content-Type':'application/json'}, _auth),
-        body: JSON.stringify({
-          zomatoUrl: document.getElementById('dpZUrl').value || '',
-          swiggyUrl: document.getElementById('dpSUrl').value || '',
-          zomatoRating: parseFloat(document.getElementById('dpZR').value) || 0,
-          zomatoReviews: parseInt(document.getElementById('dpZRev').value, 10) || 0,
-          swiggyRating: parseFloat(document.getElementById('dpSR').value) || 0,
-          swiggyReviews: parseInt(document.getElementById('dpSRev').value, 10) || 0
-        })
-      });
-      flashSaved('dpSaved');
-    } catch(e) {}
+    var dErr = await trySave('/scout/delivery-platforms', {
+      zomatoUrl: document.getElementById('dpZUrl').value || '',
+      swiggyUrl: document.getElementById('dpSUrl').value || '',
+      zomatoRating: parseFloat(document.getElementById('dpZR').value) || 0,
+      zomatoReviews: parseInt(document.getElementById('dpZRev').value, 10) || 0,
+      swiggyRating: parseFloat(document.getElementById('dpSR').value) || 0,
+      swiggyReviews: parseInt(document.getElementById('dpSRev').value, 10) || 0
+    });
+    if (dErr) flashErr('dpSaved', dErr); else flashSaved('dpSaved');
     btn.disabled = false; btn.textContent = 'Save platforms';
   };
 }
