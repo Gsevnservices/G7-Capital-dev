@@ -599,6 +599,25 @@ Known small faults, left on purpose until after launch.
 | Low | After a language switch, reminders for leads already contacted keep the old language. Hindi reply drafts come in Hinglish when the AI is down. | `regenBatch5`, reply drafts |
 | Low | The quick form loses its 3 answers on reload, and shows only "unauthorized" if the session has ended. | `scout/quick.html` |
 | Low | Renamed groups (the app has no rename button, only the server route): new leads still come under the old name, a name of only spaces is accepted, and two groups with the same name can't be switched separately. | `POST /scout/lead-profile` |
+| Medium | News: if Google and Bing both fail at the first run after midnight, every firm sharing those feeds has no news and no news email all day, even if the feeds are back at 00:30: the empty result is kept for the day. Next day is normal. | `fetchIndustryFeeds`, `fetchCategoryFeeds` |
+| Medium | News: one AI error during a firm's preparation slot means no news email that day. The later retry redoes leads, not news. Opening the dashboard usually brings the page back. | `_prepareForFirm` (`keep` when `newsStatus` is `error`) |
+| Medium | With the morning leads email off (or unsubscribed), the news email stops too, but Settings still says "News email On". | cron, `_firmsToSend` and catch-up (`f.emailOn`) |
+| Medium | The first news email can come at any hour: a firm that paid at 21:40 got "Good morning" at 22:00. The leads email has a time limit, news has none. | `sendNewsEmail` |
+| Medium | The news email leaves out "Do this" for "Also worth knowing" items (4 actions in the email, 7 on the page). | `renderNewsBody` |
+| Medium | Small towns see the same city stories on several days: about 70% repeats with 3 to 6 local stories a week. Nothing remembers earlier days, and stories up to 7 days old show no date. | city feed, `buildDailyNews` |
+| Medium | When Google News fails and Bing is used, links on the page are broken and the email has no links or source names. The Bing link format was not checked live. | `_parseRssItems`, `emailSafeUrl` |
+| Medium | Before the firm's preparation slot (about 6:00 to 7:30 for 08:00) the News page says "No news yet — Scout is getting set up", even to old customers. An empty day or a server error shows the same text. | `GET /scout/news`, `scout/news.html` |
+| Low | News: the $0.30 SHARED cap never counts anything, because feeds are free and nothing is booked to it. | SHARED bucket |
+| Low | News feeds are shared per full address, not per city, so two areas of one city fetch the same (free) feeds twice. | city feed key |
+| Low | News: "Lucknow, Uttar Pradesh" searches the whole state. City names in Hindi script, and firms with no city, share one slot, so a Delhi firm can get Lucknow news. | city feed key |
+| Low | News: the same story can appear twice, if the AI repeats a number or two outlets word it differently. | news picker |
+| Low | News: a bad or cut-off AI answer gives 2 or 3 plain headlines with no "Do this" for the day. | news picker |
+| Low | News: the AI's own words are not checked, so a made-up number or a pasted web address can show as plain text (never as a link). Story titles and links always come from the feed. | news picker |
+| Low | News: stories dated in the future are kept and put first. | `_parseRssItems` |
+| Low | A tampered unsubscribe link changes nothing but says "You're unsubscribed". Opening a real link unsubscribes at once, so a mail scanner could trigger it. | unsubscribe page |
+| Low | If the mail service refuses only the news email, it is not retried. The same send job delivered twice at the same instant sends two news emails. | `sendNewsEmail` |
+| Low | `/scout/news` answers with error 500 when the AI is down. | `GET /scout/news` |
+| Low | Feed and AI calls for news have no time limit. Found by reading, not tested. | news feeds and picker |
 
 ---
 
