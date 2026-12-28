@@ -3,7 +3,20 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Scout — Your AI Business Development Employee · G7 Capital</title>
+<title>Scout: new local customers every morning | G7 Capital</title>
+<meta name="description" content="Scout finds nearby businesses that could become your customers and writes the WhatsApp message. ₹3,000/month. Free analysis.">
+<link rel="canonical" href="https://gsevnservices.in/scout/landing.html">
+<!-- Share preview (WhatsApp, Facebook, X). The image address must be a full web address. -->
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="G7 Capital">
+<meta property="og:title" content="Scout: new local customers every morning">
+<meta property="og:description" content="Scout finds nearby businesses that could become your customers and writes the WhatsApp message. ₹3,000/month. Free analysis.">
+<meta property="og:url" content="https://gsevnservices.in/scout/landing.html">
+<meta property="og:image" content="https://gsevnservices.in/assets/scout/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Scout by G7 Capital: new customers for your local business, every morning.">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
@@ -33,20 +46,19 @@ body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:900;o
 .topbar{position:fixed;top:0;left:0;right:0;z-index:600;display:flex;align-items:center;justify-content:space-between;
   padding:24px 44px;transition:background .5s,backdrop-filter .5s,border-color .5s;border-bottom:1px solid transparent}
 .topbar.scrolled{background:rgba(8,8,8,.72);backdrop-filter:blur(14px);border-bottom-color:var(--border3)}
-.brand{display:flex;align-items:baseline;gap:18px}
-.wordmark{font-family:var(--serif);font-size:19px;font-weight:300;letter-spacing:.28em;text-transform:uppercase;text-decoration:none;color:var(--white);white-space:nowrap}
+.brand{display:flex;align-items:center;gap:18px}
+.wordmark{font-family:var(--serif);font-size:19px;font-weight:300;letter-spacing:.28em;text-transform:uppercase;text-decoration:none;color:var(--white);white-space:nowrap;display:inline-flex;align-items:center;gap:.4em;min-height:44px}
 .wordmark b{font-weight:400;color:var(--amber)}
 .brand-sep{width:1px;height:15px;background:var(--border);align-self:center}
-.brand-tag{font-size:9px;letter-spacing:.34em;text-transform:uppercase;color:var(--amber)}
+.brand-tag{font-size:12px;letter-spacing:.34em;text-transform:uppercase;color:var(--amber)}
 .nav-right{display:flex;align-items:center;gap:20px}
-.lang-toggle{font-size:11px;color:var(--grey1);cursor:pointer;background:none;border:none;font-family:var(--sans);letter-spacing:.04em;transition:color .3s;padding:8px 4px}
-.lang-toggle:hover,.lang-toggle.active{color:var(--amber)}
-.lang-sep{color:var(--grey2);font-size:11px}
-.btn-amber{font-family:var(--sans);font-size:10px;letter-spacing:.24em;text-transform:uppercase;color:var(--black);background:var(--amber);
-  padding:14px 30px;text-decoration:none;border:none;cursor:pointer;transition:all .35s;display:inline-block;white-space:nowrap;min-height:44px;line-height:1}
+.nav-signin{display:inline-flex;align-items:center;min-height:44px;padding:0 4px;font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .3s}
+.nav-signin:hover{color:var(--amber)}
+.btn-amber{font-family:var(--sans);font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--black);background:var(--amber);
+  padding:14px 30px;text-decoration:none;border:none;cursor:pointer;transition:all .35s;display:inline-flex;align-items:center;justify-content:center;text-align:center;min-height:48px;line-height:1.3}
 .btn-amber:hover{background:var(--amber-l);transform:translateY(-2px);box-shadow:0 14px 44px rgba(224,146,47,.32)}
-.btn-ghost{font-family:var(--sans);font-size:10px;letter-spacing:.24em;text-transform:uppercase;color:var(--amber);background:transparent;
-  border:1px solid rgba(224,146,47,.4);padding:14px 30px;text-decoration:none;cursor:pointer;transition:all .35s;display:inline-block;white-space:nowrap;min-height:44px;line-height:1}
+.btn-ghost{font-family:var(--sans);font-size:12px;letter-spacing:.12em;text-transform:uppercase;color:var(--amber);background:transparent;
+  border:1px solid rgba(224,146,47,.4);padding:14px 30px;text-decoration:none;cursor:pointer;transition:all .35s;display:inline-flex;align-items:center;justify-content:center;text-align:center;min-height:48px;line-height:1.3}
 .btn-ghost:hover{border-color:var(--amber);background:rgba(224,146,47,.08)}
 .nav-cta{padding:12px 26px;min-height:44px}
 
@@ -55,28 +67,35 @@ body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:900;o
 #loop{position:absolute;inset:0;width:100%;height:100%;z-index:1}
 .hero-inner{position:relative;z-index:3;width:100%;max-width:1340px;margin:0 auto;padding:120px 64px 80px;pointer-events:none}
 .hero-copy{max-width:512px;pointer-events:auto}
-.eyebrow{display:inline-flex;align-items:center;gap:14px;font-size:10px;letter-spacing:.34em;text-transform:uppercase;color:var(--amber);margin-bottom:30px;opacity:0;animation:rise 1s ease .2s both}
+.eyebrow{display:inline-flex;align-items:center;gap:14px;font-size:12px;letter-spacing:.34em;text-transform:uppercase;color:var(--amber);margin-bottom:30px;opacity:0;animation:rise 1s ease .2s both}
 .eyebrow::before{content:'';width:34px;height:1px;background:var(--amber)}
-.hero h1{font-family:var(--serif);font-weight:300;line-height:1.02;letter-spacing:-.01em;color:var(--white);margin-bottom:26px;opacity:0;animation:rise 1s ease .35s both}
-.hero h1 .nm{display:block;font-size:clamp(56px,8vw,104px);line-height:.95}
-.hero h1 .rl{display:block;font-style:italic;color:var(--amber);font-size:clamp(26px,3.3vw,42px);margin-top:10px;line-height:1.1}
-.hero p{font-size:16px;line-height:1.95;color:var(--grey1);max-width:486px;margin-bottom:38px;opacity:0;animation:rise 1s ease .5s both}
-.hero-actions{display:flex;gap:18px;align-items:center;flex-wrap:wrap;opacity:0;animation:rise 1s ease .65s both}
-.hero-sub{font-family:var(--serif);font-style:italic;font-size:15px;color:var(--grey2);margin-top:14px}
-.hero-signin{font-size:11px;letter-spacing:.04em;color:var(--grey1);text-decoration:none;border-bottom:1px solid var(--border);padding-bottom:2px;transition:color .35s,border-color .35s}
-.hero-signin:hover{color:var(--amber);border-color:var(--amber)}
-.hero-sub-links{margin-top:14px;opacity:0;animation:rise 1s ease .8s both}
+.hero h1{font-family:var(--serif);font-weight:300;font-size:clamp(42px,5.4vw,70px);line-height:1.04;letter-spacing:-.01em;color:var(--white);margin-bottom:24px;animation:rise 1s ease .35s both}
+.hero h1 .it{font-style:italic;color:var(--amber)}
+.hero p.hero-body{font-size:17px;line-height:1.75;color:#B9B6AD;max-width:486px;margin-bottom:32px;animation:rise 1s ease .5s both}
+.hero-actions{display:flex;gap:14px;align-items:center;flex-wrap:wrap;animation:rise 1s ease .65s both}
+.hero-notes{margin-top:18px;animation:rise 1s ease .8s both}
+.hero-free{font-size:15px;color:var(--white)}
+.refund-note{font-size:13px;line-height:1.6;color:var(--grey1);margin-top:6px}
+.hero-promise{font-family:var(--serif);font-style:italic;font-size:21px;line-height:1.4;color:var(--amber-l);margin-top:20px}
+.hero-signin{display:inline-flex;align-items:center;min-height:44px;margin-top:8px;font-size:14px;color:var(--grey1);text-decoration:underline;text-decoration-color:var(--border);text-underline-offset:5px;transition:color .35s}
+.hero-signin:hover{color:var(--amber)}
 @keyframes rise{from{opacity:0;transform:translateY(22px)}to{opacity:1;transform:translateY(0)}}
 .scrollcue{position:absolute;bottom:30px;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:9px;z-index:3;opacity:0;animation:rise 1s ease 1.2s both}
 .scrollcue .ln{width:1px;height:42px;background:linear-gradient(var(--amber),transparent);animation:cue 2.6s ease infinite}
 @keyframes cue{0%{transform:scaleY(0);transform-origin:top;opacity:0}50%{transform:scaleY(1);opacity:1}100%{transform:scaleY(0);transform-origin:bottom;opacity:0}}
-.scrollcue span{font-size:9px;letter-spacing:.26em;text-transform:uppercase;color:var(--grey2)}
+.scrollcue span{font-size:12px;letter-spacing:.26em;text-transform:uppercase;color:var(--grey1)}
 
 /* ============ SECTIONS ============ */
-.section{max-width:1180px;margin:0 auto;padding:128px 64px;border-top:1px solid var(--border3)}
+.section{max-width:1180px;margin:0 auto;padding:104px 64px;border-top:1px solid var(--border3)}
+.video-h{font-family:var(--serif);font-weight:300;font-size:30px;line-height:1.2;color:var(--white);margin:72px 0 24px;text-align:center}
 .video-wrap{max-width:900px;margin:0 auto;aspect-ratio:16/9;border:1px solid var(--border);background:var(--black2)}
+/* The video loads only after a tap, so YouTube gets nothing before that */
+.video-play{width:100%;height:100%;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:16px;background:none;border:0;cursor:pointer;color:var(--white);font-family:var(--sans);font-size:15px}
+.video-play .tri{width:72px;height:72px;border-radius:50%;background:var(--amber);display:flex;align-items:center;justify-content:center;transition:background .3s}
+.video-play:hover .tri{background:var(--amber-l)}
+.video-play .tri::after{content:'';border-style:solid;border-width:12px 0 12px 20px;border-color:transparent transparent transparent #080808;margin-left:5px}
 .video-wrap iframe{width:100%;height:100%;display:block;border:0}
-.sec-label{font-size:10px;letter-spacing:.3em;text-transform:uppercase;color:var(--amber);margin-bottom:26px}
+.sec-label{font-size:12px;letter-spacing:.3em;text-transform:uppercase;color:var(--amber);margin-bottom:26px}
 .sec-h{font-family:var(--serif);font-weight:300;line-height:1.12;letter-spacing:-.01em;color:var(--white)}
 .sec-h .it{font-style:italic;color:var(--amber)}
 .sec-body{font-size:16px;line-height:2;color:var(--grey1);max-width:660px}
@@ -85,42 +104,52 @@ body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:900;o
 .reveal{opacity:0;transform:translateY(26px);transition:opacity .9s ease,transform .9s ease}
 .reveal.in{opacity:1;transform:none}
 
-/* pain cards */
-.pains{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border3);border:1px solid var(--border3);margin-top:64px}
-.pain{background:#0c0b09;padding:40px 32px;position:relative}
-.pain::before{content:'';position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--amber);transform:scaleY(0);transform-origin:top;transition:transform .6s ease}
-.pain:hover::before{transform:scaleY(1)}
-.pain-t{font-family:var(--serif);font-weight:300;font-size:30px;color:var(--amber);margin-bottom:16px;line-height:1}
-.pain-d{font-size:14px;line-height:1.8;color:var(--grey1)}
-
 /* solution flow (5 stages) */
 .flow4{display:grid;grid-template-columns:1fr auto 1fr auto 1fr auto 1fr auto 1fr;align-items:stretch;gap:6px;margin-top:72px}
 .fnode{background:#0c0b09;border:1px solid var(--border3);padding:30px 18px;text-align:center;display:flex;flex-direction:column;align-items:center}
-.fnode .fn-no{font-size:9px;letter-spacing:.24em;color:var(--grey2);margin-bottom:14px}
+.fnode .fn-no{font-size:12px;letter-spacing:.24em;color:var(--grey1);margin-bottom:14px}
 .fnode .fn-k{font-family:var(--serif);font-size:26px;font-weight:400;color:var(--amber);margin-bottom:12px;line-height:1}
-.fnode .fn-d{font-size:12.5px;line-height:1.7;color:var(--grey1)}
+.fnode .fn-d{font-size:14px;line-height:1.7;color:var(--grey1)}
 .farrow{display:flex;align-items:center;justify-content:center;color:var(--amber);font-size:15px;opacity:.65}
 
 /* what you get — daily + plan */
 .get-sub{font-size:16px;line-height:1.9;color:var(--grey1);max-width:620px;margin-top:24px}
-.get-group{display:flex;align-items:center;gap:14px;font-size:10px;letter-spacing:.28em;text-transform:uppercase;color:var(--amber);margin:60px 0 18px}
+.get-group{display:flex;align-items:center;gap:14px;font-size:12px;letter-spacing:.28em;text-transform:uppercase;color:var(--amber);margin:60px 0 18px}
 .get-group::before{content:'';width:28px;height:1px;background:var(--amber)}
 .get-group.first{margin-top:56px}
 .gets{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border3);border:1px solid var(--border3)}
-.get{background:#0c0b09;padding:36px 32px;min-height:200px;display:flex;flex-direction:column;transition:background .4s;position:relative}
+.get{background:#0c0b09;padding:32px 28px;display:flex;flex-direction:column;transition:background .4s;position:relative}
 .get::before{content:'';position:absolute;left:0;top:0;height:2px;width:100%;background:var(--amber);transform:scaleX(0);transform-origin:left;transition:transform .5s ease}
 .get:hover::before{transform:scaleX(1)}
 .get:hover{background:#110f0c}
 .get-n{font-family:var(--serif);font-size:15px;color:var(--amber);letter-spacing:.08em;margin-bottom:22px}
-.get-t{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--white);margin-bottom:16px;line-height:1.5}
-.get-d{font-size:13px;line-height:1.85;color:var(--grey1);margin-top:auto}
+.get-t{font-size:17px;color:var(--white);margin-bottom:12px;line-height:1.4}
+.get-d{font-size:15px;line-height:1.7;color:var(--grey1)}
 
-/* screenshots */
-.shots{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;margin-top:64px}
-.shot{background:#0c0b09;border:1px solid var(--border3);overflow:hidden;display:flex;flex-direction:column}
-.shot img{width:100%;height:auto;display:block}
-.shot-ph{aspect-ratio:9/16;display:flex;align-items:center;justify-content:center;font-size:12px;color:var(--grey2);letter-spacing:.1em}
-.shot-cap{padding:18px 20px;font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--amber);border-top:1px solid var(--border3)}
+/* the three examples */
+.samples{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;margin-top:52px;align-items:start}
+.sample{background:#0c0b09;border:1px solid var(--border);padding:26px 24px}
+.sample-top{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:20px;font-size:14px;color:var(--white)}
+.sample-ex{font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:var(--amber);border:1px solid var(--border);padding:4px 10px;white-space:nowrap}
+.s-name{font-family:var(--serif);font-size:27px;font-weight:400;line-height:1.15;color:var(--white)}
+.s-meta{font-size:13px;color:var(--grey1);margin-top:8px}
+.s-text{font-size:15px;line-height:1.7;color:#CFCBC1;margin-top:16px}
+.s-text b{color:var(--amber);font-weight:400}
+.s-btn{display:inline-block;margin-top:20px;padding:10px 20px;font-size:14px;border-radius:4px}
+.s-btn.wa{background:#25D366;color:#06210f}
+.s-btn.open{background:var(--amber);color:var(--black)}
+.s-bubble{background:#123527;color:#EAF3EC;border-radius:10px 10px 2px 10px;padding:16px 18px;font-size:15px;line-height:1.7}
+.s-row{border-top:1px solid var(--border2);margin-top:16px}
+
+/* short list: the growth plan */
+.plan-list{list-style:none;display:grid;grid-template-columns:1fr 1fr;gap:0 48px;margin-top:40px}
+.plan-list li{border-top:1px solid var(--border2);padding:18px 0;font-size:15px;line-height:1.65;color:var(--grey1)}
+.plan-list b{font-weight:400;color:var(--white)}
+
+/* trade examples */
+.trades{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;margin-top:44px}
+.trade{border-left:2px solid var(--amber);padding:6px 0 6px 20px;font-size:16px;line-height:1.6;color:var(--grey1)}
+.trade b{display:block;font-family:var(--serif);font-weight:400;font-size:26px;color:var(--white);line-height:1.2;margin-bottom:6px}
 
 /* tag cloud */
 .tags{display:flex;flex-wrap:wrap;gap:12px;margin-top:60px;max-width:920px}
@@ -132,24 +161,24 @@ body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:900;o
 .price-wrap{display:flex;justify-content:center;margin-top:64px}
 .price{width:100%;max-width:520px;background:#0c0b09;border:1px solid var(--border);padding:46px 44px 40px;text-align:center;position:relative}
 .price::after{content:'';position:absolute;inset:0;border:1px solid transparent;background:linear-gradient(180deg,rgba(224,146,47,.5),transparent 60%) border-box;-webkit-mask:linear-gradient(#000 0 0) padding-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
-.price-label{font-size:10px;letter-spacing:.3em;text-transform:uppercase;color:var(--amber);margin-bottom:24px}
+.price-label{font-size:12px;letter-spacing:.3em;text-transform:uppercase;color:var(--amber);margin-bottom:24px}
 .price-feats{list-style:none;text-align:left;margin:0 0 36px;display:flex;flex-direction:column;gap:14px}
-.price-feats li{display:flex;align-items:flex-start;gap:13px;font-size:13.5px;line-height:1.5;color:var(--grey1)}
+.price-feats li{display:flex;align-items:flex-start;gap:13px;font-size:15px;line-height:1.5;color:var(--grey1)}
 .price-feats li::before{content:'';flex:none;width:16px;height:16px;margin-top:1px;border-radius:50%;background:rgba(224,146,47,.14);
   background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' fill='none' stroke='%23E0922F' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:center}
 .price-btns{display:flex;gap:14px;flex-wrap:wrap;justify-content:center}
-.price-btns .btn-amber,.price-btns .btn-ghost{flex:1;min-width:160px;padding:17px 20px;font-size:11px;text-align:center}
+.price-btns .btn-amber,.price-btns .btn-ghost{flex:1;min-width:160px;padding:17px 20px;font-size:12px;text-align:center}
 
 /* FAQ */
 .faq-list{max-width:720px;margin-top:48px}
 .faq-item{border-bottom:1px solid var(--border3)}
-.faq-q{width:100%;background:none;border:none;color:var(--white);font-family:var(--sans);font-size:14px;letter-spacing:.02em;
+.faq-q{width:100%;background:none;border:none;color:var(--white);font-family:var(--sans);font-size:16px;
   padding:22px 0;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:16px;min-height:44px;line-height:1.5}
 .faq-q::after{content:'+';font-size:18px;color:var(--amber);transition:transform .3s;flex-shrink:0}
 .faq-item.open .faq-q::after{transform:rotate(45deg)}
 .faq-a{max-height:0;overflow:hidden;transition:max-height .4s ease,padding .4s ease;padding:0 0 0 0}
-.faq-item.open .faq-a{max-height:200px;padding:0 0 20px 0}
-.faq-a p{font-size:13px;line-height:1.85;color:var(--grey1)}
+.faq-item.open .faq-a{max-height:480px;padding:0 0 20px 0}
+.faq-a p{font-size:15px;line-height:1.85;color:var(--grey1)}
 
 /* final CTA */
 .cta{position:relative;text-align:center;padding:150px 32px;overflow:hidden;border-top:1px solid var(--border3)}
@@ -159,11 +188,13 @@ body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:900;o
 .cta h2{font-family:var(--serif);font-weight:300;font-size:clamp(38px,5.4vw,56px);line-height:1.08;letter-spacing:-.01em;margin-bottom:18px}
 .cta h2 .it{font-style:italic;color:var(--amber)}
 .cta .lead{font-size:16px;line-height:1.9;color:var(--grey1);max-width:440px;margin-bottom:42px}
-.cta .btn-amber{font-size:11px;padding:18px 48px}
+.cta-btns{display:flex;gap:14px;flex-wrap:wrap;justify-content:center}
 .cta-links{margin-top:40px;display:flex;flex-direction:column;gap:14px;align-items:center}
-.cta-links .row{font-size:11px;letter-spacing:.04em;color:var(--grey2)}
-.cta-links a{color:var(--grey1);text-decoration:none;border-bottom:1px solid var(--border);padding-bottom:2px;transition:color .35s,border-color .35s}
-.cta-links a:hover{color:var(--amber);border-color:var(--amber)}
+.cta-links .row{font-size:14px;color:var(--grey1)}
+.cta-links a{display:inline-flex;align-items:center;min-height:44px;color:var(--white);text-decoration:underline;text-decoration-color:var(--border);text-underline-offset:5px;transition:color .35s}
+.trust{margin-top:44px;font-size:15px;line-height:1.7;color:var(--grey1)}
+.trust a{display:inline-flex;align-items:center;min-height:44px;color:var(--amber);text-decoration:none}
+.cta-links a:hover{color:var(--amber)}
 
 /* floating WhatsApp */
 .wa-float{position:fixed;bottom:24px;right:24px;z-index:500;width:56px;height:56px;border-radius:50%;
@@ -175,51 +206,57 @@ body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:900;o
 /* footer */
 footer{border-top:1px solid var(--border3);padding:44px 64px;max-width:1340px;margin:0 auto}
 .foot-top{display:flex;align-items:flex-start;justify-content:space-between;gap:24px;flex-wrap:wrap;margin-bottom:24px}
-.foot-info{font-size:11px;line-height:1.9;color:var(--grey2)}
+.foot-info{font-size:12px;line-height:1.9;color:var(--grey1)}
 .foot-info b{color:var(--amber);font-weight:400}
-.foot-links{display:flex;gap:26px;flex-wrap:wrap}
-.foot-links a{font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .35s}
+.foot-links{display:flex;gap:4px 26px;flex-wrap:wrap}
+.foot-info a{display:inline-flex;align-items:center;min-height:44px}
+.foot-links a{display:inline-flex;align-items:center;min-height:44px;font-size:12px;letter-spacing:.1em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .35s}
 .foot-links a:hover{color:var(--amber)}
-.foot-copy{font-size:11px;letter-spacing:.1em;color:var(--grey2)}
+.foot-copy{font-size:12px;letter-spacing:.1em;color:var(--grey1)}
 
 /* ============ RESPONSIVE ============ */
 @media(max-width:980px){
   .topbar{padding:20px 28px}
   .brand{gap:12px}
-  .hero-inner{padding:128px 32px 380px;text-align:center;display:flex;justify-content:center}
+  #loop{display:none}  /* the moving graphic is for desktop; on phones the example comes sooner */
+  .hero{min-height:0}
+  .hero-inner{padding:116px 32px 72px;text-align:center;display:flex;justify-content:center}
   .hero-copy{max-width:600px}
   .eyebrow{justify-content:center}
-  .hero p{margin-left:auto;margin-right:auto}
+  .hero p.hero-body{margin-left:auto;margin-right:auto}
   .hero-actions{justify-content:center}
   .section{padding:96px 32px}
   .scrollcue{display:none}
-  .pains,.gets{grid-template-columns:1fr}
+  .gets,.trades,.plan-list,.samples{grid-template-columns:1fr}
+  .samples{max-width:520px;margin-left:auto;margin-right:auto}
   .flow4{grid-template-columns:1fr;gap:6px}
   .farrow{transform:rotate(90deg);padding:2px 0}
-  .shots{grid-template-columns:1fr;max-width:320px;margin-left:auto;margin-right:auto}
 }
 @media(max-width:560px){
   .topbar{padding:16px 20px}
   .brand-sep,.brand-tag{display:none}
-  .nav-cta{padding:11px 18px;font-size:9px;letter-spacing:.16em}
+  .nav-signin{display:none}  /* on phones Sign in is in the hero */
+  .nav-cta{padding:10px 18px;letter-spacing:.08em}
+  .hero-actions .btn-amber,.hero-actions .btn-ghost,.cta-btns .btn-amber,.cta-btns .btn-ghost{width:100%}
+  .cta-btns{width:100%}
   .section{padding:78px 22px}
   .price{padding:38px 26px 32px}
   .price-btns{flex-direction:column}
   .price-btns .btn-amber,.price-btns .btn-ghost{min-width:0;width:100%}
   footer{padding:38px 22px}
   .foot-top{flex-direction:column}
-  .foot-links{flex-direction:column;gap:14px}
+  .foot-links{display:grid;grid-template-columns:1fr 1fr;width:100%;gap:4px 16px}
   .cta{padding:110px 22px}
   .wa-float{bottom:18px;right:18px;width:52px;height:52px}
 }
 @media(max-width:375px){
-  .hero-inner{padding:110px 18px 340px}
+  .hero-inner{padding:104px 18px 60px}
   .section{padding:64px 16px}
   .price{padding:32px 18px 28px}
 }
 @media(prefers-reduced-motion:reduce){
   html{scroll-behavior:auto}
-  .eyebrow,.hero h1,.hero p,.hero-actions,.scrollcue{animation:none;opacity:1;transform:none}
+  .eyebrow,.hero h1,.hero p.hero-body,.hero-actions,.hero-notes,.scrollcue{animation:none;opacity:1;transform:none}
   .scrollcue .ln{animation:none}
   .reveal{opacity:1;transform:none}
 }
@@ -227,7 +264,7 @@ footer{border-top:1px solid var(--border3);padding:44px 64px;max-width:1340px;ma
 </head>
 <body>
 
-<!-- NAV -->
+<!-- NAV — on phones: logo and one button -->
 <div class="topbar" id="topbar">
   <div class="brand">
     <a href="../index.html" class="wordmark"><b>G7</b> Capital</a>
@@ -235,76 +272,70 @@ footer{border-top:1px solid var(--border3);padding:44px 64px;max-width:1340px;ma
     <span class="brand-tag">Scout</span>
   </div>
   <div class="nav-right">
-    <button class="lang-toggle active" id="btnEn" onclick="setLang('en')">EN</button>
-    <span class="lang-sep">|</span>
-    <button class="lang-toggle" id="btnHi" onclick="setLang('hi')">हिंदी</button>
-    <a class="btn-amber nav-cta" id="navCta">Book a Demo</a>
-    <a href="../login.html?product=scout" class="nav-signin" style="font-size:10px;letter-spacing:.12em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .3s;padding:8px 4px">Sign in</a>
+    <a href="../login.html?product=scout" class="nav-signin">Sign in</a>
+    <a class="btn-amber nav-cta" href="signup.html?plan=free">Start free</a>
   </div>
 </div>
 
 <!-- HERO -->
 <section class="hero" id="top">
-  <canvas id="loop"></canvas>
+  <canvas id="loop" aria-hidden="true"></canvas>
   <div class="hero-inner">
     <div class="hero-copy">
-      <div class="eyebrow">G7 Capital · AI Employees</div>
-      <h1>
-        <span class="nm">Scout</span>
-        <span class="rl" data-hi="आपका AI सेल्स साथी">Your AI Business Development Employee</span>
-      </h1>
-      <p data-hi="Scout आपके सही कस्टमर ढूंढता है, उन्हें जोड़ने के लिए तैयार मैसेज देता है, और उन्हें बार-बार वापस लाता है — रोज़ का एक आसान प्लान, पहले दिन से।">Scout finds your best customers, helps you win them, keeps them coming back, and grows your revenue — all in a simple plan you can follow from day one.</p>
+      <div class="eyebrow">Scout by G7 Capital</div>
+      <h1>New customers for your local business, <span class="it">every morning.</span></h1>
+      <p class="hero-body">Scout finds up to 5 nearby businesses a day and writes a WhatsApp message for each. You tap send.</p>
       <div class="hero-actions">
-        <a id="heroCta" class="btn-amber" href="pricing.html">Start now: ₹3,000/month</a>
-        <a id="heroFree" class="btn-ghost" href="signup.html?plan=free" style="padding:17px 20px;font-size:11px;text-align:center">Get a free business analysis</a>
+        <a class="btn-amber" href="signup.html?plan=free">Get my free analysis</a>
+        <a class="btn-ghost" href="pricing.html">See the plan: ₹3,000/month</a>
       </div>
-      <div class="hero-sub-links">
-        <a href="../login.html?product=scout" class="hero-signin">Already have an account? Sign in →</a>
+      <div class="hero-notes">
+        <div class="hero-free">Free. No card needed.</div>
+        <div class="refund-note">First payment fully refundable within 7 days, once per account.</div>
+        <div class="hero-promise">Scout never messages anyone. You read it, you tap send.</div>
+        <a href="../login.html?product=scout" class="hero-signin">Already have an account? Sign in</a>
       </div>
-      <div class="hero-sub" data-hi="एक नया कस्टमर ही इसकी कीमत निकाल देता है।">One new customer pays for it.</div>
     </div>
   </div>
   <div class="scrollcue"><div class="ln"></div><span>Scroll</span></div>
 </section>
 
-<!-- SEE IT WORK -->
-<section class="section" id="demo">
+<!-- THREE EXAMPLES — made-up businesses, each labelled "Example" -->
+<section class="section" id="example">
   <div class="reveal">
-    <div class="sec-label">See It Work</div>
-    <h2 class="sec-h">Two minutes. <span class="it">Start to finish.</span></h2>
+    <div class="sec-label">Your day with Scout</div>
+    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px)">This is what your morning <span class="it">looks like.</span></h2>
   </div>
-  <div class="video-wrap reveal">
-    <iframe src="https://www.youtube.com/embed/V_jShoqzVFU"
-            title="Scout demo"
-            loading="lazy"
-            allow="accelerometer; autoplay; clipboard-write; encrypted-media; gyroscope; picture-in-picture"
-            allowfullscreen></iframe>
+  <div class="samples reveal">
+    <div class="sample">
+      <div class="sample-top"><span>A lead</span><span class="sample-ex">Example</span></div>
+      <div class="s-name">Greenleaf Coworking</div>
+      <div class="s-meta">1.2 km away · 4.5★</div>
+      <div class="s-text"><b>Why:</b> 80+ people work here and there's no canteen.</div>
+      <span class="s-btn wa">WhatsApp</span>
+    </div>
+    <div class="sample">
+      <div class="sample-top"><span>The WhatsApp message</span><span class="sample-ex">Example</span></div>
+      <div class="s-bubble">Namaste ji, main Sharma Caterers se. Hum paas ke offices mein roz ghar jaisa lunch dete hain. Kya is hafte 5 logon ke liye ek trial lunch bhej doon?</div>
+    </div>
+    <div class="sample">
+      <div class="sample-top"><span>The morning email</span><span class="sample-ex">Example</span></div>
+      <div class="s-name">5 new leads + today's move for Sharma Caterers</div>
+      <div class="s-text s-row" style="padding-top:16px">1 follow-up due today: City Dental, messaged 3 days ago.</div>
+      <span class="s-btn open">Open Today</span>
+    </div>
   </div>
 </section>
 
-<!-- 01 — PROBLEM -->
-<section class="section" id="problem">
+<!-- HOW IT WORKS -->
+<section class="section" id="how">
   <div class="reveal">
-    <div class="sec-label">01 · The Problem</div>
-    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px);margin-bottom:46px">You know your product.<br>But finding customers feels like <span class="it">guesswork.</span></h2>
-    <p class="sec-body">Most business owners rely on walk-ins and word of mouth. There is no plan, no system — just hoping the right customers find you. Meanwhile your competitor down the road is taking the customers who should have been yours.</p>
-  </div>
-  <div class="pains reveal">
-    <div class="pain"><div class="pain-t">No plan</div><div class="pain-d">Most small businesses have no system for finding new customers.</div></div>
-    <div class="pain"><div class="pain-t">No time</div><div class="pain-d">You are running the business — who has time to figure out marketing?</div></div>
-    <div class="pain"><div class="pain-t">No budget</div><div class="pain-d">Hiring a marketing person or an agency costs more than you can justify.</div></div>
-  </div>
-</section>
-
-<!-- 02 — SOLUTION -->
-<section class="section" id="solution">
-  <div class="reveal">
-    <div class="sec-label">02 · Meet Scout</div>
-    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px);margin-bottom:46px">Scout is the AI employee that<br><span class="it">grows your business.</span></h2>
-    <p class="sec-body">Tell Scout about your business in 10 minutes. Scout studies your local market and gives you a complete plan — who your best customers are, exactly what to say to them, and what to do each day to win and keep them. Then every week, Scout adjusts the plan based on what worked.</p>
+    <div class="sec-label">How it works</div>
+    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px);margin-bottom:28px">Tell Scout about your business. <span class="it">It does the searching.</span></h2>
+    <p class="sec-body">Setup takes about 15 minutes, once. Scout studies your local market, then tells you who to contact, what to say and what to do each day.</p>
   </div>
   <div class="flow4 reveal">
-    <div class="fnode"><div class="fn-no">STAGE 01</div><div class="fn-k">Find</div><div class="fn-d">Scout finds your best customers nearby.</div></div>
+    <div class="fnode"><div class="fn-no">STAGE 01</div><div class="fn-k">Find</div><div class="fn-d">Scout finds nearby businesses that could buy from you or send you customers.</div></div>
     <div class="farrow">→</div>
     <div class="fnode"><div class="fn-no">STAGE 02</div><div class="fn-k">Convert</div><div class="fn-d">Win them with the right message.</div></div>
     <div class="farrow">→</div>
@@ -312,106 +343,102 @@ footer{border-top:1px solid var(--border3);padding:44px 64px;max-width:1340px;ma
     <div class="farrow">→</div>
     <div class="fnode"><div class="fn-no">STAGE 04</div><div class="fn-k">Grow</div><div class="fn-d">More customers. More revenue.</div></div>
     <div class="farrow">→</div>
-    <div class="fnode"><div class="fn-no">STAGE 05</div><div class="fn-k">Fund</div><div class="fn-d">Get matched to government of India schemes your business qualifies for.</div></div>
+    <div class="fnode"><div class="fn-no">STAGE 05</div><div class="fn-k">Fund</div><div class="fn-d">See government schemes and loans that may suit you.</div></div>
+  </div>
+  <div class="reveal">
+    <h3 class="video-h">See Scout in one minute.</h3>
+    <div class="video-wrap" id="videoWrap">
+      <button type="button" class="video-play" id="videoPlay"><span class="tri"></span><span>Play the demo</span></button>
+    </div>
   </div>
 </section>
 
-<!-- 03 — WHAT YOU GET EVERY DAY -->
+<!-- WHAT YOU GET -->
 <section class="section" id="daily">
   <div class="reveal">
-    <div class="sec-label">03 · What You Get Every Day</div>
-    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">Every morning, Scout tells you<br><span class="it">exactly what to do.</span></h2>
+    <div class="sec-label">What you get</div>
+    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px);margin-bottom:48px">Every morning, Scout tells you <span class="it">exactly what to do.</span></h2>
   </div>
-  <div class="get-group first reveal">Every Day</div>
   <div class="gets reveal">
-    <div class="get"><div class="get-n">01</div><div class="get-t">Scout's Move Today</div><div class="get-d">One clear action each morning with a ready message you can send right away.</div></div>
-    <div class="get"><div class="get-n">02</div><div class="get-t">Talk to Scout</div><div class="get-d">Ask "What's my update?" by voice or type any question — Scout answers about your business.</div></div>
-    <div class="get"><div class="get-n">03</div><div class="get-t">Morning Brief</div><div class="get-d">Today's actions and today's news, every day at 8 am in your inbox.</div></div>
-  </div>
-  <div class="gets reveal" style="margin-top:1px">
-    <div class="get"><div class="get-n">04</div><div class="get-t">News with "Do This"</div><div class="get-d">What changed in your market and what to do about it — not just headlines.</div></div>
-    <div class="get"><div class="get-n">05</div><div class="get-t">Follow-Ups</div><div class="get-d">Who to chase today and what to say, with one-tap WhatsApp send.</div></div>
-    <div class="get"><div class="get-n">06</div><div class="get-t">Customer Links</div><div class="get-d">Track which of your links bring customers. Know what's working.</div></div>
-  </div>
-  <div class="gets reveal" style="margin-top:1px">
-    <div class="get"><div class="get-n">07</div><div class="get-t">Hindi, Hinglish or English</div><div class="get-d">All messages in your language. Switch anytime in settings.</div></div>
+    <div class="get"><div class="get-n">01</div><div class="get-t">Up to 5 new leads a day</div><div class="get-d">Nearby businesses, why each one fits, and a message ready to send.</div></div>
+    <div class="get"><div class="get-n">02</div><div class="get-t">Scout's Move Today</div><div class="get-d">One clear action each morning with a ready message you can send right away.</div></div>
+    <div class="get"><div class="get-n">03</div><div class="get-t">Follow-Ups</div><div class="get-d">Who to chase today and what to say. Tap WhatsApp, check the message, send.</div></div>
+    <div class="get"><div class="get-n">04</div><div class="get-t">Morning emails</div><div class="get-d">Two short emails each morning: your leads and follow-ups, then news for your trade. 8 am, or any time from 6 to 11.</div></div>
+    <div class="get"><div class="get-n">05</div><div class="get-t">News with "Do This"</div><div class="get-d">News for your trade and city, with what to do about it. In English.</div></div>
+    <div class="get"><div class="get-n">06</div><div class="get-t">Talk to Scout</div><div class="get-d">Ask about your leads and results, by typing or by voice in English. 10 questions a day.</div></div>
+    <div class="get"><div class="get-n">07</div><div class="get-t">Every customer in one place</div><div class="get-d">See who you messaged, who replied and who you won.</div></div>
+    <div class="get"><div class="get-n">08</div><div class="get-t">Bring regulars back</div><div class="get-d">A QR card for your counter. Customers scan it, and Scout tells you when to invite them back.</div></div>
+    <div class="get"><div class="get-n">09</div><div class="get-t">Customer Links</div><div class="get-d">See how many people tap your link from Instagram, Google or WhatsApp Status.</div></div>
+    <div class="get"><div class="get-n">10</div><div class="get-t">Your place on Google</div><div class="get-d">Every Monday, see where you show up for the searches that matter.</div></div>
+    <div class="get"><div class="get-n">11</div><div class="get-t">Local creators</div><div class="get-d">Instagram creators near you, with a message ready to send.</div></div>
+    <div class="get"><div class="get-n">12</div><div class="get-t">Hindi, Hinglish or English</div><div class="get-d">Customer messages in Hindi, Hinglish or English. The app, emails and news are in English.</div></div>
   </div>
 </section>
 
-<!-- 04 — YOUR GROWTH PLAN -->
+<!-- GROWTH PLAN — short -->
 <section class="section" id="get">
   <div class="reveal">
-    <div class="sec-label">04 · Your Growth Plan</div>
-    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">Not advice.<br><span class="it">A plan you can actually follow.</span></h2>
-    <p class="get-sub">Scout covers everything — from finding your first customer to growing your revenue month after month.</p>
+    <div class="sec-label">Your growth plan</div>
+    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">A plan <span class="it">you can follow.</span></h2>
   </div>
-
-  <div class="get-group first reveal">Find &amp; Win Customers</div>
-  <div class="gets reveal">
-    <div class="get"><div class="get-n">01</div><div class="get-t">Your Best Customers</div><div class="get-d">3 specific customer types to target, with exactly where to find them near you.</div></div>
-    <div class="get"><div class="get-n">02</div><div class="get-t">Ready-To-Send Messages</div><div class="get-d">Copy-paste WhatsApp messages in Hindi, Hinglish, or English — two versions to test.</div></div>
-    <div class="get"><div class="get-n">03</div><div class="get-t">A 5-Day Action Plan</div><div class="get-d">What to do each day, with clear targets and the time it takes.</div></div>
-  </div>
-
-  <div class="get-group reveal">Keep &amp; Multiply Customers</div>
-  <div class="gets reveal">
-    <div class="get"><div class="get-n">04</div><div class="get-t">WhatsApp Calendar</div><div class="get-d">4 weeks of pre-written broadcast messages — just copy and send at the right time.</div></div>
-    <div class="get"><div class="get-n">05</div><div class="get-t">Win Back Lost Customers</div><div class="get-d">Find customers who stopped coming and bring them back with the right message.</div></div>
-    <div class="get"><div class="get-n">06</div><div class="get-t">Referral Engine</div><div class="get-d">A complete referral program — what to offer, who to ask, and exactly what to say. Turn happy customers into a sales force.</div></div>
-  </div>
-
-  <div class="get-group reveal">Grow Your Business</div>
-  <div class="gets reveal">
-    <div class="get"><div class="get-n">07</div><div class="get-t">Expansion Intelligence</div><div class="get-d">New customer segments, new areas, and new revenue opportunities to expand into.</div></div>
-    <div class="get"><div class="get-n">08</div><div class="get-t">Government Schemes</div><div class="get-d">Schemes your business qualifies for — with the actual links and phone numbers to apply. Free money most owners never claim.</div></div>
-    <div class="get"><div class="get-n">09</div><div class="get-t">Grow Every Week</div><div class="get-d">Check in each Friday. Scout updates your plan based on what actually worked — so every week gets sharper.</div></div>
-  </div>
+  <ul class="plan-list reveal">
+    <li><b>Your best customers.</b> 3 customer types to target, and where to find them near you.</li>
+    <li><b>Ready messages.</b> Two versions of each, so you can test which works.</li>
+    <li><b>A 5-day action plan.</b> What to do each day, with clear targets and the time it takes.</li>
+    <li><b>WhatsApp calendar.</b> 4 weeks of messages, ready to copy and send.</li>
+    <li><b>Win back customers.</b> How to spot customers who stopped coming, and a message to bring them back.</li>
+    <li><b>Referrals.</b> What to offer, who to ask and what to say.</li>
+    <li><b>Government schemes.</b> Government schemes and loans that may suit your business, and where to apply. Check the rules before you apply.</li>
+    <li><b>Weekly check-in.</b> Check in once a week. Scout updates your plan from what worked.</li>
+  </ul>
 </section>
 
-<!-- SEE YOUR DAY WITH SCOUT -->
-<section class="section" id="shots">
-  <div class="reveal">
-    <div class="sec-label">See Your Day With Scout</div>
-    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">This is what your morning <span class="it">looks like.</span></h2>
-  </div>
-  <div class="shots reveal" id="shotGrid"></div>
-</section>
-
-<!-- 05 — WHO IT WORKS FOR -->
+<!-- WHO IT WORKS FOR -->
 <section class="section" id="who">
   <div class="reveal">
-    <div class="sec-label">05 · Built For Your Business</div>
-    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">41 business types.<br><span class="it">Every Indian market.</span></h2>
+    <div class="sec-label">Built for your business</div>
+    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">41 business types. <span class="it">Who Scout finds for them.</span></h2>
   </div>
-  <div class="tags reveal" id="tags"></div>
-  <div class="tag-note reveal">From metro suburbs to Tier 2 towns to Tier 3 districts — Scout calibrates to your exact market.</div>
+  <div class="trades reveal">
+    <div class="trade"><b>Caterer</b>offices and event venues</div>
+    <div class="trade"><b>Gym</b>nearby offices and housing societies</div>
+    <div class="trade"><b>CA firm</b>new shops and clinics</div>
+  </div>
+  <div class="tags" id="tags"></div>
 </section>
 
-<!-- 06 — PRICING -->
+<!-- PRICING -->
 <section class="section" id="pricing">
   <div class="reveal">
-    <div class="sec-label">06 · Pricing</div>
-    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px)" data-hi="एक नया कस्टमर ही <span class='it'>इसकी कीमत निकाल देता है।</span>">One new customer <span class="it">pays for it.</span></h2>
+    <div class="sec-label">Pricing</div>
+    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px)">For many businesses, <span class="it">one new customer covers the month.</span></h2>
   </div>
   <div class="price-wrap reveal">
     <div class="price">
-      <div class="price-label">Scout — Everything Included</div>
-      <ul class="price-feats" id="priceFeats">
+      <div class="price-label">Scout: everything included</div>
+      <ul class="price-feats">
+        <li>Up to 5 new leads every day, found near your business</li>
+        <li>A message written for each lead, to send on WhatsApp or use on a call</li>
         <li>Scout's move every morning with a ready message</li>
-        <li>Talk to Scout — voice or text, any question about your business</li>
-        <li>Morning brief at 8 am — actions + news in your inbox</li>
-        <li>News with "Do this" — market changes and what to do</li>
-        <li>Follow-ups — who to chase and one-tap WhatsApp send</li>
-        <li>Customer links — track what brings customers</li>
-        <li>3 customer types with ready-to-send messages</li>
-        <li>5-day action plan, updated weekly</li>
-        <li>WhatsApp broadcast calendar — 4 weeks of messages</li>
-        <li>Win-back, referral, and expansion plans</li>
-        <li>Government schemes matched to your business</li>
-        <li>Weekly check-in — Scout sharpens the plan each week</li>
-        <li>Hindi, Hinglish, or English — switch anytime</li>
+        <li>Follow-ups: who to chase and what to say</li>
+        <li>Two short emails each morning: leads and follow-ups, then news for your trade</li>
+        <li>Ask Scout about your leads and results: 10 questions a day</li>
+        <li>Every customer in one place</li>
+        <li>A QR card to bring regulars back</li>
+        <li>Customer links: see how many people tap</li>
+        <li>Your place on Google, every Monday</li>
+        <li>Local creators near you</li>
+        <li>Your growth plan: 3 customer types, a 5-day plan and 4 weeks of WhatsApp messages</li>
+        <li>Win-back, referral and growth ideas</li>
+        <li>Government scheme and loan ideas for your business</li>
+        <li>Weekly check-in that updates your plan</li>
+        <li>Customer messages in Hindi, Hinglish or English</li>
       </ul>
-      <div class="price-btns" id="priceBtns"></div>
+      <div class="price-btns">
+        <a href="signup.html?plan=monthly" class="btn-amber">Start now: ₹3,000/month</a>
+        <a href="signup.html?plan=yearly" class="btn-ghost">Save 20%: ₹28,800/year</a>
+      </div>
+      <div class="refund-note" style="margin-top:16px">First payment fully refundable within 7 days, once per account.</div>
     </div>
   </div>
 </section>
@@ -422,19 +449,25 @@ footer{border-top:1px solid var(--border3);padding:44px 64px;max-width:1340px;ma
     <div class="sec-label">Questions</div>
     <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">Frequently asked.</h2>
   </div>
-  <div class="faq-list reveal" id="faqList"></div>
+  <div class="faq-list" id="faqList"></div>
 </section>
 
-<!-- FINAL CTA — "Your competition is already using it" -->
+<!-- FINAL CTA -->
 <section class="cta" id="start">
   <div class="cta-inner reveal">
-    <h2>Your competition is already using it —<br><span class="it">and getting ahead.</span></h2>
-    <p class="lead">Just one new customer covers your cost. Everything after that is profit.</p>
-    <a id="ctaBtn" class="btn-amber" href="pricing.html">Start now: ₹3,000/month</a>
-    <div style="margin-top:12px"><a id="ctaFree" class="btn-ghost" href="signup.html?plan=free" style="padding:14px 32px;font-size:11px;text-align:center;display:inline-block">Get a free business analysis</a></div>
-    <div class="cta-links">
-      <div class="row">Already have an account? <a href="../login.html?product=scout">Sign in →</a></div>
+    <h2>Start tomorrow with <span class="it">new businesses to contact.</span></h2>
+    <p class="lead">₹3,000 a month. First payment fully refundable within 7 days.</p>
+    <div class="cta-btns">
+      <a class="btn-amber" href="signup.html?plan=free">Get my free analysis</a>
+      <a class="btn-ghost" href="pricing.html">See the plan: ₹3,000/month</a>
     </div>
+    <div class="hero-free" style="margin-top:18px">Free. No card needed.</div>
+    <div class="refund-note">Answer 3 questions. See how many businesses near you could become customers, and get one with a message ready to send.</div>
+    <div class="refund-note">First payment fully refundable within 7 days, once per account.</div>
+    <div class="cta-links">
+      <div class="row">Already have an account? <a href="../login.html?product=scout">Sign in</a></div>
+    </div>
+    <div class="trust">Built by G7 Capital, Bengaluru.<br><a id="trustEmail"></a></div>
   </div>
 </section>
 
@@ -449,106 +482,40 @@ footer{border-top:1px solid var(--border3);padding:44px 64px;max-width:1340px;ma
 <script src="../assets/scout-site.js?v=2"></script>
 <script>
 
-/* ============================================================
-   HINDI STRINGS — hero, pricing heading, FAQ
-   ============================================================ */
-var HI = {
-  heroRole: 'आपका AI सेल्स साथी',
-  heroBody: 'Scout आपके सही कस्टमर ढूंढता है, उन्हें जोड़ने के लिए तैयार मैसेज देता है, और उन्हें बार-बार वापस लाता है — रोज़ का एक आसान प्लान, पहले दिन से।',
-  heroSub: 'एक नया कस्टमर ही इसकी कीमत निकाल देता है।',
-  heroCta: 'अभी शुरू करें: ₹3,000/month',
-  heroFree: 'फ्री बिज़नेस एनालिसिस पाएं',
-  pricingH: 'एक नया कस्टमर ही <span class="it">इसकी कीमत निकाल देता है।</span>',
-  faq: [
-    { q: 'क्या मेरा डेटा सेफ है?', a: 'आपका डेटा सुरक्षित रहता है — कभी शेयर या बेचा नहीं जाता। कभी भी डिलीट करवा सकते हैं।' },
-    { q: 'क्या Scout मेरे कस्टमर को खुद मैसेज करता है?', a: 'नहीं। Scout मैसेज लिखता है, भेजते आप हैं — अपने WhatsApp से, एक टैप में।' },
-    { q: 'कौन-कौन सी भाषा?', a: 'Hindi, Hinglish, English — Settings में कभी भी बदल सकते हैं।' },
-    { q: 'अगर काम नहीं आया तो?', a: 'हम कॉल पर आपके साथ सेटअप करते हैं और हर हफ़्ते चेक करते हैं। अगर फ़ायदा नहीं हो रहा, तो आप कभी भी बंद कर सकते हैं।' },
-    { q: 'क्या कैंसल कर सकते हैं?', a: 'हाँ। मंथली प्लान है, कोई लॉक-इन नहीं।' },
-    { q: 'लैपटॉप चाहिए?', a: 'नहीं, आपके फ़ोन पर चलता है।' },
-    { q: 'सेटअप में कितना टाइम?', a: 'करीब 10 मिनट।' },
-    { q: 'GST इनवॉइस मिलता है?', a: 'हाँ, हर महीने GST इनवॉइस मिलेगा।', gst: true }
-  ]
-};
+/* The Hindi switch is hidden for now. The old Hindi text is in git history; it needs
+   a fresh translation of this page before it comes back. */
 
 /* ============================================================
-   FAQ DATA (English)
+   FAQ
    ============================================================ */
-var FAQ_EN = [
-  { q: 'Is my data safe?', a: 'Your data is stored securely, never shared or sold. Delete it anytime on request.' },
-  { q: 'Does Scout message my customers itself?', a: 'No. Scout writes the message; you send it from your own WhatsApp with one tap.' },
-  { q: 'Which languages?', a: 'Hindi, Hinglish, and English. Change anytime in settings.' },
-  { q: 'What if it doesn\'t work for me?', a: 'We set it up with you on a call and check in weekly. If it isn\'t helping, you stop.' },
-  { q: 'Can I cancel?', a: 'Yes, monthly, no lock-in.' },
+var FAQ = [
+  { q: 'Does Scout message my customers itself?', a: 'No. Scout writes the message. You check it and tap send, from your own WhatsApp.' },
+  { q: 'Do I need WhatsApp Business?', a: 'No. Messages open in your normal WhatsApp. You check each one and tap send.' },
+  { q: 'Will it work in my area?', a: 'Scout uses Google Maps, so it works best where many businesses are listed. In smaller towns you may get fewer than 5 leads a day. Try the free analysis first.' },
+  { q: 'What if it doesn\'t work for me?', a: 'Your first payment is fully refundable within 7 days, once per account. Ask for it in Settings. You can also cancel anytime.' },
+  { q: 'Can I get a refund?', a: 'Yes. Your first payment is fully refundable within 7 days, once per account. Renewals and later purchases aren\'t.' },
+  { q: 'Can I cancel?', a: 'Yes, anytime in Settings. You keep access until the end of the period you paid for.' },
+  { q: 'Is my data safe?', a: 'We never sell your data. We share only what\'s needed with the companies that run Scout, such as Google, Razorpay and our AI provider. Email us to have it deleted.' },
+  { q: 'Which languages?', a: 'Customer messages in Hindi, Hinglish or English. The app, emails and news are in English.' },
+  { q: 'How long is setup?', a: 'About 15 minutes, once.' },
   { q: 'Do I need a laptop?', a: 'No, works on your phone.' },
-  { q: 'How long is setup?', a: 'About 10 minutes.' },
-  { q: 'Is a GST invoice given?', a: 'Yes, you receive a GST invoice every month.', gst: true }
+  { q: 'Is a GST invoice given?', a: 'Yes, you receive a GST invoice every month.', gst: true }  /* shown only when gstInvoice is on in scout-site.js */
 ];
 
-/* ============================================================
-   LANGUAGE TOGGLE
-   ============================================================ */
-var _lang = 'en';
-try { var s = localStorage.getItem('scout_lang'); if (s === 'hi') _lang = 'hi'; } catch(e){}
+function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
 
-function setLang(l) {
-  _lang = l;
-  try { localStorage.setItem('scout_lang', l); } catch(e){}
-  applyLang();
-}
-
-function applyLang() {
-  var hi = (_lang === 'hi');
-  document.getElementById('btnEn').classList.toggle('active', !hi);
-  document.getElementById('btnHi').classList.toggle('active', hi);
-
-  /* Hero */
-  var els = document.querySelectorAll('[data-hi]');
-  els.forEach(function(el) {
-    if (!el._enText) el._enText = el.innerHTML;
-    el.innerHTML = hi ? el.getAttribute('data-hi') : el._enText;
-  });
-
-  /* Hero CTA */
-  var heroCta = document.getElementById('heroCta');
-  if (heroCta) {
-    if (!heroCta._enText) heroCta._enText = heroCta.textContent;
-    heroCta.textContent = hi ? HI.heroCta : heroCta._enText;
-  }
-  var heroFree = document.getElementById('heroFree');
-  if (heroFree) {
-    if (!heroFree._enText) heroFree._enText = heroFree.textContent;
-    heroFree.textContent = hi ? HI.heroFree : heroFree._enText;
-  }
-
-  /* FAQ */
-  renderFaq();
-}
-
-/* ============================================================
-   RENDER FUNCTIONS
-   ============================================================ */
 function renderFaq() {
-  var list = document.getElementById('faqList');
-  if (!list) return;
-  var items = (_lang === 'hi') ? HI.faq : FAQ_EN;
-  var html = '';
-  items.forEach(function(f, i) {
-    if (f.gst && !SCOUT_SITE.gstInvoice) return;
-    html += '<div class="faq-item"><button class="faq-q" onclick="this.parentNode.classList.toggle(\'open\')">' +
-      esc(f.q) + '</button><div class="faq-a"><p>' + esc(f.a) + '</p></div></div>';
+  document.getElementById('faqList').innerHTML = FAQ.filter(function(f) { return !f.gst || SCOUT_SITE.gstInvoice; }).map(function(f) {
+    return '<div class="faq-item"><button class="faq-q" aria-expanded="false">' + esc(f.q) + '</button><div class="faq-a"><p>' + esc(f.a) + '</p></div></div>';
+  }).join('');
+  document.querySelectorAll('.faq-q').forEach(function(b) {
+    b.addEventListener('click', function() { b.setAttribute('aria-expanded', String(b.parentNode.classList.toggle('open'))); });
   });
-  list.innerHTML = html;
 }
 
-function renderPriceButtons() {
-  var el = document.getElementById('priceBtns');
-  if (!el) return;
-  var html = '<a href="signup.html?plan=monthly" class="btn-amber">Start now: ₹3,000/month</a>';
-  html += '<a href="signup.html?plan=yearly" class="btn-ghost">Save 20%: ₹28,800/year</a>';
-  el.innerHTML = html;
-}
-
+/* ============================================================
+   FOOTER, EMAIL, WHATSAPP BUTTON — details come from scout-site.js
+   ============================================================ */
 function renderFooter() {
   var el = document.getElementById('contact');
   if (!el) return;
@@ -573,22 +540,6 @@ function renderFooter() {
   el.innerHTML = html;
 }
 
-function renderShots() {
-  var grid = document.getElementById('shotGrid');
-  if (!grid) return;
-  var frames = [
-    { cap: 'Scout Move' },
-    { cap: 'Ready Messages' },
-    { cap: 'Follow-Ups Today' }
-  ];
-  var html = '';
-  frames.forEach(function(f) {
-    html += '<div class="shot"><div class="shot-ph">' + esc(f.cap) + '</div>' +
-      '<div class="shot-cap">' + esc(f.cap) + '</div></div>';
-  });
-  grid.innerHTML = html;
-}
-
 function renderWhatsApp() {
   var el = document.getElementById('waFloat');
   if (!el) return;
@@ -597,24 +548,23 @@ function renderWhatsApp() {
   el.style.display = 'flex';
 }
 
-function renderHeroCta() {
-  var navCta = document.getElementById('navCta');
-  /* Nav CTA always goes to pricing */
-  if (navCta) { navCta.href = 'pricing.html'; navCta.textContent = 'Start Now'; }
+function renderTrust() {
+  var el = document.getElementById('trustEmail');
+  el.href = 'mailto:' + SCOUT_SITE.email; el.textContent = SCOUT_SITE.email;
 }
 
-function esc(s) { return String(s == null ? '' : s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+/* Demo video: YouTube's privacy address, and only after a tap */
+document.getElementById('videoPlay').addEventListener('click', function() {
+  document.getElementById('videoWrap').innerHTML = '<iframe src="https://www.youtube-nocookie.com/embed/V_jShoqzVFU?autoplay=1&rel=0" title="Scout demo" allow="autoplay; encrypted-media; picture-in-picture" allowfullscreen></iframe>';
+});
 
 /* ============================================================
    INIT
    ============================================================ */
 renderFooter();
-renderPriceButtons();
 renderFaq();
-renderShots();
 renderWhatsApp();
-renderHeroCta();
-applyLang();
+renderTrust();
 
 const REDUCE = matchMedia('(prefers-reduced-motion:reduce)').matches;
 
@@ -658,7 +608,7 @@ const REDUCE = matchMedia('(prefers-reduced-motion:reduce)').matches;
 
   const STAGE_DUR=2.7, MAXLEVEL=4;
   const STA=[
-    {k:'FIND',    ang:-Math.PI/2, sub:'Scout finds your best customers nearby.'},
+    {k:'FIND',    ang:-Math.PI/2, sub:'Nearby businesses that fit yours.'},
     {k:'CONVERT', ang:0,          sub:'Win them with the right message.'},
     {k:'RETAIN',  ang:Math.PI/2,  sub:'Keep them coming back.'},
     {k:'GROW',    ang:Math.PI,    sub:'More customers. More revenue.'}
@@ -794,7 +744,7 @@ const REDUCE = matchMedia('(prefers-reduced-motion:reduce)').matches;
       ctx.fillStyle= active?rgba([20,14,6],0.9):'rgba(0,0,0,0)';
       ctx.beginPath(); ctx.arc(s.x,s.y,r*0.4,0,TAU); ctx.fill();
       const lx=s.x+Math.cos(s.ang)*22, ly=s.y+Math.sin(s.ang)*22;
-      ctx.font='10px "Tenor Sans", sans-serif';
+      ctx.font='12px "Tenor Sans", sans-serif';
       if('letterSpacing' in ctx) ctx.letterSpacing='2px';
       ctx.textAlign = s.ang===0?'left':(Math.abs(s.ang)===Math.PI?'right':'center');
       ctx.fillStyle= active?rgba(AMB_L,0.95):rgba(GREY,0.6);
@@ -838,7 +788,7 @@ const REDUCE = matchMedia('(prefers-reduced-motion:reduce)').matches;
     const fade=REDUCE?1:Math.min(1, Math.min(sp,1-sp)*6+0.25);
     const y=cy+R+(narrow?30:38);
     ctx.textAlign='center';
-    ctx.font='10px "Tenor Sans", sans-serif';
+    ctx.font='12px "Tenor Sans", sans-serif';
     if('letterSpacing' in ctx) ctx.letterSpacing='3px';
     ctx.fillStyle=rgba(AMB,0.9*fade); ctx.fillText(cur.k, cx, y);
     if('letterSpacing' in ctx) ctx.letterSpacing='0px';
