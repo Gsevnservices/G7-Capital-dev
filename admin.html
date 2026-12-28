@@ -2,6 +2,11 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="assets/page-guard.js?v=1"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>G7 Admin Panel</title>
 
@@ -674,7 +679,7 @@ function renderFirmsTable(filter) {
   });
 
   if (filtered.length === 0) {
-    container.innerHTML = '<p class="loading-text">No ' + filter + ' accounts found.</p>';
+    container.innerHTML = '<p class="loading-text">No ' + escapeHtml(filter) + ' accounts found.</p>';
     return;
   }
 
@@ -697,12 +702,12 @@ function renderFirmsTable(filter) {
       var cUsed = isPaid ? (usage.paidCheckins || 0) : (usage.freeCheckins || 0);
       var aLimit = isPaid ? 3 : 1;
       var cLimit = isPaid ? 8 : 0;
-      usageCellHtml = '<span style="color:' + (aUsed >= aLimit ? '#e08080' : '#ccc') + '">A:' + aUsed + '/' + aLimit + '</span>' +
-        ' <span style="color:' + (cUsed >= cLimit ? '#e08080' : '#ccc') + '">C:' + cUsed + '/' + cLimit + '</span>';
+      usageCellHtml = '<span style="color:' + (aUsed >= aLimit ? '#e08080' : '#ccc') + '">A:' + escapeHtml(aUsed) + '/' + aLimit + '</span>' +
+        ' <span style="color:' + (cUsed >= cLimit ? '#e08080' : '#ccc') + '">C:' + escapeHtml(cUsed) + '/' + cLimit + '</span>';
     } else {
       var count = usage.count || 0;
       var limit = usage.limit || 50;
-      usageCellHtml = '<span style="color:' + (count >= limit ? '#e08080' : '#ccc') + '">' + count + '/' + limit + '</span>';
+      usageCellHtml = '<span style="color:' + (count >= limit ? '#e08080' : '#ccc') + '">' + escapeHtml(count) + '/' + escapeHtml(limit) + '</span>';
     }
 
     // Product badge
@@ -1014,13 +1019,13 @@ async function loadErrors() {
     d.errors.forEach(function(e) {
       var isToday = e.day === d.today;
       html += '<tr style="border-bottom:1px solid #1a1a1a;color:' + (isToday ? '#e0e0e0' : '#888') + '">' +
-        '<td style="padding:4px 6px">' + e.day + '</td>' +
-        '<td style="padding:4px 6px">' + e.source + '</td>' +
-        '<td style="padding:4px 6px">' + (e.route || '—') + '</td>' +
-        '<td style="padding:4px 6px">' + (e.firm_code || '—') + '</td>' +
-        '<td style="padding:4px 6px">' + (e.kind || '—') + '</td>' +
-        '<td style="padding:4px 6px;color:#E0922F">' + e.count + '</td>' +
-        '<td style="padding:4px 6px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + (e.message || '').replace(/"/g, '&quot;') + '">' + (e.message || '—') + '</td></tr>';
+        '<td style="padding:4px 6px">' + escapeHtml(e.day) + '</td>' +
+        '<td style="padding:4px 6px">' + escapeHtml(e.source) + '</td>' +
+        '<td style="padding:4px 6px">' + (escapeHtml(e.route) || '—') + '</td>' +
+        '<td style="padding:4px 6px">' + (escapeHtml(e.firm_code) || '—') + '</td>' +
+        '<td style="padding:4px 6px">' + (escapeHtml(e.kind) || '—') + '</td>' +
+        '<td style="padding:4px 6px;color:#E0922F">' + escapeHtml(e.count) + '</td>' +
+        '<td style="padding:4px 6px;max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="' + escapeHtml(e.message) + '">' + (escapeHtml(e.message) || '—') + '</td></tr>';
     });
     html += '</table>';
     el.innerHTML = html;
@@ -1085,10 +1090,10 @@ async function loadScoutStats() {
       chartHtml +=
         '<div style="flex:1;display:flex;flex-direction:column;align-items:center;gap:4px">' +
           '<div style="font-size:10px;color:' + (isToday ? '#C9A84C' : '#555') + ';min-height:16px;line-height:1">' +
-            (d.count > 0 ? d.count : '') +
+            (d.count > 0 ? escapeHtml(d.count) : '') +
           '</div>' +
           '<div style="width:100%;background:' + barColor + ';height:' + pct + '%;min-height:3px;transition:height .3s"></div>' +
-          '<div style="font-size:9px;color:#444;letter-spacing:.04em">' + label + '</div>' +
+          '<div style="font-size:9px;color:#444;letter-spacing:.04em">' + escapeHtml(label) + '</div>' +
         '</div>';
     });
     document.getElementById('scoutChart').innerHTML = chartHtml;
@@ -1114,7 +1119,7 @@ async function loadScoutStats() {
         }
         tableHtml +=
           '<tr>' +
-          '<td style="color:#666">' + dateStr + '</td>' +
+          '<td style="color:#666">' + escapeHtml(dateStr) + '</td>' +
           '<td><span class="firm-code-badge">' + escapeHtml(entry.firmCode || '—') + '</span></td>' +
           '<td>' + escapeHtml(entry.businessType || '—') + '</td>' +
           '<td>' + escapeHtml(entry.city || '—') + '</td>' +
@@ -1144,7 +1149,7 @@ async function loadScoutStats() {
           '<td>' + escapeHtml(f.businessName || '—') + (f.city ? '<br><span style="color:#444;font-size:10px">' + escapeHtml(f.city) + '</span>' : '') + '</td>' +
           '<td style="color:' + stageColor + '">' + escapeHtml(f.stage || '—') + '</td>' +
           '<td style="color:#666">' + escapeHtml(f.stopReason || '—') + '</td>' +
-          '<td style="color:#666">' + (f.output_tokens ? f.output_tokens + ' tok' : f.chars ? f.chars + ' ch' : '—') + '</td>' +
+          '<td style="color:#666">' + (f.output_tokens ? escapeHtml(f.output_tokens) + ' tok' : f.chars ? escapeHtml(f.chars) + ' ch' : '—') + '</td>' +
           '<td style="color:#666;font-size:10px">' + escapeHtml((f.failedSections || []).join(', ') || '—') + '</td>' +
           '</tr>';
         if (f.parseError) {
@@ -1390,7 +1395,7 @@ function adminPost(path, extra) {
 }
 
 function escapeHtml(str) {
-  if (!str) return '';
+  if (!str && str !== 0) return '';
   return String(str)
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')

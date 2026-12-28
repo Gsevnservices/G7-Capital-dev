@@ -962,6 +962,9 @@ function exportNoteAsPDF(dealId) {
     return;
   }
 
+  // Saved text goes into the print page as HTML, so clean it first
+  function safe(t) { return String(t == null ? '' : t).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;'); }
+
   // Format the date for the header
   var screenedDate = new Date(deal.dateScreened);
   var formattedDate = screenedDate.toLocaleDateString('en-GB', {
@@ -983,7 +986,7 @@ function exportNoteAsPDF(dealId) {
   // Build the complete printable HTML document
   var printHTML = '<!DOCTYPE html><html><head>' +
     '<meta charset="UTF-8">' +
-    '<title>G7 Workspace — ' + deal.companyName + ' — Screening Note</title>' +
+    '<title>G7 Workspace — ' + safe(deal.companyName) + ' — Screening Note</title>' +
     '<style>' +
     // Reset
     '*{margin:0;padding:0;box-sizing:border-box}' +
@@ -1013,11 +1016,11 @@ function exportNoteAsPDF(dealId) {
     // Header block
     '<div class="print-header">' +
       '<div class="print-firm">G7 Workspace — Deal Screening Note</div>' +
-      '<div class="print-title">' + deal.companyName + '</div>' +
+      '<div class="print-title">' + safe(deal.companyName) + '</div>' +
       '<div class="print-meta">' +
         '<span>Screened: ' + formattedDate + '</span>' +
-        '<span>Source: ' + deal.source + '</span>' +
-        (deal.partnerDecision ? '<span>Partner: ' + deal.partnerDecision + '</span>' : '') +
+        '<span>Source: ' + safe(deal.source) + '</span>' +
+        (deal.partnerDecision ? '<span>Partner: ' + safe(deal.partnerDecision) + '</span>' : '') +
       '</div>' +
     '</div>' +
     // Note body

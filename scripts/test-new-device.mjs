@@ -16,6 +16,8 @@ const DEV_SITE = 'https://gsevnservices.github.io/G7-Capital-dev';
 const DEV_WORKER = 'https://g7-proxy-dev.gsevnservices.workers.dev';
 
 const ADMIN_PW = process.env.ADMIN_PASSWORD;
+/* A new random password for the throwaway account on every run: none is kept in this file */
+const TEST_PASSWORD = 'T' + crypto.randomUUID();
 if (!ADMIN_PW) { console.error('ADMIN_PASSWORD not set. Run: source .env.local && node scripts/test-new-device.mjs'); process.exit(1); }
 
 let OK = 0, FAIL = 0;
@@ -193,7 +195,7 @@ try {
       const phone = '98' + String(10000000 + Math.floor(Math.random() * 89999999));
       const result = await workerPost('/auth/signup-free', {
         email,
-        password: 'TestPass123!',
+        password: TEST_PASSWORD,
         name: 'Limit Tester ' + i,
         businessName: 'Limit Test Biz ' + i,
         phone,

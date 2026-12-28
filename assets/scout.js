@@ -1876,7 +1876,7 @@ function speakableName(s) {
 /* HTML-escape a string for safe insertion into innerHTML or an attribute.
    Not enough inside onclick="...": use act() from env.js for buttons. */
 function escHtml(str) {
-  return String(str || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
+  return String(str || (str === 0 ? '0' : '')).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');
 }
 
 /* Only http(s) links reach an href — never javascript: or data: URLs. */

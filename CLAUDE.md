@@ -5,9 +5,9 @@
 
 ---
 
-## 1. WHO I AM AND HOW I WORK
+## 1. HOW TO WORK ON THIS PROJECT
 
-I am Pallav — the solo founder of G7 Capital. I have zero coding background. I use Claude as my development partner to build everything. This means:
+Write every report in plain English, with no jargon. Rules:
 
 - Always give me ONE complete file — never fragments or snippets
 - If updating an existing file, give me the full updated file
@@ -16,7 +16,7 @@ I am Pallav — the solo founder of G7 Capital. I have zero coding background. I
 - Add comments inside every code file explaining what each section does
 - Test your code mentally before writing it — it must work first try
 - Always make everything fully mobile responsive
-- If you are unsure about anything, ask me before writing code
+- If you are unsure about anything, ask before writing code
 
 ---
 
@@ -412,11 +412,7 @@ Clarifying questions flow built and deployed.
 1. Test clarifying questions flow with Paddle deal
 2. Test full scored note with Causal deal
 3. Fix any rendering issues found during testing
-4. Prepare Christian demo
-   - One real deal from his merchant bank pipeline
-   - Side-by-side comparison vs raw Claude
-   - Demo script written
-5. Begin Phase 2 planning
+4. Begin Phase 2 planning
    - Maya DD Associate system prompt
    - David Research Analyst system prompt
    - Stripe payment integration
@@ -456,24 +452,8 @@ Full page explaining the product.
 
 ---
 
-## 11. IMPORTANT CONTEXT — THE BUSINESS SITUATION
+## 11. DESIGN CONTEXT
 
-This prototype exists for one primary purpose right now:
-**To show Christian (senior IB partner, BofA + Credit Suisse background,
-building a merchant bank) that Alex does something ChatGPT cannot.**
-
-Christian's feedback: "It's generic — I can do this with ChatGPT."
-The prototype must answer this objection by demonstration, not explanation.
-
-The demo plan:
-1. Open workspace. Show firm configuration loaded.
-2. Submit a real deal Christian knows from his pipeline.
-3. Show Alex's output. Point out: firm thesis applied, deal history referenced,
-   consistent format, Single Point of Failure identified.
-4. Open raw Claude in another tab. Ask the same question.
-5. The difference is obvious. That is the product.
-
-This context should inform every design and UX decision.
 The product must feel like an institutional tool, not a startup demo.
 It must feel like something a firm would trust with real deal flow.
 
@@ -511,7 +491,7 @@ Added: workspace nav link to homepage (index.html)
 Added: callAlexRaw(), updateDealOutput() to workspace.js
 Added: dealContent field to g7_pending_result (submit.html)
 Tested: Paddle deal screened successfully on live URL
-Status: Phase 1 complete — ready for Christian demo
+Status: Phase 1 complete
 
 ### SESSION 3 — 5 April 2026
 Built: 6 advanced analytical frameworks
@@ -596,4 +576,4 @@ Status: Week 4 complete — Red Flag Library integrated
 ---
 
 *G7 Capital — Private Equity. Powered by Intelligence.*
-*Built by Pallav, solo founder, Gsevn Services*
+*Gsevn Services*

@@ -809,6 +809,7 @@ function pipelineDue() {
   try { reviewSkip = localStorage.getItem(scoutKey('scout_review_skip')) === 'true'; } catch(e) {}
 
   store.people.forEach(function(p) {
+    if (p.optedOut) return; /* asked for no more messages */
     /* Callback reminders — "call me later" with a date due today or past */
     if (p.callbackAt && p.status === 'replied' && !p.callbackDismissed) {
       var today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);

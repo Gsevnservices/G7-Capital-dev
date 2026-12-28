@@ -2,16 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="../assets/page-guard.js?v=1"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Workspace — G7 Capital</title>
 
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
 
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/alex-master-v1.js?v=16"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/workspace.js?v=17"></script>
+<script src="../assets/workspace.js?v=18"></script>
 
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 
@@ -740,7 +744,7 @@ function statusBadgeHtml(status) {
 function scoreHtml(score) {
   if (score === null || score === undefined) return '<span class="score-val score-none">—</span>';
   var cls = score >= 70 ? 'score-high' : score >= 40 ? 'score-mid' : 'score-low';
-  return '<span class="score-val ' + cls + '">' + score + '</span>';
+  return '<span class="score-val ' + cls + '">' + escHtml(score) + '</span>';
 }
 
 function decisionHtml(decision) {
@@ -752,7 +756,7 @@ function decisionHtml(decision) {
 }
 
 function escHtml(s) {
-  return s ? String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;') : '';
+  return (s || s === 0) ? String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;') : '';
 }
 
 
@@ -862,7 +866,7 @@ function init() {
     recent.forEach(function(deal) {
       tbHtml += '<tr ' + act('viewDeal', deal.id) + '>';
       tbHtml += '<td><span class="r-company">' + escHtml(deal.companyName) + '</span></td>';
-      tbHtml += '<td style="color:var(--grey2);white-space:nowrap">' + formatDate(deal.dateScreened) + '</td>';
+      tbHtml += '<td style="color:var(--grey2);white-space:nowrap">' + escHtml(formatDate(deal.dateScreened)) + '</td>';
       tbHtml += '<td>' + statusBadgeHtml(deal._status) + '</td>';
       tbHtml += '<td style="text-align:center">' + scoreHtml(deal._score) + '</td>';
       tbHtml += '<td>' + decisionHtml(deal.partnerDecision) + '</td>';
@@ -876,7 +880,7 @@ function init() {
       mcHtml += '<div class="recent-mobile-card" ' + act('viewDeal', deal.id) + '>';
       mcHtml += '<div class="rmc-top"><span class="rmc-name">' + escHtml(deal.companyName) + '</span>' + scoreHtml(deal._score) + '</div>';
       mcHtml += '<div class="rmc-meta">' + statusBadgeHtml(deal._status) + decisionHtml(deal.partnerDecision) + '</div>';
-      mcHtml += '<span class="rmc-date">' + formatDate(deal.dateScreened) + '</span>';
+      mcHtml += '<span class="rmc-date">' + escHtml(formatDate(deal.dateScreened)) + '</span>';
       mcHtml += '</div>';
     });
     document.getElementById('recentMobileCards').innerHTML = mcHtml;

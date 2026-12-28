@@ -83,7 +83,7 @@ async function sendCreditAlert(env, status, route) {
     }
     if (env.DB) await env.DB.prepare("DELETE FROM email_log WHERE firm_code = 'ADMIN' AND day = ? AND kind = 'credit_alert'").bind(day).run();
     await recordError(env, { source: 'worker', route: 'credit-alert', kind: 'alert_not_sent', message: 'Credit alert email not sent: ' + String(res.error || res.status || 'no RESEND_API_KEY').slice(0, 150) });
-  } catch (e) { console.error('credit alert failed:', e && e.message); }
+  } catch (e) { logError('credit alert failed:', e && e.message); }
 }
 
 async function anthropicFetch(url, init, callerRoute) {
@@ -92,12 +92,12 @@ async function anthropicFetch(url, init, callerRoute) {
   while (true) {
     r = await fetch(url, init);
     /* Log colo on every Anthropic call for placement visibility */
-    console.log(JSON.stringify({ anthropicCall: true, colo: _anthropicColo, status: r.status, route: callerRoute || 'anthropic' }));
+    logLine({ anthropicCall: true, colo: _anthropicColo, status: r.status, route: callerRoute || 'anthropic' });
     if (r.status !== 403) break;
     var body403 = await r.text();
     if (!/request not allowed/i.test(body403)) break;
     attempts++;
-    console.log(JSON.stringify({ anthropic403: true, colo: _anthropicColo, body: body403.slice(0, 200), attempt: attempts }));
+    logLine({ anthropic403: true, colo: _anthropicColo, body: body403.slice(0, 200), attempt: attempts });
     if (attempts >= 2) {
       throw new Error('Anthropic blocked this request (' + _anthropicColo + ') after ' + attempts + ' retries \u2014 check Worker placement');
     }
@@ -492,17 +492,28 @@ function normaliseCity(raw) {
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
-// HELPER: CORS HEADERS
-// All responses must include these so GitHub Pages (a different origin)
-// can read the response. The wildcard '*' is safe here because every
-// sensitive route is protected by session token or admin password.
+// HELPER: CORS
+// Only our own website may read the worker's answers from a browser.
+// Prod: gsevnservices.in and www. Dev: the dev site only. The check runs once,
+// in withCors(), on every answer that leaves the worker.
 // ─────────────────────────────────────────────────────────────────────────────
+const CORS_PROD = ['https://gsevnservices.in', 'https://www.gsevnservices.in'];
+const CORS_DEV = ['https://gsevnservices.github.io'];
+
 function corsHeaders() {
   return {
-    'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
     'Access-Control-Allow-Headers': 'Content-Type, Authorization',
   };
+}
+
+function withCors(res, request, env) {
+  var origin = request.headers.get('Origin') || '';
+  var out = new Response(res.body, res);
+  out.headers.delete('Access-Control-Allow-Origin');
+  out.headers.append('Vary', 'Origin');
+  if ((env.ENVIRONMENT === 'dev' ? CORS_DEV : CORS_PROD).indexOf(origin) !== -1) out.headers.set('Access-Control-Allow-Origin', origin);
+  return out;
 }
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -807,7 +818,7 @@ async function spendGuard(env, ctx, firmCode, name, opts) {
     }
     return { ok: true, active: active };
   } catch (e) {
-    console.error('spendGuard failed:', name, e && e.message);
+    logError('spendGuard failed:', name, e && e.message);
     return { ok: false, reason: 'error', response: jsonResponse({ error: 'service_busy', message: 'Scout is busy right now. Please try again in a few minutes.', detail: 'Scout is busy right now. Please try again in a few minutes.' }, 503) };
   }
 }
@@ -976,6 +987,391 @@ async function moveEmailIndex(env, firmCode, oldEmail, newEmail) {
   return '';
 }
 
+/* ═══════════════════════════════════════════════════════════════
+   PRIVACY — consent wording, download, account closing, erasure, nightly clean-up
+   ═══════════════════════════════════════════════════════════════ */
+var PRIVACY_EMAIL = 'gsevnservices@gmail.com';
+
+/* The sign-up notice. scout/signup.html shows exactly these words (a test compares them).
+   Change the words = change the version in both places. */
+var SIGNUP_NOTICE = { version: 'signup-v1', wording: [
+  'How Scout uses your data',
+  'G7 Capital, Bengaluru, runs Scout.',
+  'What we collect: your name, business name, email, phone and password (stored scrambled); what you tell us about your business; your customer list and messages if you add them; payment records; and basic security logs such as your IP address.',
+  'Why: to create your account, find possible customers near you, write messages and reports, send the emails you choose, take payment, and keep Scout secure.',
+  'Who helps us: Cloudflare (storage and website hosting), Anthropic (AI writing), Google (business search), Razorpay (payments) and Resend (email). Some of them handle data outside India, including in the USA.',
+  'How long: while your account is open. After you close it we lock your data and erase it after one year, except records the law makes us keep longer, such as invoices.',
+  'Your rights: you can see, correct, download or erase your data, name someone to act for you, and withdraw consent at any time in Settings > My data or by emailing ' + PRIVACY_EMAIL + '. If you withdraw, we may not be able to run your account.',
+  'Complaints: write to G7 Admin at ' + PRIVACY_EMAIL + '. If you are not satisfied, you can complain to the Data Protection Board of India.',
+  'To read this notice in another Indian language, write to ' + PRIVACY_EMAIL + '.',
+  '[x] I have read this notice and agree to G7 Capital using my data to provide Scout.',
+  '[x] I agree to the Terms.',
+  '[x] I am 18 or older and allowed to act for this business.'
+].join('\n') };
+
+/* All three boxes, and the notice version we know. Returns what is wrong, or ''. */
+function consentProblem(c) {
+  if (!c || c.version !== SIGNUP_NOTICE.version) return 'Please reload this page and try again.';
+  if (c.notice !== true || c.terms !== true || c.age !== true) return 'Please tick all three boxes to continue.';
+  return '';
+}
+
+/* The notice an end customer sees. The page shows these fields as they are, so what is
+   saved is what was shown. kind: 'join' (regulars card) or 'link' (contact link). */
+function customerNotice(kind, biz, contact) {
+  biz = biz || 'This business';
+  var tail = contact ? ' or message ' + contact : '';
+  var n = {
+    version: kind + '-v1',
+    title: biz + ' will use your details',
+    what: kind === 'join' ? 'your name, WhatsApp number, birthday month (optional), and your visits and messages with them.' : 'your name and WhatsApp number, and your messages with them.',
+    why: kind === 'join' ? 'to send you offers and updates on WhatsApp and keep your regular-customer record.' : 'to reply to you, send you offers and updates on WhatsApp, and keep your customer record.',
+    who: biz + ' decides how your details are used. Scout, run by G7 Capital, stores them for the business and uses suppliers, including an AI writing service, some outside India.',
+    choice: 'to see, correct or erase your details, or stop messages, tap "Leave or change my details"' + tail + '. You can also write to Scout at ' + PRIVACY_EMAIL + '.',
+    complaints: 'contact ' + biz + ' first, then the Data Protection Board of India.',
+    tick: 'I am 18 or older and I agree to ' + biz + ' using my details to send me offers and updates on WhatsApp.'
+  };
+  n.wording = [n.title, 'What: ' + n.what, 'Why: ' + n.why, 'Who: ' + n.who, 'Your choice: ' + n.choice, 'Complaints: ' + n.complaints, '[x] ' + n.tick].join('\n');
+  return n;
+}
+
+/* Saved once for the same person and the same words (again = true saves a fresh one) */
+async function saveConsent(env, firmCode, who, customerId, notice, at, again) {
+  await env.DB.prepare("INSERT INTO consents (firm_code, who, customer_id, notice, wording, at) SELECT ?1, ?2, ?3, ?4, ?5, ?6 " +
+    "WHERE ?7 = 1 OR NOT EXISTS (SELECT 1 FROM consents WHERE firm_code = ?1 AND who = ?2 AND customer_id = ?3 AND wording = ?5)")
+    .bind(firmCode, who, customerId || '', notice.version, notice.wording, new Date(at || Date.now()).toISOString(), again ? 1 : 0).run();
+}
+
+async function sha256Hex(text) {
+  var b = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
+  return Array.from(new Uint8Array(b)).map(function(x) { return x.toString(16).padStart(2, '0'); }).join('');
+}
+function longToken() { return (crypto.randomUUID() + crypto.randomUUID()).replace(/-/g, ''); }
+
+/* Is this account closed or deleted? Then its public pages stop taking new people. */
+async function firmIsClosed(env, firmCode) {
+  var u = await env.G7_KV.get('auth:users:' + firmCode, 'json');
+  return !u || !!u.deleted_at;
+}
+/* The phone number the business gave, for its own customers to write to */
+async function firmContact(env, firmCode) {
+  try {
+    var st = await loadScoutState(env, firmCode);
+    var p = st && st.pick('scout_pending_result');
+    return String((p && p.businessData && p.businessData.businessPhone) || '').slice(0, 30);
+  } catch (e) { return ''; }
+}
+/* Which business does this join code (f) or link code (g) belong to? */
+async function firmOfPublicCode(env, f, g) {
+  if (f && f.length <= 40) {
+    var reg = await env.G7_KV.get('regular:code:' + f, 'json');
+    return reg && reg.firmCode ? { firm: reg.firmCode, name: reg.businessName || '' } : null;
+  }
+  if (g && g.length <= 40 && env.DB) {
+    var row = await env.DB.prepare("SELECT firm_code FROM tracked_links WHERE code = ?").bind(g).first();
+    if (!row) return null;
+    var st = await loadScoutState(env, row.firm_code), p = st && st.pick('scout_pending_result');
+    return { firm: row.firm_code, name: (p && p.businessData && p.businessData.businessName) || '' };
+  }
+  return null;
+}
+
+/* A private link that opens this one customer's own details */
+async function newCustomerLink(env, firmCode, customerId) {
+  var t = longToken();
+  await env.DB.prepare("INSERT INTO customer_links (token_hash, firm_code, customer_id, created_at) VALUES (?, ?, ?, ?)")
+    .bind(await sha256Hex(t), firmCode, customerId, new Date().toISOString()).run();
+  return t;
+}
+
+/* ── Erase customers for real ── The row stays as an empty shell (code, id, Google place ID),
+   so other devices learn it is gone and the same business is not suggested again. */
+var BLANK_CUSTOMER = "name = '', phone = '', value = 0, next_action_at = NULL, data = '{}'";
+async function eraseCustomers(env, firmCode, ids) {
+  var now = new Date().toISOString();
+  for (var i = 0; i < ids.length; i += 20) {
+    var stmts = [];
+    ids.slice(i, i + 20).forEach(function(id) {
+      if (String(id).indexOf('cr_') === 0) { /* a creator's id holds their Instagram name: the whole row goes */
+        stmts.push(env.DB.prepare("DELETE FROM customers WHERE firm_code = ? AND id = ?").bind(firmCode, id));
+        stmts.push(env.DB.prepare("DELETE FROM customer_events WHERE firm_code = ? AND customer_id = ?").bind(firmCode, id));
+        return;
+      }
+      stmts.push(env.DB.prepare("UPDATE customers SET " + BLANK_CUSTOMER + ", deleted_at = COALESCE(deleted_at, ?), updated_at = ?, synced_at = ? WHERE firm_code = ? AND id = ?").bind(now, now, now, firmCode, id));
+      stmts.push(env.DB.prepare("UPDATE customer_events SET note = '' WHERE firm_code = ? AND customer_id = ?").bind(firmCode, id));
+      stmts.push(env.DB.prepare("DELETE FROM customer_links WHERE firm_code = ? AND customer_id = ?").bind(firmCode, id));
+    });
+    await env.DB.batch(stmts);
+  }
+  /* Copies outside the database: the old saved list, and the lead lists of the last two days */
+  var gone = new Set(ids), key = 'firms:' + firmCode + ':scout_state';
+  var blob = await env.G7_KV.get(key, 'json'), changed = false;
+  ['scout_pipeline', 'scout_pipeline_' + firmCode].forEach(function(k) {
+    if (!blob || !blob[k]) return;
+    try {
+      var asText = typeof blob[k] === 'string', p = asText ? JSON.parse(blob[k]) : blob[k];
+      if (!Array.isArray(p.people)) return;
+      var left = p.people.filter(function(x) { return !x || !gone.has(x.id); });
+      if (left.length === p.people.length) return;
+      p.people = left; blob[k] = asText ? JSON.stringify(p) : p; changed = true;
+    } catch (e) {}
+  });
+  if (changed) await kvPut(env, key, JSON.stringify(blob));
+  for (var d = 0; d < 2; d++) {
+    var day = new Date(Date.now() + 5.5 * 3600000 - d * 86400000).toISOString().slice(0, 10);
+    for (var base of ['scout:leads:', 'scout:creators:']) {
+      var ck = base + firmCode + ':' + day, c = await env.G7_KV.get(ck, 'json');
+      var list = Array.isArray(c) ? c : c && c.leads;
+      if (!Array.isArray(list) || !list.some(function(l) { return l && gone.has(l.id); })) continue;
+      var kept = list.filter(function(l) { return !l || !gone.has(l.id); });
+      if (Array.isArray(c)) c = kept; else c.leads = kept;
+      await kvPut(env, ck, JSON.stringify(c), { expirationTtl: 2 * 86400 });
+    }
+  }
+  return ids.length;
+}
+
+/* Every live row of a firm with this phone number (last 10 digits) */
+async function customersByPhone(env, firmCode, phone10) {
+  var r = await env.DB.prepare(
+    "SELECT id, source FROM customers WHERE firm_code = ? AND deleted_at IS NULL AND phone != '' AND " +
+    "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? LIMIT 50"
+  ).bind(firmCode, '%' + phone10).all();
+  return r.results || [];
+}
+
+/* The customer asked for no more messages. Follow-ups stop; the owner sees why. */
+async function stopMessages(env, firmCode, ids, askedRemoval) {
+  var now = new Date().toISOString(), stmts = [], what = askedRemoval ? 'Asked to be removed' : 'Asked for no more messages';
+  ids.forEach(function(id) {
+    stmts.push(env.DB.prepare("UPDATE customers SET data = json_set(data, '$.optedOut', ?1, '$.askedRemoval', CASE WHEN ?2 = 1 THEN ?1 ELSE json_extract(data, '$.askedRemoval') END), stage = CASE WHEN stage IN ('joined', 'won', 'regular') THEN stage ELSE 'not_interested' END, " +
+      "updated_at = ?1, synced_at = ?1 WHERE firm_code = ?3 AND id = ?4 AND deleted_at IS NULL").bind(now, askedRemoval ? 1 : 0, firmCode, id));
+    stmts.push(env.DB.prepare("INSERT INTO customer_events (firm_code, customer_id, type, note, at) VALUES (?, ?, 'opted_out', ?, ?)").bind(firmCode, id, what, now));
+  });
+  if (stmts.length) await env.DB.batch(stmts);
+}
+
+/* ── Download my data ── Everything about one account, without password hashes or internal keys.
+   Groups and the full analysis are part of the paid product: a free account gets what it can see. */
+async function buildMyData(env, firmCode) {
+  var user = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
+  var q = async function(sql) { return (await env.DB.prepare(sql).bind(firmCode).all()).results || []; };
+  var bill = await getBilling(env, firmCode);
+  var paid = !!(bill && bill.first_paid_at) || (await q("SELECT 1 FROM billing_payments WHERE firm_code = ? LIMIT 1")).length > 0;
+  var un = function(v) { if (typeof v !== 'string') return v; try { return JSON.parse(v.replace(/^```json\s*/i, '').replace(/```\s*$/, '').trim()); } catch (e) { return v; } };
+
+  var raw = await env.G7_KV.get('firms:' + firmCode + ':scout_state', 'json') || {}, other = {}, answers = {}, analysis = {};
+  Object.keys(raw).forEach(function(k) {
+    var name = k.replace('_' + firmCode, '');
+    if (name === 'scout_pipeline' || (!paid && isGroupStateKey(k, firmCode))) return; /* customers come from the database below */
+    var v = un(raw[k]);
+    if (name === 'scout_pending_result' && v && typeof v === 'object') {
+      answers = v.businessData || {};
+      analysis = un(v.scoutOutput) || {};
+      if (!paid) analysis = typeof analysis === 'object' ? redactScoutOutput(analysis) : {};
+    } else other[name.replace(/^scout_/, '')] = v;
+  });
+  var full = paid ? await env.G7_KV.get('scout:fullanalysis:' + firmCode, 'json') : null;
+  if (full && !Object.keys(analysis).length) analysis = full;
+
+  var settings = {};
+  (await q("SELECT key, value_json FROM firm_settings WHERE firm_code = ?")).forEach(function(r) {
+    if (r.key.indexOf('auth:') === 0 || (!paid && r.key === 'leadprofile')) return;
+    settings[r.key] = un(r.value_json);
+  });
+
+  var customers = [], leads = [], messages = [];
+  (await q("SELECT * FROM customers WHERE firm_code = ? AND deleted_at IS NULL ORDER BY created_at")).forEach(function(r) {
+    var found = r.source === 'places' || r.source === 'websearch', d = un(r.data) || {};
+    if (found && !paid) return;
+    (found ? leads : customers).push({
+      name: r.name, phone: r.phone, type: r.kind, stage: r.stage, source: r.source, value: r.value, added: r.created_at, changed: r.updated_at,
+      note: d.note || '', address: d.address || '', website: d.website || '', birthdayMonth: d.birthday || '', visits: d.visits || '', lastVisit: d.lastVisitAt || '',
+      agreedAt: d.consentAt || '', askedToStop: d.optedOut || ''
+    });
+    var m = d.messages || {};
+    Object.keys(m).forEach(function(k) { if (typeof m[k] === 'string' && m[k]) messages.push({ to: r.name, kind: k, text: m[k], at: '' }); });
+    (Array.isArray(d.thread) ? d.thread : []).forEach(function(t) { messages.push({ to: r.name, kind: t.dir === 'in' ? 'their reply' : 'your reply', text: t.text, at: t.at }); });
+  });
+  if (!paid) {
+    var free = await env.G7_KV.get('scout:freelead:' + firmCode, 'json');
+    var fl = free && (await previewForBrowser(env, firmCode, free)).unlockedLead;
+    if (fl && fl.name) leads.push({ name: fl.name, phone: fl.phone || '', address: fl.address || '', source: 'free lead' });
+  }
+
+  var alex = {};
+  for (var t of ['config', 'kb', 'deals', 'calibrations']) {
+    var av = await env.G7_KV.get('firms:' + firmCode + ':' + t, 'json');
+    if (av && (!Array.isArray(av) || av.length)) alex[t] = av;
+  }
+  var out = {
+    file: 'My Scout data', madeAt: new Date().toISOString(),
+    account: { username: firmCode, businessName: user.firmName || '', yourName: user.contactName || '', email: user.recoveryEmail || '', phone: user.phone || '',
+      created: user.createdAt ? new Date(user.createdAt).toISOString() : '', messageLanguage: user.messageLanguage || '', emails: emailPrefs(user) },
+    agreements: await q("SELECT notice, lang, at, wording FROM consents WHERE firm_code = ? AND who = 'owner' ORDER BY id"),
+    businessAnswers: answers, analysis: analysis, customers: customers, leads: leads, messages: messages,
+    customerHistory: (await q("SELECT c.name, e.type, e.from_stage, e.to_stage, e.note, e.at FROM customer_events e JOIN customers c ON c.firm_code = e.firm_code AND c.id = e.customer_id WHERE e.firm_code = ? AND c.deleted_at IS NULL " +
+      (paid ? '' : "AND c.source NOT IN ('places', 'websearch') ") + "ORDER BY e.at")),
+    plan: bill ? { plan: bill.plan, status: bill.status, firstPaid: bill.first_paid_at, paidUntil: bill.current_period_end, refunded: bill.refunded_at } : {},
+    payments: (await q("SELECT payment_id, plan, amount, created_at FROM billing_payments WHERE firm_code = ? ORDER BY created_at")).map(function(p) { return { paymentId: p.payment_id, plan: p.plan, rupees: (p.amount || 0) / 100, at: p.created_at }; }),
+    emailsSent: await q("SELECT kind, sent_at FROM email_log WHERE firm_code = ? ORDER BY sent_at"),
+    settings: settings, otherSavedItems: other
+  };
+  if (Object.keys(alex).length) out.workspace = alex;
+  return out;
+}
+
+/* ── Close an account ── Billing stops first. If that fails, nothing else happens. */
+async function closeAccount(env, ctx, firmCode, user, reason) {
+  var bill = await getBilling(env, firmCode);
+  if (bill && bill.plan === 'monthly' && bill.razorpay_subscription_id && ['active', 'past_due', 'cancelled'].indexOf(bill.status) !== -1) {
+    var c = await cancelRazorpaySubscription(env, bill.razorpay_subscription_id, false);
+    if (!c.ok) {
+      await recordError(env, { source: 'worker', route: 'account/close', firmCode: firmCode, kind: 'cancel_failed', message: c.error });
+      return { status: 502, error: 'Your account is NOT closed: our payment provider did not confirm that billing has stopped. Please try again in a few minutes.' };
+    }
+  }
+  if (bill && ['none', 'refunded', 'expired'].indexOf(bill.status) === -1) await upsertBilling(env, firmCode, { status: 'cancelled', cancel_at_period_end: 1 });
+
+  var now = new Date(), nowIso = now.toISOString();
+  var after = new Date(now); after.setUTCFullYear(after.getUTCFullYear() + 1);
+  var everPaid = !!(bill && bill.first_paid_at) || !!(await env.DB.prepare("SELECT 1 FROM billing_payments WHERE firm_code = ? LIMIT 1").bind(firmCode).first());
+  await env.DB.prepare("INSERT INTO closures (firm_code, closed_at, erase_after, reason, tax_name) VALUES (?1, ?2, ?3, ?4, ?5) " +
+    "ON CONFLICT (firm_code) DO UPDATE SET closed_at = ?2, erase_after = ?3, reason = ?4, tax_name = ?5, erased_at = NULL")
+    .bind(firmCode, nowIso, after.toISOString(), reason, everPaid ? String(user.firmName || '') : '').run();
+
+  /* Lock: no login, no emails, no morning run, every session ends */
+  await kvPut(env, 'auth:users:' + firmCode, JSON.stringify(Object.assign({}, user, { deleted_at: nowIso, closedBy: 'owner' })));
+  await kvPut(env, 'auth:revoke:' + firmCode, String(Date.now() + 1));
+  /* The email address is free for a new account */
+  var em = String(user.recoveryEmail || '').toLowerCase();
+  if (em && await env.G7_KV.get('auth:email:' + em) === firmCode) await env.G7_KV.delete('auth:email:' + em);
+
+  /* 30 days to download: a private link in the email, opened with the old password */
+  var t = longToken();
+  await kvPut(env, 'mydata:' + await sha256Hex(t), JSON.stringify({ firmCode: firmCode }), { expirationTtl: 30 * 86400 });
+  if (em) {
+    var day = function(d) { return new Date(d.getTime() + 5.5 * 3600000).toLocaleDateString('en-IN', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }); };
+    var link = (env.SITE_URL || '').replace(/\/$/, '') + '/scout/my-data.html#t=' + t;
+    var parts = [
+      'Your Scout account ' + firmCode + ' is closed. ' + (bill && bill.first_paid_at ? 'You will not be charged again.' : ''),
+      'Your data is locked. Nobody can use it, and we erase it after ' + day(after) + ', except records the law makes us keep longer, such as payment records.',
+      'You can download your data until ' + day(new Date(now.getTime() + 30 * 86400000)) + '. Open this private link and enter your password:'
+    ];
+    var end = 'If you did not close this account, write to ' + PRIVACY_EMAIL + ' at once.';
+    ctx.waitUntil(sendEmail(env, em, 'Your Scout account is closed', parts.join('\n\n') + '\n' + link + '\n\n' + end,
+      '<div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;color:#222;line-height:1.6">' + parts.map(function(p) { return '<p>' + escEmail(p) + '</p>'; }).join('') +
+      '<p><a href="' + escEmail(link) + '" style="display:inline-block;background:#C9A84C;color:#080808;padding:12px 22px;text-decoration:none">Download my data</a></p><p style="font-size:13px;color:#666">' + escEmail(end) + '</p></div>',
+      {}, { fromName: 'Scout by G7' }));
+  }
+  return { ok: true, eraseAfter: after.toISOString() };
+}
+
+/* ── Erase one closed account ── Every table and every saved key. Payment rows stay (tax law). */
+var FIRM_TABLES = ['customers', 'customer_events', 'customer_links', 'consents', 'lead_stats', 'lead_pool', 'place_snapshots', 'firm_settings', 'link_clicks', 'tracked_links', 'errors', 'signups', 'cron_reports', 'email_log', 'lead_runs', 'search_log'];
+var FIRM_KEYS = ['auth:users:', 'auth:revoke:', 'auth:reset-rl:', 'firms:', 'usage:', 'scout:leads:', 'scout:leads:generating:', 'scout:limit:', 'scout:leadprofile:', 'scout:leadprofile:src:', 'scout:inbound:', 'scout:freelead:',
+  'scout:fullanalysis:', 'scout:lastSeen:', 'scout:googlereviews:', 'scout:googlerank:', 'scout:googlerank:latest:', 'scout:googlerank:lastcheck:', 'scout:setup:', 'scout:groupchoice:', 'scout:creators:', 'scout:creators:last:',
+  'scout:competitors:', 'scout:competitors:latest:', 'scout:compreviews:cap:', 'scout:areaat:', 'scout:refresh:', 'scout:rotate:', 'scout:fail-alert:', 'scout:regulars:code:', 'regular:firm:', 'prep:', 'news:firm:', 'move:', 'move:history:',
+  'market:ctx:', 'market:lock:', 'market:attempts:', 'market:emailed:', 'briefing:snap:', 'cust:migrated:', 'cust:migrating:', 'regen:nonce:', 'unsub:firm:', 'unsub:morning:', 'unsub:weekly:', 'unsub:all:',
+  'email:welcome:', 'email:morning:', 'email:weekly:', 'email:freenudge:', 'billing:reminder:', 'quick:'];
+async function eraseFirm(env, firmCode) {
+  var kv = env.G7_KV, del = [];
+  /* Keys that are named after a code, not after the firm: find them before the lists go */
+  for (var k of ['scout:regulars:code:', 'regular:firm:']) { var rc = await kv.get(k + firmCode); if (rc) del.push('regular:code:' + rc); }
+  var ut = await kv.get('unsub:firm:' + firmCode); if (ut) del.push('unsub:' + ut);
+  (await env.DB.prepare("SELECT code FROM tracked_links WHERE firm_code = ?").bind(firmCode).all()).results.forEach(function(r) { del.push('scout:inbound:link:' + r.code); });
+  var u = await kv.get('auth:users:' + firmCode, 'json') || {}, em = String(u.recoveryEmail || '').toLowerCase();
+  if (em && await kv.get('auth:email:' + em) === firmCode) del.push('auth:email:' + em);
+  for (var base of FIRM_KEYS) {
+    if (base !== 'auth:users:') del.push(base + firmCode);
+    var cur;
+    do {
+      var pg = await kv.list({ prefix: base + firmCode + ':', cursor: cur });
+      pg.keys.forEach(function(x) { del.push(x.name); });
+      cur = pg.list_complete ? undefined : pg.cursor;
+    } while (cur);
+  }
+  for (var i = 0; i < del.length; i += 20) await Promise.all(del.slice(i, i + 20).map(function(x) { return kv.delete(x); }));
+  await env.DB.batch(FIRM_TABLES.map(function(t) { return env.DB.prepare('DELETE FROM ' + t + ' WHERE firm_code = ?').bind(firmCode); }));
+  /* The account record goes last, so a run that stops half-way is finished the next night.
+     A bare marker stays, so the username is never given to somebody else. */
+  await kvPut(env, 'auth:users:' + firmCode, JSON.stringify({ deleted_at: u.deleted_at, erased: true }));
+  await env.DB.prepare("UPDATE closures SET erased_at = ? WHERE firm_code = ?").bind(new Date().toISOString(), firmCode).run();
+}
+
+/* ── Nightly clean-up, 02:30 IST ── A few database statements, no paid calls. Safe to run twice. */
+async function runRetention(env) {
+  if (!env.DB) return { skipped: 'no database' };
+  var now = Date.now(), nowIso = new Date(now).toISOString(), out = { erased: [], failed: 0 };
+  var ago = function(days) { return new Date(now - days * 86400000).toISOString().slice(0, 10); };
+  var step = async function(name, sql) {
+    try { var r = await env.DB.prepare(sql).bind(...Array.prototype.slice.call(arguments, 2)).run(); out[name] = r.meta.changes; }
+    catch (e) { out.failed++; await recordError(env, { source: 'worker', route: 'cron/retention', kind: name, message: String(e.message || e) }); }
+  };
+
+  /* 1. Accounts closed more than a year ago */
+  var due = (await env.DB.prepare("SELECT firm_code FROM closures WHERE erased_at IS NULL AND erase_after <= ? ORDER BY erase_after LIMIT 10").bind(nowIso).all()).results || [];
+  for (var f of due) {
+    try {
+      var u = await env.G7_KV.get('auth:users:' + f.firm_code, 'json');
+      if (u && !u.deleted_at) { await env.DB.prepare("DELETE FROM closures WHERE firm_code = ?").bind(f.firm_code).run(); continue; } /* reopened: never erase */
+      await eraseFirm(env, f.firm_code);
+      out.erased.push(f.firm_code);
+    } catch (e) { out.failed++; await recordError(env, { source: 'worker', route: 'cron/retention', firmCode: f.firm_code, kind: 'erase', message: String(e.message || e) }); }
+  }
+
+  /* 2. Logs, errors and internet addresses older than a year */
+  await step('errors', "DELETE FROM errors WHERE day < ?", ago(365));
+  await step('cronReports', "DELETE FROM cron_reports WHERE day < ?", ago(365));
+  await step('emailLog', "DELETE FROM email_log WHERE substr(sent_at, 1, 10) < ?", ago(365));
+  await step('linkClicks', "DELETE FROM link_clicks WHERE substr(at, 1, 10) < ?", ago(365));
+  await step('searchLog', "DELETE FROM search_log WHERE day < ?", ago(365));
+  await step('leadRuns', "DELETE FROM lead_runs WHERE day < ?", ago(365));
+  await step('placeSnapshots', "DELETE FROM place_snapshots WHERE substr(seen_at, 1, 10) < ?", ago(365));
+  await step('counters', "DELETE FROM counters WHERE expires_at < ?", Math.floor(now / 1000) - 86400);
+
+  /* 3. Leads the owner never used: after 30 days only the Google place ID stays.
+        Contacted, answered, visited, liked or edited leads are the owner's own records. */
+  var unused = "substr(COALESCE(json_extract(data, '$.lead_day'), created_at), 1, 10) < ?1 " +
+    "AND (stage IN ('found', 'expired') OR (stage = 'lost' AND json_extract(data, '$.lostReason') = 'skipped')) " +
+    "AND json_extract(data, '$.contactedAt') IS NULL AND json_extract(data, '$.repliedAt') IS NULL AND json_extract(data, '$.visitedAt') IS NULL AND json_extract(data, '$.optedOut') IS NULL " +
+    "AND COALESCE(json_extract(data, '$.fitVote'), '') != 'up' AND json_extract(data, '$.messages.edited') IS NULL AND COALESCE(json_extract(data, '$.note'), '') = '' LIMIT 5000)";
+  await step('unusedLeads', "UPDATE customers SET " + BLANK_CUSTOMER + ", kind = '', deleted_at = ?2, updated_at = ?2, synced_at = ?2 WHERE rowid IN (" +
+    "SELECT rowid FROM customers WHERE source = 'places' AND deleted_at IS NULL AND " + unused, ago(30), nowIso);
+  await step('unusedCreators', "DELETE FROM customers WHERE rowid IN (SELECT rowid FROM customers WHERE source = 'websearch' AND " + unused, ago(30)); /* no place ID to keep */
+  await step('leftoverPlaces', "DELETE FROM lead_pool WHERE substr(found_at, 1, 10) < ?", ago(30));
+  await step('placeNames', "UPDATE place_snapshots SET name = '' WHERE name != '' AND substr(seen_at, 1, 10) < ?", ago(30));
+  /*    The free account's one lead: same rule */
+  try {
+    var cur, trimmed = 0;
+    do {
+      var pg = await env.G7_KV.list({ prefix: 'scout:freelead:', cursor: cur });
+      for (var k of pg.keys) {
+        if (k.metadata && (k.metadata.trimmed || k.metadata.at > ago(30))) continue; /* no read needed */
+        var p = await env.G7_KV.get(k.name, 'json');
+        if (!p) continue;
+        var old = String(p.createdAt || '').slice(0, 10) <= ago(30);
+        if (old && p.unlockedLead) { p.unlockedLead = { placeId: p.unlockedLead.placeId || '' }; trimmed++; }
+        await kvPut(env, k.name, JSON.stringify(p), { metadata: old ? { trimmed: 1 } : { at: String(p.createdAt || '').slice(0, 10) } });
+      }
+      cur = pg.list_complete ? undefined : pg.cursor;
+    } while (cur);
+    out.freeLeads = trimmed;
+  } catch (e) { out.failed++; await recordError(env, { source: 'worker', route: 'cron/retention', kind: 'freeLeads', message: String(e.message || e) }); }
+
+  /* 4. Customers that were only hidden before real deletion existed */
+  await step('hiddenCustomers', "UPDATE customers SET " + BLANK_CUSTOMER + ", updated_at = ?1, synced_at = ?1 WHERE rowid IN (SELECT rowid FROM customers WHERE deleted_at IS NOT NULL AND (name != '' OR phone != '' OR data != '{}') LIMIT 5000)", nowIso);
+  await step('hiddenNotes', "UPDATE customer_events SET note = '' WHERE note != '' AND EXISTS (SELECT 1 FROM customers c WHERE c.firm_code = customer_events.firm_code AND c.id = customer_events.customer_id AND c.deleted_at IS NOT NULL)");
+
+  /* 5. Payment records of closed accounts, once no law needs them (8 years) */
+  var eight = ago(8 * 366);
+  await step('oldPayments', "DELETE FROM billing_payments WHERE firm_code IN (SELECT firm_code FROM closures WHERE closed_at < ?1)", eight);
+  await step('oldPaymentEvents', "DELETE FROM billing_events WHERE firm_code IN (SELECT firm_code FROM closures WHERE closed_at < ?1)", eight);
+  await step('oldBilling', "DELETE FROM billing WHERE firm_code IN (SELECT firm_code FROM closures WHERE closed_at < ?1)", eight);
+  await step('oldNames', "UPDATE closures SET tax_name = '' WHERE closed_at < ?1 AND tax_name != ''", eight);
+  return out;
+}
+
 /* Read a JSON body without failing. Admin routes take the password only here, never in the URL. */
 async function readJsonBody(request) {
   try { return await request.json() || {}; } catch (e) { return {}; }
@@ -1091,7 +1487,20 @@ function limitResponse(feature, plan, used, limit, period, message, reason) {
    Single-round SHA-256 was used previously and is effectively reversible;
    verifyPassword below still accepts those hashes so existing accounts
    keep working, and upgrades them on next successful login. */
-const PBKDF2_ITERATIONS = 100000;
+const PBKDF2_ITERATIONS = 100000;  /* the most Cloudflare Workers allows, see docs/LAUNCH.md */
+
+/* Password rule, the same everywhere: 10 characters or more, and not one of the
+   10,000 most common passwords (SecLists 10k-most-common). Only the entries with
+   10+ characters are listed here: the length rule already blocks the shorter ones. */
+const PASSWORD_MIN = 10;
+const COMMON_PASSWORDS = new Set('1234567890 1q2w3e4r5t absolutely basketball businessbabe california charlie123 cheerleaers christopher cocksucker contortionist deepthroat dragonball ejaculation enterprise experience experienced films+pic+galeries fuck_inside fuckinside gangbanged highlander housewifes insertions interacial intercourse knickerless lockerroom manchester masterbaiting masterbate masterbating masturbation motherfucker penetrating penetration peternorth playstation pornographic postov1000 primetime21 quant4307s qwertyuiop scandinavian techniques transexual unbelievable uncencored undertaker university washington'.split(' '));
+function passwordProblem(pw) {
+  pw = String(pw || '');
+  if (pw.length < PASSWORD_MIN) return 'Password must be at least ' + PASSWORD_MIN + ' characters.';
+  var low = pw.toLowerCase();
+  if (COMMON_PASSWORDS.has(low) || /^(.)\1+$/.test(low)) return 'That password is too common and easy to guess. Please choose another.';
+  return '';
+}
 
 async function hashPassword(password) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -1267,6 +1676,25 @@ async function upsertBilling(env, firmCode, fields, when) {
   }
 }
 
+/* The few Razorpay fields we keep. The full message can hold the payer's email,
+   phone and card details, so it is never stored. */
+function slimRazorpayEvent(ev) {
+  var pl = (ev && ev.payload) || {}, out = { event: String((ev && ev.event) || ''), created_at: (ev && ev.created_at) || null };
+  var keep = {
+    payment: ['id', 'order_id', 'invoice_id', 'amount', 'currency', 'status', 'amount_refunded', 'error_code', 'created_at'],
+    subscription: ['id', 'plan_id', 'status', 'current_start', 'current_end', 'paid_count'],
+    refund: ['id', 'payment_id', 'amount', 'status', 'created_at'],
+    dispute: ['id', 'payment_id', 'amount', 'status', 'reason_code', 'respond_by']
+  };
+  Object.keys(keep).forEach(function(k) {
+    var e = pl[k] && pl[k].entity;
+    if (!e) return;
+    out[k] = {};
+    keep[k].forEach(function(f) { if (e[f] != null) out[k][f] = e[f]; });
+  });
+  return out;
+}
+
 /* Log a billing event — ignores duplicates by event_id. */
 async function logBillingEvent(env, eventId, type, firmCode, payload) {
   if (!env.DB) return;
@@ -1399,7 +1827,7 @@ async function runBillingJob(env, job) {
     await env.DB.prepare("DELETE FROM billing_events WHERE event_id = ?").bind(lockId).run();
   }
   if (!upgraded) throw new Error('Opus upgrade returned no profile');
-  console.log(JSON.stringify({ opusUpgrade: job.firmCode, routes: (upgraded.routes || []).length, costUsd: cost.usd.toFixed(4) }));
+  logLine({ opusUpgrade: job.firmCode, routes: (upgraded.routes || []).length, costUsd: cost.usd.toFixed(4) });
 }
 
 /* Every cron run: paid firms still on the free preview profile get their full
@@ -1889,6 +2317,9 @@ async function createFirmFromPending(env, pendingId, paymentInfo, ctx) {
       messageLanguage: 'Hinglish'
     }));
 
+    /* What they agreed to at sign-up, word for word */
+    if (pending.consent === SIGNUP_NOTICE.version) await saveConsent(env, firmCode, 'owner', '', SIGNUP_NOTICE, pending.createdAt);
+
     /* Initialise empty firm data stores */
     await kvPut(env, 'firms:' + firmCode + ':deals', JSON.stringify([]));
     await kvPut(env, 'firms:' + firmCode + ':calibrations', JSON.stringify([]));
@@ -2101,6 +2532,8 @@ function redactScoutOutput(full) {
    alert email per firm per day. Never throws — fire-and-forget only. */
 async function recordAnalysisFailure(env, record) {
   try {
+    /* The firm code is enough: no business name or raw text is kept */
+    delete record.businessName; delete record.rawHead;
     /* Append to KV list — prepend newest, keep last 20 */
     var list = await env.G7_KV.get('scout:analysis-failures', 'json') || [];
     list.unshift(record);
@@ -2122,7 +2555,6 @@ async function recordAnalysisFailure(env, record) {
                      record.stage || 'unknown';
     var body = [
       'Firm: ' + record.firm,
-      'Business: ' + (record.businessName || '—'),
       'Type: ' + (record.businessType || '—'),
       'City: ' + (record.city || '—'),
       'Stage: ' + stageLabel,
@@ -2146,7 +2578,7 @@ async function recordAnalysisFailure(env, record) {
       kind: 'analysis_' + (record.stage || 'unknown'),
       message: (record.stage || 'unknown') + ': ' + (record.parseError || record.stopReason || 'failed') });
   } catch (e) {
-    console.error('recordAnalysisFailure error:', e && e.message);
+    logError('recordAnalysisFailure error:', e && e.message);
   }
 }
 
@@ -2154,15 +2586,43 @@ async function recordAnalysisFailure(env, record) {
    Records errors to D1 errors table. If env.DB is missing (prod today),
    falls back to console.log only. Never throws. */
 
-/* Strip phone numbers, emails, and JWT/session tokens from error messages. */
-function sanitizeErrorMsg(msg) {
-  return String(msg || '')
+/* Removes personal data and secrets from any text before it is logged or saved:
+   emails, phone numbers, session tokens, API keys and link tokens. Razorpay IDs stay:
+   they name nobody, and are needed to find a payment that went wrong. */
+function scrubText(t) {
+  return String(t == null ? '' : t)
     .replace(/[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}/g, '[email]')
-    .replace(/\b\d{10,}\b/g, '[phone]')
-    .replace(/\+?\d[\d\s\-]{8,}\d/g, function(m) { return m.replace(/\D/g, '').length >= 10 ? '[phone]' : m; })
-    .replace(/eyJ[A-Za-z0-9_\-]{10,}/g, '[token]')
+    .replace(/[a-zA-Z0-9._+\-]+%40[a-zA-Z0-9.\-]+/g, '[email]')
+    .replace(/\bBearer\s+[^\s"',]+/gi, 'Bearer [token]')
+    .replace(/\b(sk-ant-|rzp_(?:live|test)_|re_|AIza)[A-Za-z0-9_\-]{6,}/g, '[key]')
+    .replace(/([?&](?:token|t|key|sig|s|g|f|password)=)[^&\s"']+/gi, '$1[hidden]')
+    .replace(/eyJ[A-Za-z0-9_\-]{10,}(\.[A-Za-z0-9_\-]+)*/g, '[token]')
+    .replace(/\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/gi, '[token]')
     .replace(/[a-f0-9]{32,}/gi, '[hash]')
-    .slice(0, 300);
+    .replace(/(^|[^\d.])(\+?\d{10,14})(?!\d)/g, '$1[phone]')
+    .replace(/(^|[^\d.])(\+?\d[\d\s\-()]{8,}\d)/g, function(m, pre, num) { return !/^20\d\d-\d\d-\d\d/.test(num) && num.replace(/\D/g, '').length >= 10 ? pre + '[phone]' : m; });
+}
+
+/* The only two ways this worker writes to the log. Names of people and businesses
+   are never put in a log line: use the firm code. */
+function logLine(obj) { console.log(scrubText(typeof obj === 'string' ? obj : JSON.stringify(obj))); }
+function logError() {
+  console.error(scrubText(Array.prototype.map.call(arguments, function(a) { return a && typeof a === 'object' ? (a.message || JSON.stringify(a)) : String(a); }).join(' ')));
+}
+
+function sanitizeErrorMsg(msg) { return scrubText(msg).slice(0, 300); }
+
+/* Takes a firm's own business and owner name out of an error text */
+async function dropFirmNames(env, firmCode, msg) {
+  if (!firmCode || !msg) return msg;
+  try {
+    var u = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
+    [u.firmName, u.contactName, u.name].forEach(function(n) {
+      n = String(n || '').trim();
+      if (n.length >= 3) msg = msg.split(n).join('[name]');
+    });
+  } catch (e) {}
+  return msg;
 }
 
 /* Compute a dedup hash: source + route + kind + message (numbers stripped).
@@ -2181,12 +2641,12 @@ async function errorHash(source, route, kind, message) {
    opts: { source, route, firmCode, kind, message, _floodCap? }
    When _floodCap is true, only UPDATE existing rows (no INSERT). */
 async function recordError(env, opts) {
-  var msg = sanitizeErrorMsg(opts.message);
+  var msg = sanitizeErrorMsg(await dropFirmNames(env, opts.firmCode, String(opts.message || '')));
   var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
   var hash = await errorHash(opts.source, opts.route, opts.kind, msg);
   var logObj = { _err: true, day: day, source: opts.source, route: opts.route,
     firm: opts.firmCode || '', kind: opts.kind, message: msg, hash: hash };
-  console.log(JSON.stringify(logObj));
+  logLine(logObj);
   if (!env.DB) return;
   try {
     if (opts._floodCap) {
@@ -2205,7 +2665,7 @@ async function recordError(env, opts) {
         opts.kind || '', msg, hash).run();
     }
   } catch (e) {
-    console.error('recordError D1 write failed:', String(e && e.message || e).slice(0, 200));
+    logError('recordError D1 write failed:', String(e && e.message || e).slice(0, 200));
   }
 }
 
@@ -2354,7 +2814,7 @@ async function rememberPassword(env, firmCode, user) {
     await saveFirmSetting(env, firmCode, 'auth:password', {
       hash: user.passwordHash, byUser: !!user.passwordSetByUser, at: Math.max(user.passwordChangedAt || 0, user.passwordResetAt || 0)
     });
-  } catch (e) { console.error('password copy not saved:', e && e.message); }
+  } catch (e) { logError('password copy not saved:', e && e.message); }
 }
 async function withLatestPassword(env, firmCode, user) {
   var p = await getFirmSetting(env, firmCode, 'auth:password');
@@ -3738,7 +4198,7 @@ async function sendMorningLeadsEmail(env, firmCode, day, opts) {
   /* Guard: only send during the morning window (06:00–11:00 IST, see _morningOpen).
      A dry run sends nothing, so it may preview at any hour. */
   if (!dryRun && !_morningOpen(mePref.time)) {
-    console.log(JSON.stringify({ morning_email_outside_window: firmCode, istMinutes: _istMinutes() }));
+    logLine({ morning_email_outside_window: firmCode, istMinutes: _istMinutes() });
     return { status: 'outside_morning_window' };
   }
 
@@ -4614,7 +5074,7 @@ async function runMorningForFirm(env, firmCode, day) {
   /* Budget guard */
   var _bc = await budgetCheck(env, day, firmCode);
   if (!_bc.ok) {
-    console.log(JSON.stringify({ budgetSkip: firmCode, firmSpent: _bc.firmSpent }));
+    logLine({ budgetSkip: firmCode, firmSpent: _bc.firmSpent });
     await sendBudgetEmail(env, day, firmCode, _bc.firmSpent, _bc.cap);
     return { status: 'budget_exceeded', cost: { firmSpent: _bc.firmSpent } };
   }
@@ -4624,19 +5084,19 @@ async function runMorningForFirm(env, firmCode, day) {
 
   /* 1. Morning email FIRST (leads + follow-ups, no move yet) —
      send before news/move so slow AI calls or timeouts never block it */
-  try { m = await sendMorningLeadsEmail(env, firmCode, day, {}); } catch (e) { m = { status: 'error' }; console.log(JSON.stringify({ morningEmailError: firmCode, error: String(e && e.message || e).slice(0, 300) })); }
+  try { m = await sendMorningLeadsEmail(env, firmCode, day, {}); } catch (e) { m = { status: 'error' }; logLine({ morningEmailError: firmCode, error: String(e && e.message || e).slice(0, 300) }); }
 
   /* 2. News build */
   var effectiveNewsPrefs;
   try { effectiveNewsPrefs = await resolveNewsPrefs(env, firmCode, user.newsPrefs); } catch (e) { effectiveNewsPrefs = user.newsPrefs || []; }
-  try { news = await buildDailyNews(env, firmCode, day, saved.context, saved.city || '', effectiveNewsPrefs, cost); } catch (e) { console.log(JSON.stringify({ newsError: firmCode, error: String(e && e.message || e).slice(0, 300) })); try { await recordError(env, { source: 'worker', route: 'cron/news', firmCode: firmCode, kind: 'rss_all_failed', message: String(e && e.message || e) }); } catch(e2) {} }
+  try { news = await buildDailyNews(env, firmCode, day, saved.context, saved.city || '', effectiveNewsPrefs, cost); } catch (e) { logLine({ newsError: firmCode, error: String(e && e.message || e).slice(0, 300) }); try { await recordError(env, { source: 'worker', route: 'cron/news', firmCode: firmCode, kind: 'rss_all_failed', message: String(e && e.message || e) }); } catch(e2) {} }
 
   /* 3. Scout's Move */
   const st = await loadScoutState(env, firmCode);
-  try { move = await generateScoutMove(env, firmCode, day, saved.context, news, st, false, cost); } catch (e) { console.log(JSON.stringify({ moveError: firmCode, error: String(e && e.message || e).slice(0, 300) })); try { await recordError(env, { source: 'worker', route: 'cron/move', firmCode: firmCode, kind: 'move_failed', message: String(e && e.message || e) }); } catch(e2) {} }
+  try { move = await generateScoutMove(env, firmCode, day, saved.context, news, st, false, cost); } catch (e) { logLine({ moveError: firmCode, error: String(e && e.message || e).slice(0, 300) }); try { await recordError(env, { source: 'worker', route: 'cron/move', firmCode: firmCode, kind: 'move_failed', message: String(e && e.message || e) }); } catch(e2) {} }
 
   /* 4. News email */
-  if (news) { try { n = await sendNewsEmail(env, firmCode, day); } catch (e) { n = { status: 'error', resendId: null }; console.log(JSON.stringify({ newsEmailError: firmCode, error: String(e && e.message || e).slice(0, 300) })); } } else { n = { status: 'no_news', resendId: null }; }
+  if (news) { try { n = await sendNewsEmail(env, firmCode, day); } catch (e) { n = { status: 'error', resendId: null }; logLine({ newsEmailError: firmCode, error: String(e && e.message || e).slice(0, 300) }); } } else { n = { status: 'no_news', resendId: null }; }
 
   var costUsd = 0;
   try { costUsd = await flushCost(env, day, firmCode, cost); } catch (e) {}
@@ -5954,7 +6414,7 @@ async function deriveOwnTypes(env, businessType, cost) {
     });
     return Array.from(expanded);
   } catch (e) {
-    console.log(JSON.stringify({ ownTypesFail: businessType, error: String(e.message || e).slice(0, 200) }));
+    logLine({ ownTypesFail: businessType, error: String(e.message || e).slice(0, 200) });
     return [];
   }
 }
@@ -6016,7 +6476,7 @@ async function deriveGroupTypeRulesAI(env, group, businessType, cost) {
     var blockedSet = new Set(validBlocked.filter(function(t) { return !allowedSet.has(t); }));
     return { allowedTypes: Array.from(allowedSet), blockedTypes: Array.from(blockedSet), source: 'haiku' };
   } catch (e) {
-    console.log(JSON.stringify({ typeRulesAIFail: group.name, error: String(e.message || e).slice(0, 200) }));
+    logLine({ typeRulesAIFail: group.name, error: String(e.message || e).slice(0, 200) });
     return null; /* Caller falls back to keyword rules */
   }
 }
@@ -6414,14 +6874,14 @@ async function generateLeadProfile(env, firmCode, analysisText, city, cost) {
           if (bizLat && bizLng) {
             var dKm = haversineKm(bizLat, bizLng, aLat, aLng);
             if (dKm > maxDistKm) {
-              console.log(JSON.stringify({ areaDropped: areaName, reason: 'too_far', distKm: Math.round(dKm), maxKm: maxDistKm, firm: firmCode }));
+              logLine({ areaDropped: areaName, reason: 'too_far', distKm: Math.round(dKm), maxKm: maxDistKm, firm: firmCode });
               continue;
             }
           }
           profile.areaCoords[areaName] = { lat: aLat, lng: aLng };
           validAreas.push(areaName);
         } else {
-          console.log(JSON.stringify({ areaDropped: areaName, reason: 'not_found', firm: firmCode }));
+          logLine({ areaDropped: areaName, reason: 'not_found', firm: firmCode });
         }
       } catch (e) { /* geocode failed — drop */ }
     }
@@ -6985,7 +7445,7 @@ function templateMessages(bizName, lang) {
 async function leadMessagesOrTemplate(env, leads, profile, businessContext, lang, cost, city) {
   for (var tries = 0; tries < 2; tries++) {
     try { return await generateLeadMessages(env, leads, profile, businessContext, lang, cost, city); }
-    catch (e) { console.log(JSON.stringify({ leadMessagesFailed: String(e.message || e).slice(0, 200), attempt: tries + 1 })); }
+    catch (e) { logLine({ leadMessagesFailed: String(e.message || e).slice(0, 200), attempt: tries + 1 }); }
   }
   leads.forEach(function(l) { l.messages = templateMessages(resolveBusinessName(profile, businessContext), lang); });
   return leads;
@@ -7930,7 +8390,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
         }
       }
       var stopReason = data.stop_reason || '';
-      console.log(JSON.stringify({ opusCall: tag, attempt: attempt, len: text.length, outputTokens: (data.usage || {}).output_tokens, stopReason: stopReason }));
+      logLine({ opusCall: tag, attempt: attempt, len: text.length, outputTokens: (data.usage || {}).output_tokens, stopReason: stopReason });
       if (stopReason === 'max_tokens' && attempt === 1) {
         /* JSON likely cut off — retry with higher max_tokens */
         maxTok = Math.min(maxTok + 16000, 64000);
@@ -8114,7 +8574,7 @@ async function generateIntelligenceProfile(env, firmCode, bizInfo, cost, spentRo
       if (_cpt && VALID_PLACE_TYPES.has(_cpt)) { pt = _cpt; _ptAction = 'mapped:' + r.searchSpec.placeType + '->' + _cpt; }
       else { _ptAction = 'keyword_only:' + (r.searchSpec.placeType || 'none'); pt = ''; }
     }
-    if (_ptAction !== 'valid') console.log(JSON.stringify({ placeTypeFix: _ptAction, route: r.name }));
+    if (_ptAction !== 'valid') logLine({ placeTypeFix: _ptAction, route: r.name });
     var _strictType = pt !== '';
     var _relToChannel = (r.relationship === 'direct_sale' || r.relationship === 'bulk') ? 'message' : 'message';
     var _cleanKw = stripLocalityFromKeywords(String(r.searchSpec.keywords || r.name || ''), _ipAreaParts);
@@ -8358,9 +8818,9 @@ async function runIntelligenceUpgrade(env, firmCode, day, oldProfile, reason) {
   } finally {
     if (!made && intelCost.usd > 0) await countBadOpusTry(env, firmCode, day);
     try { await flushCost(env, day + ':intelligence', firmCode, intelCost); } catch (e) {
-      console.log(JSON.stringify({ intelligenceCostFlushError: firmCode, usd: intelCost.usd }));
+      logLine({ intelligenceCostFlushError: firmCode, usd: intelCost.usd });
     }
-    console.log(JSON.stringify({ intelligenceCost: firmCode, bucket: day + ':intelligence', reason: reason, usd: intelCost.usd }));
+    logLine({ intelligenceCost: firmCode, bucket: day + ':intelligence', reason: reason, usd: intelCost.usd });
   }
 }
 
@@ -8699,7 +9159,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         _rfBad = await addCount(env, 'opusbad:' + day + ':' + firmCode, 0, 172800);
         _rfLeft = (profileJson.searchQueue || []).length - (profileJson._queuePtr || 0);
         await saveFirmSetting(env, firmCode, 'refreshFailedAt', { at: new Date().toISOString() });
-        console.log(JSON.stringify({ v2RefreshStart: firmCode, reason: _refreshData.reason }));
+        logLine({ v2RefreshStart: firmCode, reason: _refreshData.reason });
         var _rfProfile = await runIntelligenceUpgrade(env, firmCode, day, profileJson, 'refresh');
         if (_rfProfile && _rfProfile.version === 2) {
           profileJson = _rfProfile;
@@ -8709,11 +9169,11 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
              Keep the wait then, or we would pay for a refresh almost daily. */
           var _rfOn = _rfProfile.routes.filter(function(r) { return r.enabled !== false; }).length;
           await saveFirmSetting(env, firmCode, 'refreshFailedAt', _rfOn > 2 ? null : { at: new Date().toISOString(), worked: true });
-          console.log(JSON.stringify({ v2RefreshDone: firmCode, newRoutes: _rfProfile.routes.length, newQueue: (_rfProfile.searchQueue || []).length }));
+          logLine({ v2RefreshDone: firmCode, newRoutes: _rfProfile.routes.length, newQueue: (_rfProfile.searchQueue || []).length });
         }
       }
     } catch (_rfErr) {
-      console.log(JSON.stringify({ v2RefreshError: firmCode, error: String(_rfErr.message || _rfErr).slice(0, 200) }));
+      logLine({ v2RefreshError: firmCode, error: String(_rfErr.message || _rfErr).slice(0, 200) });
     }
     /* Exception to the 7 days: nothing left to search AND the failed try cost nothing
        (Anthropic was down). Waiting a week would leave a paying firm without leads. */
@@ -8765,7 +9225,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
   if (env.DB) {
     try {
       var _v2ExRows = await env.DB.prepare(
-        "SELECT place_id FROM customers WHERE firm_code = ? AND place_id IS NOT NULL AND deleted_at IS NULL"
+        "SELECT place_id FROM customers WHERE firm_code = ? AND place_id IS NOT NULL"
       ).bind(firmCode).all();
       (_v2ExRows.results || []).forEach(function(r) { if (r.place_id) _v2ExistIds.add(r.place_id); });
     } catch (_e) {}
@@ -9000,7 +9460,7 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
         reason: 'queue_' + Math.round(_v2QueueUsedPct * 100) + 'pct_used',
         spentRoutes: _spentRoutes, flaggedAt: new Date().toISOString()
       }), { expirationTtl: 7 * 86400 });
-      console.log(JSON.stringify({ v2RefreshFlagged: firmCode, queueUsed: Math.round(_v2QueueUsedPct * 100) + '%' }));
+      logLine({ v2RefreshFlagged: firmCode, queueUsed: Math.round(_v2QueueUsedPct * 100) + '%' });
     }
   }
   if (_v2Ptr >= _v2Queue.length && _v2Picked.length === 0) {
@@ -9135,8 +9595,8 @@ async function _runLeadsV2(env, firmCode, day, profileJson, cost, opts) {
     generatedAt: new Date().toISOString(), version: 2
   }), { expirationTtl: 2 * 86400 });
 
-  if (_distDropLog.length > 0) console.log(JSON.stringify({ distDrops: firmCode, day: day, dropped: _distDropLog.length, examples: _distDropLog.slice(0, 5) }));
-  console.log(JSON.stringify({ leadsV2: firmCode, day: day, found: savedLeads.length, searches: _v2TextSearches, details: _v2Details, queuePtr: profileJson._queuePtr }));
+  if (_distDropLog.length > 0) logLine({ distDrops: firmCode, day: day, dropped: _distDropLog.length });
+  logLine({ leadsV2: firmCode, day: day, found: savedLeads.length, searches: _v2TextSearches, details: _v2Details, queuePtr: profileJson._queuePtr });
   return { status: savedLeads.length > 0 ? 'ok' : 'no_leads', found: savedLeads.length, leads: savedLeads,
     textSearchCalls: _v2TextSearches, detailsCalls: _v2Details, searchLog: _v2SearchLog, distanceDrops: _distDropLog.length };
 }
@@ -9267,13 +9727,13 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
     if (scheduled) {
       _triedUpgrade = true;
       try { profileJson = await runIntelligenceUpgrade(env, firmCode, day, null, 'first_run'); }
-      catch (_frErr) { console.log(JSON.stringify({ firstRunProfileError: firmCode, error: String(_frErr.message || _frErr).slice(0, 200) })); }
+      catch (_frErr) { logLine({ firstRunProfileError: firmCode, error: String(_frErr.message || _frErr).slice(0, 200) }); }
     }
     if (!profileJson) try {
       profileJson = await rebuildLeadProfile(env, firmCode, context, city, cost);
     } catch (_rbErr) {
       _rbErrMsg = String(_rbErr.message || _rbErr).slice(0, 300);
-      console.log(JSON.stringify({ rebuildProfileError: firmCode, error: _rbErrMsg }));
+      logLine({ rebuildProfileError: firmCode, error: _rbErrMsg });
     }
     /* Last try of the morning and the AI is still down: search for the usual partners
        of this kind of business. The next morning run replaces it with the full profile. */
@@ -9296,7 +9756,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
         return _runLeadsV2(env, firmCode, day, _upgProfile, cost, opts);
       }
     } catch (_upgErr) {
-      console.log(JSON.stringify({ upgradeToV2Error: firmCode, error: String(_upgErr.message || _upgErr).slice(0, 200) }));
+      logLine({ upgradeToV2Error: firmCode, error: String(_upgErr.message || _upgErr).slice(0, 200) });
       /* Fall through to v1 path */
     }
   }
@@ -9359,7 +9819,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
   if (env.DB) {
     try {
       var existRows = await env.DB.prepare(
-        "SELECT place_id FROM customers WHERE firm_code = ? AND place_id IS NOT NULL AND deleted_at IS NULL"
+        "SELECT place_id FROM customers WHERE firm_code = ? AND place_id IS NOT NULL"
       ).bind(firmCode).all();
       (existRows.results || []).forEach(function(r) { if (r.place_id) existingPlaceIds.add(r.place_id); });
     } catch (e) {}
@@ -9906,7 +10366,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
 
   if (pool.length === 0 && picked.length === 0) {
     shortfallReasons.push('no_candidates_after_pool_and_search');
-    console.log(JSON.stringify({ leads: firmCode, day: day, shortfall: shortfallReasons, droppedByType: droppedByType }));
+    logLine({ leads: firmCode, day: day, shortfall: shortfallReasons, droppedByType: droppedByType });
     if (!dryRun) {
       await kvPut(env, todayKey, JSON.stringify({ leads: [], shortfall: shortfallReasons, textSearchCalls: textSearchCalls, droppedByType: droppedByType, generatedAt: new Date().toISOString() }), { expirationTtl: 2 * 86400 });
       try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'zero_lead_run', message: 'Pool empty, all searches exhausted. Drops: ' + droppedByType + ' type, ' + droppedByFit + ' fit. Searches: ' + textSearchCalls }); } catch(e) {}
@@ -10083,7 +10543,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
           await env.DB.prepare("UPDATE customers SET deleted_at = datetime('now') WHERE firm_code = ? AND id = ?").bind(firmCode, _psIds[_psi]).run();
         }
         savedLeads = savedLeads.filter(function(sl) { return _psIds.indexOf(sl.id) === -1; });
-        console.log(JSON.stringify({ cap_cleanup: firmCode, day: day, deleted: _psIds.length, reason: 'day_cap' }));
+        logLine({ cap_cleanup: firmCode, day: day, deleted: _psIds.length, reason: 'day_cap' });
         try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'cap_cleanup', message: 'Day cap enforcement deleted ' + _psIds.length + ' excess leads for ' + day }); } catch(e) {}
       }
       /* Per-group cap: soft-delete excess within each group */
@@ -10104,12 +10564,12 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
         }
         if (_pgDel.length > 0) {
           savedLeads = savedLeads.filter(function(sl) { return _pgDel.indexOf(sl.id) === -1; });
-          console.log(JSON.stringify({ cap_cleanup: firmCode, day: day, deleted: _pgDel.length, reason: 'group_cap' }));
+          logLine({ cap_cleanup: firmCode, day: day, deleted: _pgDel.length, reason: 'group_cap' });
           try { await recordError(env, { source: 'worker', route: 'leads', firmCode: firmCode, kind: 'cap_cleanup', message: 'Group cap enforcement deleted ' + _pgDel.length + ' excess leads for ' + day }); } catch(e) {}
         }
       }
     } catch (e) {
-      console.log(JSON.stringify({ cap_cleanup_error: firmCode, error: String(e.message || e).slice(0, 200) }));
+      logLine({ cap_cleanup_error: firmCode, error: String(e.message || e).slice(0, 200) });
     }
   }
 
@@ -10227,7 +10687,7 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
           }
         }
       } catch (_soErr) {
-        console.log(JSON.stringify({ stepout_discover_error: firmCode, group: _soG.name, error: String(_soErr.message || _soErr).slice(0, 100) }));
+        logLine({ stepout_discover_error: firmCode, group: _soG.name, error: String(_soErr.message || _soErr).slice(0, 100) });
       }
     }
 
@@ -10339,17 +10799,17 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
                     profileJson._lastGroupReplace = day;
                     _profileChanged = true;
                     shortfallReasons.push('group_replaced:' + _grMostExh + '->' + _grGroup.name);
-                    console.log(JSON.stringify({ group_replaced: firmCode, disabled: _grMostExh, newGroup: _grGroup.name, testResults: _grTestRes.length }));
+                    logLine({ group_replaced: firmCode, disabled: _grMostExh, newGroup: _grGroup.name, testResults: _grTestRes.length });
                   }
                 } else {
-                  console.log(JSON.stringify({ group_replace_failed: firmCode, group: _grNew.name, testResults: _grTestRes.length, reason: 'fewer_than_5' }));
+                  logLine({ group_replace_failed: firmCode, group: _grNew.name, testResults: _grTestRes.length, reason: 'fewer_than_5' });
                 }
               } else {
-                console.log(JSON.stringify({ group_replace_rejected: firmCode, name: (_grNew.name || '').slice(0, 50), validTypes: _grValidTypes.length, nameBad: _grNameBad }));
+                logLine({ group_replace_rejected: firmCode, name: (_grNew.name || '').slice(0, 50), validTypes: _grValidTypes.length, nameBad: _grNameBad });
               }
             }
           } catch (_grErr) {
-            console.log(JSON.stringify({ group_replace_error: firmCode, error: String(_grErr.message || _grErr).slice(0, 100) }));
+            logLine({ group_replace_error: firmCode, error: String(_grErr.message || _grErr).slice(0, 100) });
           }
         }
       }
@@ -10360,14 +10820,14 @@ async function _runLeadsOnce(env, firmCode, day, cost, opts) {
     }
   }
 
-  console.log(JSON.stringify({
+  logLine({
     leads: firmCode, day: day, found: savedLeads.length,
     textSearchCalls: textSearchCalls, detailsCalls: detailsCalls,
     poolSize: pool.length - picked.length,
     droppedByType: droppedByType, droppedByFit: droppedByFit,
     shortfall: shortfallReasons,
     groupDistribution: _pickedGroupCounts
-  }));
+  });
 
   return { status: 'ok', found: savedLeads.length, leads: savedLeads, textSearchCalls: textSearchCalls, detailsCalls: detailsCalls, poolSize: pool.length - picked.length, droppedByType: droppedByType, droppedByFit: droppedByFit, shortfall: shortfallReasons };
 }
@@ -10552,7 +11012,7 @@ async function fetchNewsFeed(query, days) {
       diag.bing = { error: String(bErr && bErr.message || bErr).slice(0, 200) };
     }
     /* Log which source served this feed. */
-    console.log(JSON.stringify({ feedFallback: 'bing', query: query, googleStatus: r.status, bingItems: items.length }));
+    logLine({ feedFallback: 'bing', query: query, googleStatus: r.status, bingItems: items.length });
   }
 
   /* Record feed failure when both Google and Bing return 0 items. */
@@ -10635,7 +11095,7 @@ async function fetchIndustryFeeds(env, industryKey, day) {
   var result = { category: 'industry', industry: industryKey, label: def.label, items: cleaned.slice(0, 15), date: day,
     _feedStats: feedStats, _totalFetched: all.length, _mergeDrops: mergeDrops };
   if (errors.length) {
-    console.log(JSON.stringify({ industryFeedErrors: industryKey, errors: errors }));
+    logLine({ industryFeedErrors: industryKey, errors: errors });
     result._feedErrors = errors;
   }
   await kvPut(env, cacheKey, JSON.stringify(result), { expirationTtl: 172800 });
@@ -11065,7 +11525,7 @@ async function buildDailyNews(env, firmCode, day, context, city, prefs, cost) {
     await fetchIndustryFeeds(env, industry, day);
   } catch (e) {
     var indErr = String((e && e.message) || e).slice(0, 300);
-    console.log(JSON.stringify({ industryFeedFallback: firmCode, industry: industry, reason: indErr }));
+    logLine({ industryFeedFallback: firmCode, industry: industry, reason: indErr });
     _genError = { stage: 'industry_feed', reason: indErr };
   }
 
@@ -11076,10 +11536,10 @@ async function buildDailyNews(env, firmCode, day, context, city, prefs, cost) {
     try {
       var _catResult = await fetchCategoryFeeds(env, c, day, city);
       var _catCount = (_catResult && _catResult.items) ? _catResult.items.length : 0;
-      console.log(JSON.stringify({ catFeed: c, firmCode: firmCode, items: _catCount, cached: !!(_catResult && _catResult._fromCache) }));
+      logLine({ catFeed: c, firmCode: firmCode, items: _catCount, cached: !!(_catResult && _catResult._fromCache) });
     } catch (e) {
       var catErr = String((e && e.message) || e).slice(0, 300);
-      console.log(JSON.stringify({ catFeedError: c, firmCode: firmCode, reason: catErr }));
+      logLine({ catFeedError: c, firmCode: firmCode, reason: catErr });
       if (!_genError) _genError = { stage: c + '_feed', reason: catErr };
     }
   }
@@ -11413,7 +11873,7 @@ async function _prepareForFirm(env, firmCode, day, currentSlot, prepOpts) {
       result.newsStatus = 'ok';
     } catch (e) {
       result.newsStatus = 'error';
-      console.log(JSON.stringify({ prepNewsError: firmCode, error: String(e && e.message || e).slice(0, 200) }));
+      logLine({ prepNewsError: firmCode, error: String(e && e.message || e).slice(0, 200) });
     }
     result.newsMs = Date.now() - nt0;
 
@@ -11425,7 +11885,7 @@ async function _prepareForFirm(env, firmCode, day, currentSlot, prepOpts) {
       result.moveStatus = 'ok';
     } catch (e) {
       result.moveStatus = 'error';
-      console.log(JSON.stringify({ prepMoveError: firmCode, error: String(e && e.message || e).slice(0, 200) }));
+      logLine({ prepMoveError: firmCode, error: String(e && e.message || e).slice(0, 200) });
     }
     result.moveMs = Date.now() - mt0;
     try { await flushCost(env, day, firmCode, cost); } catch (e) {}
@@ -11479,7 +11939,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
   /* 1. Load prep — if missing, run it now (fallback for missed prep slot) */
   var prep = await env.G7_KV.get('prep:' + firmCode + ':' + day, 'json');
   if (!prep) {
-    console.log(JSON.stringify({ prep_fallback: firmCode, day: day }));
+    logLine({ prep_fallback: firmCode, day: day });
     result.prepFallback = true;
     try { prep = await _prepareForFirm(env, firmCode, day, currentSlot || 'fallback', { dryRun: dryRun }); } catch (e) {
       prep = null;
@@ -11529,7 +11989,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
 
   var move = (prep && prep.move) || null;
   result.moveMissing = !move;
-  if (!move) console.log(JSON.stringify({ move_missing: firmCode, day: day }));
+  if (!move) logLine({ move_missing: firmCode, day: day });
 
   /* 2. Morning email */
   var met0 = Date.now();
@@ -11562,7 +12022,7 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
     var _lateMin = _slotToMinutes(currentSlot) - _slotToMinutes(emailTime);
     if (_lateMin > 30) {
       result.late_send = _lateMin;
-      console.log(JSON.stringify({ late_send: firmCode, minutesLate: _lateMin, slot: currentSlot, emailTime: emailTime }));
+      logLine({ late_send: firmCode, minutesLate: _lateMin, slot: currentSlot, emailTime: emailTime });
     }
   }
 
@@ -11577,8 +12037,9 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
 // ─────────────────────────────────────────────────────────────────────────────
 // MAIN HANDLER
 // ─────────────────────────────────────────────────────────────────────────────
-export default {
-  async fetch(request, env, ctx) {
+const JOIN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+async function handleFetch(request, env, ctx) {
     _env = env;
    try {
     // Set colo for Anthropic 403 logging (cron handler sets it to 'cron').
@@ -11603,6 +12064,102 @@ export default {
       return jsonResponse({ status: 'G7 Proxy is running' });
     }
 
+    // ═════════════ PRIVACY ROUTES ═════════════
+
+    // ── GET /scout/my-data — everything about the signed-in account ──
+    if (request.method === 'GET' && path === '/scout/my-data') {
+      var _mdSess = await validateSession(request, env);
+      if (!_mdSess) return jsonResponse({ error: 'unauthorized' }, 401);
+      if (!env.DB) return jsonResponse({ error: 'Database not available' }, 500);
+      if (await addCount(env, 'mydata:' + _mdSess.firmCode, 1, 86400) > 10) return jsonResponse({ error: 'You have downloaded your data 10 times today. Please try again tomorrow.' }, 429);
+      return jsonResponse(await buildMyData(env, _mdSess.firmCode));
+    }
+
+    // ── POST /my-data/download — closed account: private link + password, for 30 days ──
+    if (request.method === 'POST' && path === '/my-data/download') {
+      var _mcBody = await readJsonBody(request);
+      if (!env.DB) return jsonResponse({ error: 'Database not available' }, 500);
+      var _mcHash = await sha256Hex(String(_mcBody.token || ''));
+      if (await addCount(env, 'mydata:link:' + _mcHash.slice(0, 16), 1, 3600) > 10) return jsonResponse({ error: 'Too many tries. Please wait an hour.' }, 429);
+      var _mcRec = await env.G7_KV.get('mydata:' + _mcHash, 'json');
+      if (!_mcRec) return jsonResponse({ error: 'This link has expired.' }, 404);
+      var _mcUser = await env.G7_KV.get('auth:users:' + _mcRec.firmCode, 'json') || {};
+      _mcUser = await withLatestPassword(env, _mcRec.firmCode, _mcUser);
+      if (!(await verifyPassword(String(_mcBody.password || ''), _mcUser.passwordHash)).ok) return jsonResponse({ error: 'That password is not correct.' }, 401);
+      return jsonResponse(await buildMyData(env, _mcRec.firmCode));
+    }
+
+    // ── POST /scout/account/close — delete my account, or withdraw consent ──
+    if (request.method === 'POST' && path === '/scout/account/close') {
+      var _acSess = await validateSession(request, env);
+      if (!_acSess) return jsonResponse({ error: 'unauthorized' }, 401);
+      if (!env.DB) return jsonResponse({ error: 'Database not available' }, 500);
+      var _acBody = await readJsonBody(request);
+      if (_acBody.confirm !== 'DELETE') return jsonResponse({ error: 'Type DELETE to confirm.' }, 400);
+      if (await addCount(env, 'close:' + _acSess.firmCode, 1, 3600) > 5) return jsonResponse({ error: 'Too many tries. Please wait an hour.' }, 429);
+      var _acUser = await env.G7_KV.get('auth:users:' + _acSess.firmCode, 'json');
+      if (!_acUser) return jsonResponse({ error: 'Account not found.' }, 404);
+      _acUser = await withLatestPassword(env, _acSess.firmCode, _acUser);
+      if (!(await verifyPassword(String(_acBody.password || ''), _acUser.passwordHash)).ok) return jsonResponse({ error: 'That password is not correct.' }, 401);
+      var _acOut = await closeAccount(env, ctx, _acSess.firmCode, _acUser, _acBody.reason === 'withdraw' ? 'withdraw' : 'delete');
+      return _acOut.ok ? jsonResponse(_acOut) : jsonResponse({ error: _acOut.error }, _acOut.status);
+    }
+
+    // ── GET /me/info?f= or ?g= — business name for the "my details" page ──
+    if (request.method === 'GET' && path === '/me/info') {
+      var _miFirm = await firmOfPublicCode(env, url.searchParams.get('f') || '', url.searchParams.get('g') || '');
+      return _miFirm ? jsonResponse({ businessName: _miFirm.name }) : jsonResponse({ error: 'not found' }, 404);
+    }
+
+    // ── POST /me — an end customer sees, changes or removes their own details ──
+    // With { token }: see, save, stop, remove. With { f or g, phone }: stop or remove only,
+    // and the answer never says whether the number was on the list.
+    if (request.method === 'POST' && path === '/me') {
+      if (!env.DB) return jsonResponse({ error: 'Please try again later.' }, 500);
+      var _meBody = await readJsonBody(request), _meDo = String(_meBody.action || 'see');
+      if (await addCount(env, 'me:ip:' + (request.headers.get('cf-connecting-ip') || 'unknown'), 1, 86400) > 40) return jsonResponse({ error: 'Too many requests today. Please try again tomorrow.' }, 429);
+      var _meF, _meIds, _meRow;
+      if (_meBody.token) {
+        var _meLink = await env.DB.prepare("SELECT firm_code, customer_id FROM customer_links WHERE token_hash = ?").bind(await sha256Hex(String(_meBody.token))).first();
+        _meRow = _meLink && await env.DB.prepare("SELECT id, name, phone, data FROM customers WHERE firm_code = ? AND id = ? AND deleted_at IS NULL").bind(_meLink.firm_code, _meLink.customer_id).first();
+        if (!_meRow) return jsonResponse({ error: 'Your details are not on this list any more.' }, 404);
+        _meF = _meLink.firm_code; _meIds = [_meRow.id];
+      } else {
+        var _meBiz = await firmOfPublicCode(env, String(_meBody.f || ''), String(_meBody.g || ''));
+        var _meTen = String(_meBody.phone || '').replace(/\D/g, '').slice(-10);
+        if (!_meBiz) return jsonResponse({ error: 'This link does not work.' }, 404);
+        if (!/^[6-9]\d{9}$/.test(_meTen)) return jsonResponse({ error: 'Please enter a valid 10-digit Indian mobile number.' }, 400);
+        if (_meDo !== 'stop' && _meDo !== 'remove') return jsonResponse({ error: 'Choose what to do.' }, 400);
+        _meF = _meBiz.firm;
+        /* Anyone can type a number here, so only what people added themselves (card or link) is erased.
+           A record the owner made is stopped, and the owner is told to delete it. */
+        var _meAll = await customersByPhone(env, _meF, _meTen), _meSelf = function(c) { return c.source === 'qr' || String(c.source).indexOf('link') === 0; };
+        _meIds = _meAll.map(function(c) { return c.id; });
+        if (_meDo === 'remove') {
+          await stopMessages(env, _meF, _meAll.filter(function(c) { return !_meSelf(c); }).map(function(c) { return c.id; }), true);
+          _meIds = _meAll.filter(_meSelf).map(function(c) { return c.id; });
+        }
+      }
+      if (_meDo === 'remove') {
+        if (_meIds.length) await eraseCustomers(env, _meF, _meIds);
+        return jsonResponse({ ok: true });
+      }
+      if (_meDo === 'stop') {
+        await stopMessages(env, _meF, _meIds);
+        return jsonResponse({ ok: true });
+      }
+      var _meData; try { _meData = JSON.parse(_meRow.data || '{}'); } catch (e) { _meData = {}; }
+      if (_meDo === 'save') {
+        var _meName = String(_meBody.name || '').trim().slice(0, 80);
+        if (!_meName) return jsonResponse({ error: 'Please enter your name.' }, 400);
+        _meData.birthday = JOIN_MONTHS.indexOf(_meBody.birthday) !== -1 ? _meBody.birthday : '';
+        var _meNow = new Date().toISOString();
+        await env.DB.prepare("UPDATE customers SET name = ?, data = ?, updated_at = ?, synced_at = ? WHERE firm_code = ? AND id = ?").bind(_meName, JSON.stringify(_meData), _meNow, _meNow, _meF, _meRow.id).run();
+        return jsonResponse({ ok: true });
+      }
+      return jsonResponse({ ok: true, name: _meRow.name, phone: _meRow.phone, birthday: _meData.birthday || '', visits: _meData.visits || 0, lastVisit: _meData.lastVisitAt || '', stopped: !!_meData.optedOut });
+    }
+
     // ── GET /go/info — public: get business info for a tracked link code ──
     if (request.method === 'GET' && path === '/go/info') {
       var _giCode = url.searchParams.get('g') || '';
@@ -11617,6 +12174,7 @@ export default {
       }
       if (!_giLink) return jsonResponse({ error: 'not found' }, 404);
       var _giFirm = _giLink.firm_code;
+      if (await firmIsClosed(env, _giFirm)) return jsonResponse({ error: 'not found' }, 404);
       var _giBizName = '';
       var _giOffer = '';
       var _giPhone = '';
@@ -11648,7 +12206,7 @@ export default {
       } catch (e) {}
       return jsonResponse({
         businessName: _giBizName, offer: _giOffer, phone: _giPhone,
-        source: _giSource
+        source: _giSource, notice: customerNotice('link', _giBizName, String(_giPhone).slice(0, 30))
       });
     }
 
@@ -11664,6 +12222,7 @@ export default {
       if (!_gjCode || _gjCode.length > 40) return jsonResponse({ error: 'Invalid link code' }, 400);
       if (!_gjName) return jsonResponse({ error: 'Name is required' }, 400);
       if (!_gjPhone || _gjPhone.replace(/\D/g, '').length < 10) return jsonResponse({ error: 'Valid phone number required' }, 400);
+      if (_gjBody.consent !== true || _gjBody.consentVersion !== 'link-v1') return jsonResponse({ error: 'Please tick the box to continue.' }, 400);
       var _gjIp = request.headers.get('cf-connecting-ip') || 'unknown';
       var _gjDay = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
       var _gjRateKey = 'link:join:' + _gjIp + ':' + _gjDay;
@@ -11682,6 +12241,7 @@ export default {
       /* Increment rate counter only after link is confirmed valid */
       ctx.waitUntil(kvPut(env, _gjRateKey, String(_gjRate + 1), { expirationTtl: 86400 }));
       var _gjFirm = _gjLink.firm_code;
+      if (await firmIsClosed(env, _gjFirm)) return jsonResponse({ error: 'Link not found' }, 404);
       var _gjSource = 'link';
       try {
         var _gjKvLink = await env.G7_KV.get('scout:inbound:link:' + _gjCode, 'json');
@@ -11694,7 +12254,9 @@ export default {
       try {
         await env.DB.prepare(
           "INSERT INTO customers (firm_code, id, name, phone, kind, stage, source, value, data, created_at, updated_at) VALUES (?, ?, ?, ?, 'lead', 'replied', ?, 0, ?, ?, ?)"
-        ).bind(_gjFirm, _gjLeadId, _gjName, _gjCleanPhone, _gjSource, '{}', _gjNow, _gjNow).run();
+        ).bind(_gjFirm, _gjLeadId, _gjName, _gjCleanPhone, _gjSource, JSON.stringify({ consentAt: _gjNow }), _gjNow, _gjNow).run();
+        var _gjSt = await loadScoutState(env, _gjFirm), _gjSp = _gjSt && _gjSt.pick('scout_pending_result');
+        await saveConsent(env, _gjFirm, 'customer', _gjLeadId, customerNotice('link', (_gjSp && _gjSp.businessData && _gjSp.businessData.businessName) || '', await firmContact(env, _gjFirm)), _gjNow);
       } catch (e) {
         return jsonResponse({ error: 'Could not save. Please try again.' }, 500);
       }
@@ -11719,7 +12281,7 @@ export default {
           }
         } catch (e) {}
       }
-      return jsonResponse({ ok: true, waUrl: _gjWaUrl, leadId: _gjLeadId });
+      return jsonResponse({ ok: true, waUrl: _gjWaUrl, leadId: _gjLeadId, detailsToken: await newCustomerLink(env, _gjFirm, _gjLeadId) });
     }
 
     // ── GET /go/{code} — tracked link redirect ────────────────────────────────
@@ -11906,7 +12468,7 @@ export default {
         if (anthropicResponse.ok) recordCost(c, _mg.body.model, JSON.parse(text));
         await settleSpend(env, _mg.pools, _mg.est, c.usd);
         await flushCost(env, _mg.day, session.firmCode, c);
-      })().catch(function(e) { console.error('alex cost not recorded:', e && e.message); })); /* the booked amount stays */
+      })().catch(function(e) { logError('alex cost not recorded:', e && e.message); })); /* the booked amount stays */
       return new Response(_msgOut, {
         status: anthropicResponse.status,
         headers: { 'Content-Type': 'application/json', ...corsHeaders() }
@@ -11953,7 +12515,7 @@ export default {
         try {
           _liIpN = await addCount(env, _liIpKey, 1, LOGIN_WINDOW_S);
           if (_liIpN <= LOGIN_MAX_IP) _liFirmN = await addCount(env, _liFirmKey, 1, LOGIN_WINDOW_S);
-        } catch (e) { console.error('login counter failed:', e && e.message); } /* a database fault must not lock everyone out */
+        } catch (e) { logError('login counter failed:', e && e.message); } /* a database fault must not lock everyone out */
         if (_liIpN > LOGIN_MAX_IP || _liFirmN > LOGIN_MAX_FIRM) {
           return jsonResponse({ error: 'Too many wrong passwords. Wait 15 minutes, or use "Forgot password".' }, 429);
         }
@@ -12057,9 +12619,7 @@ export default {
       const newPassword     = body.newPassword || '';
       const recoveryEmail   = (body.recoveryEmail || '').trim().toLowerCase();
 
-      if (newPassword.length < 8) {
-        return jsonResponse({ error: 'Your new password must be at least 8 characters.' }, 400);
-      }
+      if (passwordProblem(newPassword)) return jsonResponse({ error: passwordProblem(newPassword) }, 400);
       if (newPassword === currentPassword) {
         return jsonResponse({ error: 'Choose a password different from the one you were given.' }, 400);
       }
@@ -12157,9 +12717,7 @@ export default {
       const token = (body.token || '').trim();
       const newPassword = body.newPassword || '';
       if (!token) return jsonResponse({ error: 'This reset link is not valid.' }, 400);
-      if (newPassword.length < 8) {
-        return jsonResponse({ error: 'Your new password must be at least 8 characters.' }, 400);
-      }
+      if (passwordProblem(newPassword)) return jsonResponse({ error: passwordProblem(newPassword) }, 400);
 
       const rec = await env.G7_KV.get('auth:reset:' + token, 'json');
       if (!rec) {
@@ -12405,6 +12963,8 @@ export default {
         return jsonResponse({ error: 'Firm code ' + normalizedCode + ' already exists. Choose another code.' }, 409);
       }
 
+      if (passwordProblem(password)) return jsonResponse({ error: passwordProblem(password) }, 400);
+
       // Hash the firm's login password for storage
       const passwordHash = await hashPassword(password);
 
@@ -12564,9 +13124,7 @@ export default {
       if (!normalizedCode) {
         return jsonResponse({ error: 'firmCode is required' }, 400);
       }
-      if (!newPassword || newPassword.length < 6) {
-        return jsonResponse({ error: 'newPassword must be at least 6 characters' }, 400);
-      }
+      if (passwordProblem(newPassword)) return jsonResponse({ error: passwordProblem(newPassword) }, 400);
 
       const user = await env.G7_KV.get('auth:users:' + normalizedCode, 'json');
       if (!user) {
@@ -13449,13 +14007,13 @@ export default {
           } catch (_) {}
         }
 
-        console.log(JSON.stringify({
+        logLine({
           route: '/scout/analyse', firm: session.firmCode, free: true,
           input_tokens: _freeLogData.input_tokens,
           stop_reason: _freeLogData.stop_reason,
           output_tokens: _freeLogData.output_tokens,
           chars: _freeText.length
-        }));
+        });
 
         recordCost(cost, 'claude-sonnet-5-5', { usage: { input_tokens: _freeLogData.input_tokens || 0, output_tokens: _freeLogData.output_tokens || 0 } });
         ctx.waitUntil(flushCost(env, new Date(Date.now() + 5.5 * 3600 * 1000).toISOString().slice(0, 10), 'ANALYSIS', cost));
@@ -13535,14 +14093,14 @@ export default {
               _parseSSEEvent(JSON.parse(ln.slice(6)));
             }
           } catch (_) {}
-          console.log(JSON.stringify({
+          logLine({
             route: '/scout/analyse',
             firm: session.firmCode,
             input_tokens: _logData.input_tokens,
             blocks: _logData.blocks,
             stop_reason: _logData.stop_reason,
             output_tokens: _logData.output_tokens
-          }));
+          });
 
           /* Record cost from the stream's final usage.
              Analysis is exempt from the firm daily budget — flush to ANALYSIS bucket
@@ -13574,7 +14132,6 @@ export default {
       return new Response(readable, {
         headers: {
           'Content-Type': 'text/event-stream',
-          'Access-Control-Allow-Origin': '*',
           'Cache-Control': 'no-cache'
         }
       });
@@ -13922,7 +14479,7 @@ export default {
       } catch (e) {
         await env.G7_KV.delete(lockKey);
         ctx.waitUntil(flushCost(env, day, session.firmCode, cost));
-        console.log(JSON.stringify({ newsFallback: session.firmCode, reason: String(e.message || '').slice(0, 300) }));
+        logLine({ newsFallback: session.firmCode, reason: String(e.message || '').slice(0, 300) });
         return jsonResponse({ error: 'market_failed', detail: String(e.message || '').slice(0, 500) }, 502);
       }
     }
@@ -14031,7 +14588,6 @@ export default {
       return new Response(_ciStream.readable, {
         headers: {
           'Content-Type': 'text/event-stream',
-          'Access-Control-Allow-Origin': '*',
           'Cache-Control': 'no-cache'
         }
       });
@@ -14897,7 +15453,7 @@ export default {
 
       /* Read current customer */
       var _laRow = await env.DB.prepare(
-        "SELECT id, name, stage, data FROM customers WHERE firm_code = ? AND id = ?"
+        "SELECT id, name, stage, data FROM customers WHERE firm_code = ? AND id = ? AND deleted_at IS NULL"
       ).bind(_laSess.firmCode, _laId).first();
       if (!_laRow) return jsonResponse({ error: 'Lead not found' }, 404);
 
@@ -15285,7 +15841,8 @@ export default {
               birthday: d.birthday || '',
               visits: d.visits || 1,
               lastVisitAt: d.lastVisitAt || r.updated_at,
-              consentAt: d.consentAt || r.created_at
+              consentAt: d.consentAt || r.created_at,
+              optedOut: d.optedOut || ''
             });
           });
         } catch (e) {}
@@ -15520,7 +16077,7 @@ export default {
         var _gsMsg = String(e.message || e);
         if (_gsMsg === 'no_profile') return jsonResponse({ error: 'Run a business analysis first.' }, 400);
         if (_gsMsg === 'group_not_found') return jsonResponse({ error: 'Group not found or disabled.' }, 404);
-        console.log(JSON.stringify({ groupSearchError: _gsSess.firmCode, error: _gsMsg.slice(0, 300) }));
+        logLine({ groupSearchError: _gsSess.firmCode, error: _gsMsg.slice(0, 300) });
         await recordError(env, { source: 'worker', route: 'leads/group-search', firmCode: _gsSess.firmCode, kind: 'search_failed', message: _gsMsg.slice(0, 200) });
         return jsonResponse({ error: 'Search failed. Please try again.', detail: _gsMsg.slice(0, 200) }, 502);
       }
@@ -16052,13 +16609,13 @@ export default {
 
         await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
 
-        console.log(JSON.stringify({
+        logLine({
           route: '/scout/quick-analyse', firm: _qaSess.firmCode,
           groups: _qaProfile.groups.length, ownTypes: _qaOwnTypes,
           costUsd: _qaCost.usd.toFixed(4),
           routes: _qaGroups.length,
           version: 2
-        }));
+        });
 
         return jsonResponse({
           ok: true,
@@ -16074,7 +16631,7 @@ export default {
       } catch (e) {
         await flushCost(env, _qaSignupDay, _qaSess.firmCode, _qaCost);
         var _qaErrMsg = String(e.message || e);
-        console.log(JSON.stringify({ quickAnalyseError: _qaSess.firmCode, error: _qaErrMsg.slice(0, 300) }));
+        logLine({ quickAnalyseError: _qaSess.firmCode, error: _qaErrMsg.slice(0, 300) });
         /* Credit/billing errors → friendly message */
         if (/credit balance/i.test(_qaErrMsg) || /billing/i.test(_qaErrMsg) || /402/.test(_qaErrMsg)) {
           return jsonResponse({ error: 'service_busy', detail: 'Scout is busy right now. Please try again in a few minutes.' }, 503);
@@ -16535,18 +17092,28 @@ export default {
       try {
         const stmts = [];
         const wonNow = [];
+        const toErase = [];
         var upsertCount = 0;
         for (const row of rows) {
           if (!row.id) continue;
           // Read existing to check updated_at and detect stage change
           const existing = await env.DB.prepare(
-            'SELECT stage, updated_at FROM customers WHERE firm_code = ? AND id = ?'
+            "SELECT stage, updated_at, deleted_at, json_extract(data, '$.optedOut') AS opted, json_extract(data, '$.askedRemoval') AS removal FROM customers WHERE firm_code = ? AND id = ?"
           ).bind(session.firmCode, row.id).first();
+          // Erased for good: an old copy on another phone must not bring it back
+          if (existing && existing.deleted_at) continue;
+          if (row.deleted_at) { if (existing) toErase.push(row.id); continue; }
           // Keep whichever version has the newer updated_at (ISO strings compare correctly)
           if (existing && existing.updated_at && row.updated_at && row.updated_at < existing.updated_at) {
             continue; // server version is newer, skip
           }
           const newStage = row.stage || 'contacted';
+          // "No more messages" from the customer survives any edit by the owner
+          if (existing && existing.opted) {
+            let kept; try { kept = typeof row.data === 'string' ? JSON.parse(row.data) : (row.data || {}); } catch (e) { kept = {}; }
+            kept.optedOut = existing.opted; if (existing.removal) kept.askedRemoval = existing.removal;
+            row.data = kept;
+          }
           stmts.push(env.DB.prepare(
             `INSERT INTO customers (firm_code, id, name, phone, kind, stage, source, value, next_action_at, data, created_at, updated_at, deleted_at, synced_at)
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -16563,7 +17130,7 @@ export default {
             row.value || 0, row.next_action_at || null,
             typeof row.data === 'string' ? row.data : JSON.stringify(row.data || {}),
             row.created_at || now, row.updated_at || now,
-            row.deleted_at || null,
+            null,
             now  // synced_at: server-stamped
           ));
           upsertCount++;
@@ -16578,7 +17145,7 @@ export default {
           }
           // Write event if stage changed
           // or if a new customer was added straight as Won (counted from the day they were added)
-          const addedWon = !existing && newStage === 'joined' && !row.deleted_at;
+          const addedWon = !existing && newStage === 'joined';
           if (addedWon || (existing && existing.stage && existing.stage !== newStage)) {
             stmts.push(env.DB.prepare(
               'INSERT INTO customer_events (firm_code, customer_id, type, from_stage, to_stage, note, at) VALUES (?, ?, ?, ?, ?, ?, ?)'
@@ -16586,6 +17153,7 @@ export default {
           }
         }
         if (stmts.length > 0) await env.DB.batch(stmts);
+        if (toErase.length > 0) await eraseCustomers(env, session.firmCode, toErase);
         for (const d of wonNow) await learnFromLead(env, session.firmCode, d, 'won');
         return jsonResponse({ ok: true, upserted: upsertCount, serverTime: now });
       } catch (e) {
@@ -16593,7 +17161,7 @@ export default {
       }
     }
 
-    // ── POST /scout/customers/delete  (soft delete) ─────────────
+    // ── POST /scout/customers/delete  (erases the person's details for good) ──
     if (request.method === 'POST' && path === '/scout/customers/delete') {
       const session = await validateSession(request, env);
       if (!session) return jsonResponse({ error: 'unauthorized' }, 401);
@@ -16605,12 +17173,7 @@ export default {
       if (ids.length === 0) return jsonResponse({ error: 'No ids provided' }, 400);
       const now = new Date().toISOString();
       try {
-        const stmts = ids.map(function(id) {
-          return env.DB.prepare(
-            'UPDATE customers SET deleted_at = ?, updated_at = ?, synced_at = ? WHERE firm_code = ? AND id = ? AND deleted_at IS NULL'
-          ).bind(now, now, now, session.firmCode, id);
-        });
-        await env.DB.batch(stmts);
+        await eraseCustomers(env, session.firmCode, ids.map(String));
         return jsonResponse({ ok: true, deleted: ids.length, serverTime: now });
       } catch (e) {
         return jsonResponse({ error: 'DB delete failed', detail: String(e.message || e).slice(0, 300) }, 500);
@@ -16996,8 +17559,9 @@ export default {
       var _riCode = url.searchParams.get('f') || '';
       if (!_riCode || _riCode.length > 40) return jsonResponse({ error: 'invalid code' }, 400);
       var _riData = await env.G7_KV.get('regular:code:' + _riCode, 'json');
-      if (!_riData) return jsonResponse({ error: 'not found' }, 404);
-      return jsonResponse({ businessName: _riData.businessName || '', offerText: _riData.offerText || '' });
+      if (!_riData || await firmIsClosed(env, _riData.firmCode)) return jsonResponse({ error: 'not found' }, 404);
+      return jsonResponse({ businessName: _riData.businessName || '', offerText: _riData.offerText || '',
+        notice: customerNotice('join', _riData.businessName, await firmContact(env, _riData.firmCode)) });
     }
 
     // ── ROUTE — POST /r/join — public: customer joins via QR scan ──
@@ -17026,17 +17590,18 @@ export default {
 
       /* Validate code */
       var _rjData = await env.G7_KV.get('regular:code:' + _rjCode, 'json');
-      if (!_rjData || !_rjData.firmCode) return jsonResponse({ error: 'invalid code' }, 400);
+      if (!_rjData || !_rjData.firmCode || await firmIsClosed(env, _rjData.firmCode)) return jsonResponse({ error: 'invalid code' }, 400);
 
       var _rjFirm = _rjData.firmCode;
       var _rjName = String(_rjBody.name || '').trim().slice(0, 80);
       var _rjPhone = String(_rjBody.phone || '').replace(/\D/g, '').slice(-10);
-      var _rjBirthday = String(_rjBody.birthday || '').slice(0, 10);
-      var _rjConsent = !!_rjBody.consent;
+      /* Birthday month only: anything that is not one of these is dropped */
+      var _rjBirthday = JOIN_MONTHS.indexOf(_rjBody.birthday) !== -1 ? _rjBody.birthday : '';
+      var _rjConsent = _rjBody.consent === true && _rjBody.consentVersion === 'join-v1';
 
       if (!_rjName) return jsonResponse({ error: 'Name is required.' }, 400);
       if (_rjPhone.length !== 10 || !/^[6-9]/.test(_rjPhone)) return jsonResponse({ error: 'Please enter a valid 10-digit Indian mobile number.' }, 400);
-      if (!_rjConsent) return jsonResponse({ error: 'Consent is required.' }, 400);
+      if (!_rjConsent) return jsonResponse({ error: 'Please tick the box to continue.' }, 400);
 
       /* 10 joins a day for one phone number */
       var _rjPhoneKey = 'regular:rl:phone:' + _rjPhone + ':' + _rjDay;
@@ -17044,7 +17609,7 @@ export default {
       if (_rjPhoneCount >= 10) return jsonResponse({ error: 'This number was already used many times today. Please try again tomorrow.' }, 429);
 
       var _rjNow = new Date().toISOString();
-      var _rjConsentText = 'I agree to receive offers from ' + (_rjData.businessName || 'this business') + ' on WhatsApp.';
+      var _rjNotice = customerNotice('join', _rjData.businessName, await firmContact(env, _rjFirm)), _rjToken = '';
 
       /* Increment rate limits */
       await kvPut(env, _rjIpKey, String(_rjIpCount + 1), { expirationTtl: 2 * 86400 });
@@ -17068,9 +17633,15 @@ export default {
             _rjOldData.lastVisitAt = _rjNow;
             _rjVisits = _rjOldData.visits;
             if (_rjBirthday && !_rjOldData.birthday) _rjOldData.birthday = _rjBirthday;
+            /* They agreed again after asking to stop: messages are fine again */
+            var _rjAgain = !!_rjOldData.optedOut;
+            delete _rjOldData.optedOut; delete _rjOldData.askedRemoval;
+            _rjOldData.consentAt = _rjNow;
+            delete _rjOldData.consentText;
             await env.DB.prepare(
               "UPDATE customers SET name = ?, data = ?, updated_at = datetime('now'), synced_at = datetime('now') WHERE firm_code = ? AND id = ?"
             ).bind(_rjName, JSON.stringify(_rjOldData), _rjFirm, _rjExisting.id).run();
+            await saveConsent(env, _rjFirm, 'customer', _rjExisting.id, _rjNotice, _rjNow, _rjAgain);
             _rjReturning = true;
           } else {
             /* New regular */
@@ -17079,7 +17650,6 @@ export default {
               whatsapp: _rjPhone,
               birthday: _rjBirthday,
               consentAt: _rjNow,
-              consentText: _rjConsentText,
               visits: 1,
               lastVisitAt: _rjNow,
               source: 'qr',
@@ -17090,13 +17660,16 @@ export default {
               "VALUES (?, ?, ?, ?, 'regular', 'regular', 'qr', ?, datetime('now'), datetime('now'), datetime('now')) " +
               "ON CONFLICT (firm_code, id) DO NOTHING"
             ).bind(_rjFirm, _rjId, _rjName, _rjPhone, JSON.stringify(_rjCustData)).run();
+            await saveConsent(env, _rjFirm, 'customer', _rjId, _rjNotice, _rjNow);
+            _rjToken = await newCustomerLink(env, _rjFirm, _rjId);
           }
         } catch (e) {
           return jsonResponse({ error: 'Could not save. Please try again.' }, 500);
         }
       }
 
-      return jsonResponse({ ok: true, returning: _rjReturning, visits: _rjVisits });
+      /* The private link is only for a new entry: a number typed by somebody else must not open its details */
+      return jsonResponse({ ok: true, returning: _rjReturning, visits: _rjVisits, detailsToken: _rjToken });
     }
 
     // ── ROUTE — POST /log/client-error ────────────────────────────────────────
@@ -17184,7 +17757,8 @@ export default {
       if (!_bsName || _bsName.length < 2) return jsonResponse({ error: 'Your name is required' }, 400);
       if (!isValidEmail(_bsEmail)) return jsonResponse({ error: 'Enter a valid email address' }, 400);
       if (!/^[6-9]\d{9}$/.test(_bsPhone)) return jsonResponse({ error: 'Enter a valid 10-digit Indian mobile number' }, 400);
-      if (_bsPwd.length < 8) return jsonResponse({ error: 'Password must be at least 8 characters' }, 400);
+      if (passwordProblem(_bsPwd)) return jsonResponse({ error: passwordProblem(_bsPwd) }, 400);
+      if (consentProblem(_bsBody.consent)) return jsonResponse({ error: consentProblem(_bsBody.consent) }, 400);
       if (_bsPlan !== 'monthly' && _bsPlan !== 'yearly') return jsonResponse({ error: 'plan must be monthly or yearly' }, 400);
 
       /* Check email uniqueness */
@@ -17208,6 +17782,7 @@ export default {
         phone: _bsPhone,
         passwordHash: _bsHash,
         plan: _bsPlan,
+        consent: SIGNUP_NOTICE.version,
         createdAt: Date.now()
       }), { expirationTtl: 3 * 86400 }); /* 3 days: Razorpay retries a failed webhook for 24 hours */
 
@@ -17333,7 +17908,8 @@ export default {
       if (!_sfName || _sfName.length < 2) return jsonResponse({ error: 'Your name is required' }, 400);
       if (!isValidEmail(_sfEmail)) return jsonResponse({ error: 'Enter a valid email address' }, 400);
       if (!/^[6-9]\d{9}$/.test(_sfPhone)) return jsonResponse({ error: 'Enter a valid 10-digit Indian mobile number' }, 400);
-      if (_sfPwd.length < 8) return jsonResponse({ error: 'Password must be at least 8 characters' }, 400);
+      if (passwordProblem(_sfPwd)) return jsonResponse({ error: passwordProblem(_sfPwd) }, 400);
+      if (consentProblem(_sfBody.consent)) return jsonResponse({ error: consentProblem(_sfBody.consent) }, 400);
 
       /* Check email uniqueness */
       var _sfExisting = await env.G7_KV.get('auth:email:' + _sfEmail);
@@ -17354,6 +17930,7 @@ export default {
         phone: _sfPhone,
         passwordHash: _sfHash,
         plan: 'free',
+        consent: SIGNUP_NOTICE.version,
         createdAt: Date.now()
       }), { expirationTtl: 86400 });
 
@@ -17523,7 +18100,7 @@ export default {
         await alertBillingProblem(env, ctx, _bwEventId, _bwOut.firm, 'Razorpay event ' + _bwType + ' (' + _bwEventId + ') could not be handled and will be sent again: ' + _bwOut.retry);
         return jsonResponse({ error: 'Could not process this event yet' }, 500);
       }
-      await logBillingEvent(env, _bwEventId, _bwType, _bwOut.firm || '', _bwRaw);
+      await logBillingEvent(env, _bwEventId, _bwType, _bwOut.firm || '', slimRazorpayEvent(_bwEvent));
       return jsonResponse(Object.assign({ ok: true, event: _bwType }, _bwOut));
     }
 
@@ -17768,6 +18345,14 @@ export default {
       } catch (_d1e) {
         return jsonResponse({ error: String(_d1e.message || _d1e).slice(0, 300) }, 400);
       }
+    }
+
+    // ── POST /admin/run-retention — dev-only: run the nightly privacy clean-up now ──
+    if (request.method === 'POST' && path === '/admin/run-retention') {
+      if (env.ENVIRONMENT !== 'dev') return jsonResponse({ error: 'dev only' }, 403);
+      var _rrBody = await readJsonBody(request);
+      if (!_rrBody.adminPassword || _rrBody.adminPassword !== env.ADMIN_PASSWORD) return jsonResponse({ error: 'Forbidden' }, 403);
+      return jsonResponse(await runRetention(env));
     }
 
     // ── POST /admin/run-prod-tasks — dev-only: run prod-only cron jobs once ──
@@ -18119,9 +18704,14 @@ export default {
     var _errPath = '/';
     try { _errPath = new URL(request.url).pathname; } catch(e2) {}
     ctx.waitUntil(recordError(env, { source: 'worker', route: _errPath, kind: 'uncaught', message: String(_uncaught && _uncaught.message || _uncaught) }));
-    console.error('Uncaught in fetch:', _uncaught);
+  logError('Uncaught in fetch:', _uncaught && _uncaught.message);
     return jsonResponse({ error: 'Internal error' }, 500);
    }
+  }
+
+export default {
+  async fetch(request, env, ctx) {
+    return withCors(await handleFetch(request, env, ctx), request, env);
   },
 
   async scheduled(event, env, ctx) {
@@ -18136,7 +18726,7 @@ export default {
     if ((await env.G7_KV.get('cron:paused')) === '1') {
       report.state = 'paused';
       report.finishedAt = new Date().toISOString();
-      console.log(JSON.stringify({ cron: report }));
+      logLine({ cron: report });
       await kvPut(env,'cron:last', JSON.stringify(report), { expirationTtl: 7 * 86400 });
       return;
     }
@@ -18188,13 +18778,13 @@ export default {
       } while (cursor0);
       var _sbc = await sharedBudgetCheck(env, day);
       if (!_sbc.ok) {
-        console.log(JSON.stringify({ sharedBudgetSkip: true, spent: _sbc.spent, cap: _sbc.cap }));
+        logLine({ sharedBudgetSkip: true, spent: _sbc.spent, cap: _sbc.cap });
       }
       var cost = newCostAccum();
       for (var _ind of _neededIndustries) {
         if (!_sbc.ok) break;
         try { await fetchIndustryFeeds(env, _ind, day); } catch (e) {
-          console.log(JSON.stringify({ industryPregenError: _ind, error: String(e && e.message || e).slice(0, 300) }));
+          logLine({ industryPregenError: _ind, error: String(e && e.message || e).slice(0, 300) });
         }
       }
       var _distinctCities = new Set();
@@ -18204,16 +18794,23 @@ export default {
         if (_cat === 'city') {
           for (var _city of _distinctCities) {
             try { await fetchCategoryFeeds(env, _cat, day, _city); } catch (e) {
-              console.log(JSON.stringify({ sharedPregenError: _cat, city: _city, error: String(e && e.message || e).slice(0, 300) }));
+              logLine({ sharedPregenError: _cat, city: _city, error: String(e && e.message || e).slice(0, 300) });
             }
           }
         } else {
           try { await fetchCategoryFeeds(env, _cat, day, ''); } catch (e) {
-            console.log(JSON.stringify({ sharedPregenError: _cat, error: String(e && e.message || e).slice(0, 300) }));
+            logLine({ sharedPregenError: _cat, error: String(e && e.message || e).slice(0, 300) });
           }
         }
       }
       try { await flushCost(env, day, 'SHARED', cost); } catch (e) {}
+    }
+
+    /* 2b. Nightly privacy clean-up (dev + prod), once a day */
+    if (_slot === '02:30') {
+      try { report.retention = await runRetention(env); } catch (e) {
+        await recordError(env, { source: 'worker', route: 'cron/retention', kind: 'failed', message: String(e.message || e) });
+      }
     }
 
     /* 3. Collect active firms */
@@ -18527,7 +19124,7 @@ export default {
           }
         }
       } catch (e) {
-        console.error('Billing cron error:', String(e && e.message || e).slice(0, 200));
+        logError('Billing cron error:', String(e && e.message || e).slice(0, 200));
       }
     }
 
@@ -18608,7 +19205,7 @@ export default {
             await sendEmail(env, env.ADMIN_EMAIL, 'Scout errors — ' + _errDigestDay, _errText, _errHtml);
           }
         } catch (e) {
-          console.error('Error digest failed:', String(e && e.message || e).slice(0, 200));
+          logError('Error digest failed:', String(e && e.message || e).slice(0, 200));
         }
       }
     }
@@ -18618,14 +19215,14 @@ export default {
     report.state = (report.phases.prepare && report.phases.prepare.remaining > 0) || (report.phases.send && report.phases.send.remaining > 0) || (report.phases.catchup && report.phases.catchup.remaining > 0) ? 'partial' : 'done';
     delete report.current;
     report.finishedAt = new Date().toISOString();
-    console.log(JSON.stringify({ cron: report }));
+    logLine({ cron: report });
     var _cronJson = JSON.stringify(report);
     await kvPut(env, 'cron:last', _cronJson, { expirationTtl: 7 * 86400 });
     await kvPut(env, 'cron:run:' + report.startedAt, _cronJson, { expirationTtl: 3 * 86400 });
 
    } catch (_uncaught) {
     try { await recordError(env, { source: 'worker', route: 'cron', kind: 'uncaught', message: String(_uncaught && _uncaught.message || _uncaught) }); } catch(e2) {}
-    console.error('Uncaught in scheduled:', _uncaught);
+    logError('Uncaught in scheduled:', _uncaught && _uncaught.message);
    }
   },
 
@@ -18654,7 +19251,7 @@ export default {
       var job = msg.body;
       try {
         _anthropicColo = 'queue';
-        console.log(JSON.stringify({ queue_job: job.type, firm: job.firmCode, day: job.day, slot: job.slot, attempt: msg.attempts + 1 }));
+        logLine({ queue_job: job.type, firm: job.firmCode, day: job.day, slot: job.slot, attempt: msg.attempts + 1 });
 
         /* Billing jobs: an old subscription must be cancelled even if the firm is no longer active */
         if (job.type === 'opus_upgrade' || job.type === 'cancel_subscription' || job.type === 'settle_refund') {
@@ -18665,28 +19262,28 @@ export default {
 
         /* Guard: skip deleted/inactive firms */
         var _qFirmActive = await _isFirmActiveForEmail(env, job.firmCode);
-        if (!_qFirmActive) { console.log(JSON.stringify({ queue_skip_inactive: job.firmCode, type: job.type })); msg.ack(); continue; }
+        if (!_qFirmActive) { logLine({ queue_skip_inactive: job.firmCode, type: job.type }); msg.ack(); continue; }
 
         if (job.type === 'prepare') {
           /* Skip if already prepared (idempotent) */
           if (!job.dryRun && _prepDone(await env.G7_KV.get('prep:' + job.firmCode + ':' + job.day, 'json'))) {
-            console.log(JSON.stringify({ queue_skip: 'already_prepared', firm: job.firmCode }));
+            logLine({ queue_skip: 'already_prepared', firm: job.firmCode });
             msg.ack();
             continue;
           }
           var _qpR = await _prepareForFirm(env, job.firmCode, job.day, job.slot, { dryRun: !!job.dryRun, retryLater: _slotBefore(job.slot, job.emailTime) });
-          if (job.dryRun) console.log(JSON.stringify({ queue_dry_run: 'prepare', firm: job.firmCode, newsStatus: _qpR.newsStatus, moveStatus: _qpR.moveStatus, leads: dryLeadSummary(_qpR.dryLeads) }));
+          if (job.dryRun) logLine({ queue_dry_run: 'prepare', firm: job.firmCode, newsStatus: _qpR.newsStatus, moveStatus: _qpR.moveStatus, leads: dryLeadSummary(_qpR.dryLeads) });
           msg.ack();
 
         } else if (job.type === 'send') {
           /* Skip if morning email already sent (idempotent) */
           if (!job.dryRun && await emailAlreadySent(env, job.firmCode, job.day, 'morning')) {
-            console.log(JSON.stringify({ queue_skip: 'already_sent', firm: job.firmCode }));
+            logLine({ queue_skip: 'already_sent', firm: job.firmCode });
             msg.ack();
             continue;
           }
           var _qsR = await _sendForFirm(env, job.firmCode, job.day, { emailTime: job.emailTime, currentSlot: job.slot, dryRun: !!job.dryRun });
-          if (job.dryRun) console.log(JSON.stringify({ queue_dry_run: 'send', firm: job.firmCode, leadsStatus: _qsR.leadsStatus, leadsFound: _qsR.leadsFound, morningEmailStatus: _qsR.morningEmailStatus, newsEmailStatus: _qsR.newsEmailStatus, leads: dryLeadSummary(_qsR.dryLeads) }));
+          if (job.dryRun) logLine({ queue_dry_run: 'send', firm: job.firmCode, leadsStatus: _qsR.leadsStatus, leadsFound: _qsR.leadsFound, morningEmailStatus: _qsR.morningEmailStatus, newsEmailStatus: _qsR.newsEmailStatus, leads: dryLeadSummary(_qsR.dryLeads) });
           msg.ack();
 
         } else if (job.type === 'weekly') {
@@ -18698,12 +19295,12 @@ export default {
           msg.ack();
 
         } else {
-          console.log(JSON.stringify({ queue_unknown_type: job.type, firm: job.firmCode }));
+          logLine({ queue_unknown_type: job.type, firm: job.firmCode });
           msg.ack();
         }
 
       } catch (e) {
-        console.error(JSON.stringify({ queue_error: job.type, firm: job.firmCode, attempt: msg.attempts + 1, error: String(e.message || e).slice(0, 300) }));
+        logError({ queue_error: job.type, firm: job.firmCode, attempt: msg.attempts + 1, error: String(e.message || e).slice(0, 300) });
         /* A failed dry run is only logged: no error row, no retry */
         if (job.dryRun) { msg.ack(); continue; }
         try { await recordError(env, { source: 'worker', route: 'queue', firmCode: job.firmCode, kind: 'queue_' + job.type, message: String(e.message || e).slice(0, 300) }); } catch (e2) {}

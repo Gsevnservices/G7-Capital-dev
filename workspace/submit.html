@@ -2,15 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://cdnjs.cloudflare.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev https://cdnjs.cloudflare.com; frame-src 'none'; worker-src blob:; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="../assets/page-guard.js?v=1"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Submit a Deal — G7 Workspace</title>
 
 <!-- Fonts -->
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
 
 <!-- PDF.js — for client-side PDF text extraction (no upload, no server) -->
-<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+<!-- integrity: the browser refuses this file if even one letter of it was changed -->
+<script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js" integrity="sha384-/1qUCSGwTur9vjf/z9lmu/eCUYbpOTgSjmpbMQZ1/CtX2v/WcAIKqRv+U1DUCG6e" crossorigin="anonymous"></script>
 
 <!-- Alex's complete system prompt — must load before workspace.js -->
 <script src="../assets/env.js?v=2"></script>
@@ -18,7 +23,7 @@
 <script src="../assets/auth.js?v=19"></script>
 
 <!-- Workspace engine — callAlex, saveDeal, isOnboarded, etc. -->
-<script src="../assets/workspace.js?v=17"></script>
+<script src="../assets/workspace.js?v=18"></script>
 
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 
@@ -1010,11 +1015,15 @@ document.getElementById('dealSource').addEventListener('change', checkSubmitRead
 // File never leaves the browser
 // ─────────────────────────────────────────────
 
-// Tell PDF.js where to find its worker script (same CDN)
-if (typeof pdfjsLib !== 'undefined') {
-  pdfjsLib.GlobalWorkerOptions.workerSrc =
-    'https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js';
-}
+// PDF.js needs a second file, its worker. We fetch it with the same integrity check
+// and hand PDF.js our checked copy. pdfReady is awaited before any PDF is opened.
+var pdfReady = typeof pdfjsLib === 'undefined' ? Promise.resolve() :
+  fetch('https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js', {
+    integrity: 'sha384-SnzOobpRMLXZ52iJvZm/C0fYw0OQemTXzTjIsdsfMcrCtCEe9qgzxTd3RSklO5x2'
+  }).then(function(r) { return r.blob(); }).then(function(b) {
+    pdfjsLib.GlobalWorkerOptions.workerSrc = URL.createObjectURL(new Blob([b], { type: 'text/javascript' }));
+  });
+pdfReady.catch(function() {}); // a failure is shown when a PDF is opened
 
 var extractedPdfText   = ''; // holds the cleaned extracted text after PDF processing
 var extractedPdfImages = []; // array of base64 JPEG strings, one per rendered slide
@@ -1093,6 +1102,7 @@ function processPdfFile(file) {
 async function extractTextFromPdf(arrayBuffer, fileName) {
   try {
     // Load the PDF document
+    await pdfReady; // the checked worker file
     var loadingTask = pdfjsLib.getDocument({ data: arrayBuffer });
 
     // Handle password-protected PDFs gracefully
