@@ -1,6 +1,6 @@
 # G7 Scout — Production Launch Runbook
 
-**Last updated: 26 December 2026**
+**Last updated: 28 December 2026**
 
 ---
 
@@ -35,15 +35,15 @@ database_name = "g7-scout-prod"
 database_id = "7e70dd55-f976-48ac-af1a-dbc6870dbdce"
 ```
 
-## 2. Run all migrations (0001-0017)
+## 2. Run all migrations (0001-0018)
 
-**Done 26 Dec 2026.** All 17 applied, and the tables match dev exactly. Run this again only if a migration newer than 0017 is added:
+**0001 to 0017 done 26 Dec 2026. 0018 (privacy) is NOT applied on prod yet: run this before the worker is deployed.** Without it, sign-up, the regulars card and the contact link stop working, because Scout cannot save the consent. The command runs only what is missing:
 
 ```bash
 source .env.local && npx wrangler d1 migrations apply g7-scout-prod --remote
 ```
 
-This runs all 17 migrations in order:
+The 18 migrations in order:
 
 | Migration | Creates |
 |-----------|---------|
@@ -64,13 +64,14 @@ This runs all 17 migrations in order:
 | 0015_cost_opus.sql | Adds `opus` column to `cost_daily` |
 | 0016_billing_payments.sql | `billing_payments` (each payment ID works once), `past_due_since` on `billing` |
 | 0017_counters.sql | `counters` (login limits and daily spending limits; login protection needs it) |
+| 0018_privacy.sql | `consents`, `closures`, `customer_links`; empties old full payment messages in `billing_events` |
 
 Verify:
 ```bash
 source .env.local && npx wrangler d1 execute g7-scout-prod --remote --command "SELECT name FROM sqlite_master WHERE type='table' ORDER BY name"
 ```
 
-Expected: 19 tables + `d1_migrations` = 20 in total.
+Expected: 22 tables + `d1_migrations` = 23 in total.
 
 ## 3. Set prod secrets
 
@@ -347,6 +348,8 @@ curl -s $PROD/admin/firms/deleted -X POST -H 'Content-Type: application/json' -d
 curl -s $PROD/admin/billing/plan-check -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 # 24. /admin/test-reset-link — sends a password reset and returns its token (test addresses only)
 curl -s $PROD/admin/test-reset-link -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
+# 25. /admin/run-retention — runs the nightly privacy clean-up now
+curl -s $PROD/admin/run-retention -X POST -H 'Content-Type: application/json' -d "$BODY" | jq .error
 
 # Every response must be "dev only" (403) or "Not found" (404).
 # "Forbidden", "forbidden" or "Invalid admin password" means the route is NOT dev-gated: it only rejected the test password.
@@ -605,7 +608,6 @@ Known small faults, left on purpose until after launch.
 | Low | If an AI message over 500 characters is cut exactly through an emoji, the whole Today list goes blank. Very rare. | `generateLeadMessages` (`slice(0, 500)`), `scout/today.html` |
 | Low | Setup: Print before Finish says "Regulars not set up yet". | `scout/setup.html`, regulars setup |
 | Low | Two joins by one phone at the same instant make a duplicate regular. A real double tap does not. | `POST /r/join` |
-| Low | A deleted firm's join page still accepts customers. | `/r/join` |
 | Low | The Zomato box accepts any website, including look-alikes and Swiggy links. Only the owner sees them. The buttons appear only if Google is connected, and the analysis does not use the links. | order links save |
 | Low | "My link" with a zoma.to short link shows customers a "leaving" page. | My link redirect |
 | Low | After a language switch, reminders for leads already contacted keep the old language. Hindi reply drafts come in Hinglish when the AI is down. | `regenBatch5`, reply drafts |
@@ -627,6 +629,44 @@ Known small faults, left on purpose until after launch.
 | Low | If the mail service refuses only the news email, it is not retried. The same send job delivered twice at the same instant sends two news emails. | `sendNewsEmail` |
 | Low | `/scout/news` answers with error 500 when the AI is down. | `GET /scout/news` |
 | Low | Feed and AI calls for news have no time limit. Found by reading, not tested. | news feeds and picker |
+
+---
+
+## Privacy: how it works
+
+- **Consent.** Sign-up has three empty boxes (notice, Terms, 18 or older). The server refuses the sign-up without all three, and saves the account, time, notice version and exact words in `consents`. The regulars card and the contact link do the same for end customers. If you change the words, give the notice a new version in both the page and the worker.
+- **End customers.** "Leave or change my details" opens `scout/my-details.html`. On the phone they joined with, they can see, correct, stop messages or remove everything. On another phone they type their number: an entry they made themselves is erased. A record the owner made is marked "Asked to be removed — please delete" on the Customers page, because anyone could type somebody else's number.
+- **Closing an account** (Settings > My data). Billing stops first; if Razorpay does not confirm, the account stays open and says so. Then the login is locked, every session ends, and an email gives a private download link for 30 days (link and old password both needed). Erased after 1 year.
+- **Reopening a closed account** on prod has no button yet (`/admin/firms/restore` is dev-only). Within the year a developer can do it: remove `deleted_at` from the account record and put the email index back. The nightly job never erases a reopened account.
+- **Nightly clean-up, 02:30 IST**, on prod and dev (only when the cron is on): closed accounts after 1 year; logs, errors and email records after 1 year; leads never used after 30 days, except the Google place ID; leftover search results after 30 days; payment records 8 years after closing. Results are in the cron report under `retention`; faults go to the error email.
+- **Backups.** Cloudflare can restore the database to any minute of the last 30 days on the paid plan (7 days on the free plan). Erased data stays in that history until it runs out. **After any restore, run the clean-up again, and erase again the customers deleted since then.**
+- **Data Protection Board link.** On 28 December 2026 we could not confirm a working Board website, so the pages link to the IT Ministry's data-protection page. Change it once the Board's complaint page is live (`signup.html`, `privacy.html`, `assets/customer-notice.js`).
+- **Not built:** the notice in other Indian languages. The page tells people to write in for it. Ask the lawyer what is needed before 13 May 2027.
+
+## If data leaks: breach plan
+
+**A breach is** any unauthorised access, leak, loss or change of personal data. If unsure, treat it as one.
+
+**In charge:** Pallav. **Backup:** [name, phone]. **Lawyer:** [name, phone].
+
+**First hour**
+1. Write down the time you found out. All deadlines run from here.
+2. Stop it: switch off the affected route, change the exposed key or password, end all sessions.
+3. Save the evidence: export logs, take notes. Delete nothing.
+
+**Within 6 hours: CERT-In (applies now).** Email incident@cert-in.org.in or call 1800-11-4949. Say what happened, when, which systems, and what you have done.
+
+**Without delay: Data Protection Board (from 13 May 2027).** What happened, how big, when, where, and the likely effect. Report every personal data breach, even a small one.
+
+**Without delay: every affected person (from 13 May 2027; good practice now).** By email or in the app. If it is a firm's customer data, tell the firm at once and help it inform its customers.
+
+**Within 72 hours: full report to the Board.** Updated details, cause, fixes, anything known about who did it, steps to stop a repeat, and proof that people were told.
+
+**Also tell:** the supplier involved and the lawyer.
+
+**Message to affected people:** "On [date] we found that [what happened]. It involved your [data]. This could mean [likely effect]. We have [action taken]. Please [change your password / watch for suspicious messages]. Questions: [name], [email, phone]. We are sorry."
+
+**Afterwards:** write one page on cause, fix and dates. Keep logs for at least one year. Practise this once a year.
 
 ---
 

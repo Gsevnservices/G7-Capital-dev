@@ -1,0 +1,174 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="../assets/page-guard.js?v=1"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>My details — Scout</title>
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
+<style>
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html{font-size:16px}
+body{font-family:'Tenor Sans',sans-serif;background:#080808;color:#FAFAF8;min-height:100vh;display:flex;align-items:center;justify-content:center;padding:24px 16px}
+body::before{content:'';position:fixed;inset:0;background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noise'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noise)' opacity='0.04'/%3E%3C/svg%3E");pointer-events:none;z-index:1000;opacity:.4}
+
+.join-card{
+  background:#0F0F0F;border:1px solid rgba(224,146,47,0.18);border-radius:12px;
+  padding:40px 32px;max-width:400px;width:100%;position:relative;z-index:1
+}
+.join-biz{overflow-wrap:anywhere;
+  font-family:'Cormorant Garamond',serif;font-size:24px;font-weight:300;
+  text-align:center;margin-bottom:6px;color:#FAFAF8
+}
+.join-offer{
+  text-align:center;font-size:14px;color:#E0922F;margin-bottom:28px;line-height:1.6
+}
+.join-field{margin-bottom:16px}
+.join-label{
+  display:block;font-size:9px;letter-spacing:.12em;text-transform:uppercase;
+  color:#8A8880;margin-bottom:6px
+}
+.join-input{
+  width:100%;padding:12px 14px;background:#161616;border:1px solid rgba(250,250,248,0.08);
+  border-radius:6px;color:#FAFAF8;font-size:14px;font-family:'Tenor Sans',sans-serif;
+  outline:none;transition:border-color .3s
+}
+.join-input:focus{border-color:rgba(224,146,47,0.4)}
+.join-input::placeholder{color:#5A5855}
+.join-optional{font-size:9px;color:#5A5855;margin-left:4px}
+
+.join-btn{
+  width:100%;padding:14px;background:#E0922F;border:none;border-radius:6px;
+  color:#080808;font-size:12px;letter-spacing:.12em;text-transform:uppercase;
+  font-family:'Tenor Sans',sans-serif;font-weight:600;cursor:pointer;
+  transition:background .3s
+}
+.join-btn:hover{background:#D17B2E}
+.join-btn:disabled{opacity:.5;cursor:not-allowed}
+
+.join-success{
+  text-align:center;padding:40px 20px
+}
+.join-success-icon{font-size:48px;margin-bottom:16px}
+.join-success-text{font-size:15px;color:#FAFAF8;line-height:1.6}
+
+.join-ok{color:#E0922F;font-size:14px;line-height:1.6;margin-top:14px}
+.join-text{font-size:14px;line-height:1.7;color:#B5B2A8;margin-bottom:18px;overflow-wrap:anywhere}
+.join-text b{color:#FAFAF8;font-weight:400}
+.join-text a{color:#E0922F}
+.join-btn{min-height:48px;margin-top:10px}
+.join-btn.quiet{background:transparent;border:1px solid rgba(224,146,47,.5);color:#E0922F}
+.join-btn.danger{background:transparent;border:1px solid #C45A5A;color:#C45A5A}
+.join-error{color:#C45A5A;font-size:14px;margin-top:8px;display:none}
+.join-phone-hint{font-size:10px;color:#5A5855;margin-top:4px}
+
+.notice{text-align:left;border:1px solid rgba(250,250,248,0.1);padding:16px;margin:20px 0;background:#080808}
+.notice h2{font-family:'Cormorant Garamond',serif;font-size:20px;font-weight:400;color:#FAFAF8;margin-bottom:10px;line-height:1.3;overflow-wrap:anywhere}
+.notice p{font-size:13px;line-height:1.65;color:#B5B2A8;margin-bottom:8px}
+.notice strong{color:#FAFAF8;font-weight:400}
+.notice a{color:#E0922F}
+.notice label{display:flex;gap:12px;align-items:flex-start;font-size:14px;line-height:1.6;color:#FAFAF8;padding:12px 0 4px;cursor:pointer;overflow-wrap:anywhere}
+.notice input[type=checkbox]{width:22px;height:22px;flex:0 0 auto;margin-top:1px;accent-color:#E0922F;cursor:pointer}
+.my-details-link{display:inline-block;color:#E0922F;font-size:14px;padding:14px 0}
+
+</style>
+</head>
+<body>
+
+<div class="join-card">
+  <h1 class="join-biz" id="title">Your details</h1>
+  <div id="body"><div class="join-text">Loading...</div></div>
+  <div class="join-error" id="err" role="alert"></div>
+</div>
+
+<script src="../assets/scout-site.js?v=2"></script>
+<script>
+var WORKER_URL = (function() {
+  var h = location.hostname;
+  if (h === 'localhost' || h === '127.0.0.1') return 'http://localhost:8787';
+  if (h === 'gsevnservices.in' || h === 'www.gsevnservices.in')
+    return 'https://g7-proxy.gsevnservices.workers.dev';
+  return 'https://g7-proxy-dev.gsevnservices.workers.dev';
+})();
+
+/* my-details.html — an end customer sees, changes or removes their own details.
+   ?f= is a regulars card code, ?g= a contact link code. The private key (kept on this
+   phone when they joined) opens the details. Without it, only stop and remove work. */
+var params = new URLSearchParams(location.search);
+var f = params.get('f') || '', g = params.get('g') || '', KEY = 'scout_me_' + (f || g), token = '';
+try { token = localStorage.getItem(KEY) || ''; } catch (e) {}
+var biz = 'this business', MONTHS = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+var WRITE = '<a href="mailto:' + SCOUT_SITE.email + '">' + SCOUT_SITE.email + '</a>';
+var $ = function(id) { return document.getElementById(id); };
+function esc(v) { return String(v == null ? '' : v).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+function fail(m) { $('err').textContent = m || 'Something went wrong. Please try again.'; $('err').style.display = 'block'; }
+function finish(m) { $('err').style.display = 'none'; $('body').innerHTML = '<div class="join-ok">' + esc(m) + '</div>'; }
+
+/* Ask the server. Returns its answer, or null after showing what went wrong. */
+async function ask(action, extra) {
+  $('err').style.display = 'none';
+  try {
+    var r = await fetch(WORKER_URL + '/me', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(Object.assign({ action: action }, token ? { token: token } : { f: f, g: g }, extra)) });
+    var d = await r.json();
+    if (r.ok) return d;
+    if (r.status === 404 && token) { forget(); byNumber(); return null; }
+    fail(d.error);
+  } catch (e) { fail('No connection. Please try again.'); }
+  return null;
+}
+function forget() { token = ''; try { localStorage.removeItem(KEY); } catch (e) {} }
+
+/* With the private key: everything */
+function details(d) {
+  $('body').innerHTML =
+    '<div class="join-text">' + esc(biz) + ' has these details about you.</div>' +
+    '<div class="join-field"><label class="join-label" for="name">Your name</label><input class="join-input" id="name" maxlength="80" value="' + esc(d.name) + '"></div>' +
+    '<div class="join-field"><label class="join-label" for="month">Birthday month (optional)</label><select class="join-input" id="month" style="appearance:auto"><option value="">\u2014 none \u2014</option>' +
+      MONTHS.map(function(m) { var s = m.slice(0, 3); return '<option value="' + s + '"' + (s === d.birthday ? ' selected' : '') + '>' + m + '</option>'; }).join('') + '</select></div>' +
+    '<div class="join-text">WhatsApp number: <b>' + esc(d.phone) + '</b>' + (d.visits ? '<br>Visits: <b>' + esc(d.visits) + '</b>' : '') + (d.stopped ? '<br><b>You asked for no more messages.</b>' : '') + '<br>To change your number, remove your details and join again.</div>' +
+    '<button class="join-btn" id="save">Save changes</button>' +
+    (d.stopped ? '' : '<button class="join-btn quiet" id="stop">Stop messages</button>') +
+    '<button class="join-btn danger" id="remove">Remove me</button>';
+  $('save').onclick = async function() { if (await ask('save', { name: $('name').value, birthday: $('month').value })) finish('Saved.'); };
+  if ($('stop')) $('stop').onclick = stop;
+  $('remove').onclick = remove;
+}
+/* Without it: type the number. The answer is the same whether or not the number is on the list. */
+function byNumber() {
+  $('body').innerHTML =
+    '<div class="join-text">Type the WhatsApp number you gave to ' + esc(biz) + '.</div>' +
+    '<div class="join-field"><label class="join-label" for="phone">WhatsApp number</label><input class="join-input" type="tel" id="phone" maxlength="15" placeholder="10-digit mobile number"></div>' +
+    '<button class="join-btn quiet" id="stop">Stop messages</button><button class="join-btn danger" id="remove">Remove me</button>' +
+    '<div class="join-text" style="margin-top:18px">To see or correct your details, open this page on the phone you joined with, ask ' + esc(biz) + ', or write to ' + WRITE + '.</div>';
+  $('stop').onclick = stop;
+  $('remove').onclick = remove;
+}
+function phone() { return $('phone') ? { phone: $('phone').value } : {}; }
+async function stop() { if (await ask('stop', phone())) finish('Done. If this number is on the list, ' + biz + ' is told not to send you any more messages.'); }
+async function remove() {
+  if (!window.confirm('Remove your details?')) return;
+  var typed = !token;
+  if (!await ask('remove', phone())) return;
+  forget();
+  finish(typed ? 'Done. If you joined with this number, your details are erased. If ' + biz + ' added you itself, we have told it to delete you.' : 'Done. Your details are erased.');
+}
+
+(async function() {
+  try {
+    var r = await fetch(WORKER_URL + '/me/info?' + (f ? 'f=' + encodeURIComponent(f) : 'g=' + encodeURIComponent(g)));
+    if (!r.ok) { $('body').innerHTML = '<div class="join-text">This link does not work. Write to ' + WRITE + ' and we will help you.</div>'; return; }
+    biz = (await r.json()).businessName || biz;
+  } catch (e) { fail('Could not load. Please try again.'); return; }
+  $('title').textContent = 'Your details with ' + biz;
+  if (!token) { byNumber(); return; }
+  var d = await ask('see');
+  if (d) details(d);
+})();
+</script>
+</body>
+</html>

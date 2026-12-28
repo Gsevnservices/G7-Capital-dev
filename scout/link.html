@@ -12,6 +12,7 @@
 <link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23080808'/%3E%3Ctext y='.9em' font-size='70' font-family='serif' fill='%23E0922F'%3EG%3C/text%3E%3C/svg%3E">
 <script src="../assets/env.js?v=2"></script>
+<script src="../assets/customer-notice.js?v=1"></script>
 <style>
 /* --- Reset & variables --- */
 :root{
@@ -41,7 +42,7 @@ body{
 .page.visible{opacity:1}
 
 /* --- Business name --- */
-.biz-name{
+.biz-name{overflow-wrap:anywhere;
   font-family:var(--serif);font-weight:300;font-size:clamp(28px,6vw,42px);
   color:var(--white);line-height:1.15;margin-bottom:12px;letter-spacing:-.01em;
 }
@@ -72,6 +73,15 @@ body{
 }
 .field input::placeholder{color:var(--grey2);font-size:13px}
 .field input:focus{border-color:rgba(224,146,47,0.4)}
+
+.notice{text-align:left;border:1px solid rgba(250,250,248,0.1);padding:16px;margin:0;background:#080808}
+.notice h2{font-family:'Cormorant Garamond',serif;font-size:20px;font-weight:400;color:#FAFAF8;margin-bottom:10px;line-height:1.3;overflow-wrap:anywhere}
+.notice p{font-size:13px;line-height:1.65;color:#B5B2A8;margin-bottom:8px}
+.notice strong{color:#FAFAF8;font-weight:400}
+.notice a{color:#E0922F}
+.notice label{display:flex;gap:12px;align-items:flex-start;font-size:14px;line-height:1.6;color:#FAFAF8;padding:12px 0 4px;cursor:pointer;overflow-wrap:anywhere}
+.notice input[type=checkbox]{width:22px;height:22px;flex:0 0 auto;margin-top:1px;accent-color:#E0922F;cursor:pointer}
+.my-details-link{display:inline-block;color:#E0922F;font-size:14px;padding:14px 0}
 
 /* --- Honeypot (hidden from humans) --- */
 .hp-wrap{position:absolute;left:-9999px;height:0;overflow:hidden;opacity:0;pointer-events:none}
@@ -175,11 +185,15 @@ body{
       <input type="text" id="website" name="website" tabindex="-1" autocomplete="off">
     </div>
 
+    <!-- Notice and empty tick box, filled by JS -->
+    <div class="notice" id="notice"></div>
+
     <button type="button" class="btn-submit" id="submitBtn" onclick="handleSubmit()">
       Connect on WhatsApp
     </button>
 
     <div id="formMsg" class="msg"></div>
+    <a class="my-details-link" id="detailsLink" href="my-details.html">Leave or change my details</a>
   </div>
 
   <!-- Footer -->
@@ -236,6 +250,11 @@ async function fetchLinkInfo() {
 
     // Update page title
     document.title = (linkInfo.businessName || 'Connect') + ' — Scout';
+
+    // Notice, tick box and the "my details" link
+    var detailsUrl = 'my-details.html?g=' + encodeURIComponent(linkCode);
+    document.getElementById('detailsLink').href = detailsUrl;
+    drawCustomerNotice(document.getElementById('notice'), linkInfo.notice, detailsUrl);
 
     // Hide offer line if empty
     if (!linkInfo.offer) offerEl.style.display = 'none';
@@ -319,6 +338,12 @@ async function handleSubmit() {
     return;
   }
 
+  // Tick box
+  if (!document.getElementById('agree').checked) {
+    showMsg('Please tick the box to continue.', 'error');
+    return;
+  }
+
   // Rate limit
   if (isRateLimited()) {
     showMsg('Please wait a moment before trying again.', 'error');
@@ -337,6 +362,8 @@ async function handleSubmit() {
         code: linkCode,
         name: name,
         phone: phone,
+        consent: true,
+        consentVersion: 'link-v1',
         hp: hpInput.value
       })
     });
@@ -349,6 +376,8 @@ async function handleSubmit() {
       submitBtn.textContent = 'Connect on WhatsApp';
       return;
     }
+
+    keepDetailsToken(linkCode, data.detailsToken);
 
     // Mark submitted for rate limiting
     markSubmitted();

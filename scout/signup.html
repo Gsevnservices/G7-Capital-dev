@@ -78,6 +78,15 @@ nav .scout-menu-btn{min-height:44px;font-size:12px;letter-spacing:.1em;padding:0
 /* Honeypot — invisible to users, bots fill it in */
 .hp{position:absolute;left:-9999px;height:0;width:0;overflow:hidden;opacity:0;pointer-events:none}
 
+.notice{text-align:left;border:1px solid rgba(250,250,248,0.1);padding:16px;margin:20px 0;background:#080808}
+.notice h2{font-family:'Cormorant Garamond',serif;font-size:20px;font-weight:400;color:#FAFAF8;margin-bottom:10px;line-height:1.3;overflow-wrap:anywhere}
+.notice p{font-size:13px;line-height:1.65;color:#B5B2A8;margin-bottom:8px}
+.notice strong{color:#FAFAF8;font-weight:400}
+.notice a{color:#E0922F}
+.notice label{display:flex;gap:12px;align-items:flex-start;font-size:14px;line-height:1.6;color:#FAFAF8;padding:12px 0 4px;cursor:pointer;overflow-wrap:anywhere}
+.notice input[type=checkbox]{width:22px;height:22px;flex:0 0 auto;margin-top:1px;accent-color:#E0922F;cursor:pointer}
+.notice .err{font-size:13px;color:#C45A5A;margin-top:8px;display:none}
+
 /* Submit button */
 .submit-btn{display:block;width:100%;background:var(--amber);color:var(--black);font-family:'Tenor Sans',sans-serif;font-size:12px;letter-spacing:.18em;text-transform:uppercase;padding:16px;border:none;cursor:pointer;transition:all .3s;margin-top:24px}
 .submit-btn:hover{background:var(--amber-l);transform:translateY(-2px)}
@@ -167,6 +176,24 @@ nav .scout-menu-btn{min-height:44px;font-size:12px;letter-spacing:.1em;padding:0
       <div class="hp" aria-hidden="true">
         <label for="website">Website</label>
         <input type="text" id="website" name="website" tabindex="-1" autocomplete="off">
+      </div>
+
+      <!-- Notice + three empty boxes. These words are saved with the account (SIGNUP_NOTICE in the worker):
+           change them in both places and give the notice a new version. -->
+      <div class="notice" id="notice">
+        <h2>How Scout uses your data</h2>
+        <p>G7 Capital, Bengaluru, runs Scout.</p>
+        <p><strong>What we collect:</strong> your name, business name, email, phone and password (stored scrambled); what you tell us about your business; your customer list and messages if you add them; payment records; and basic security logs such as your IP address.</p>
+        <p><strong>Why:</strong> to create your account, find possible customers near you, write messages and reports, send the emails you choose, take payment, and keep Scout secure.</p>
+        <p><strong>Who helps us:</strong> Cloudflare (storage and website hosting), Anthropic (AI writing), Google (business search), Razorpay (payments) and Resend (email). Some of them handle data outside India, including in the USA.</p>
+        <p><strong>How long:</strong> while your account is open. After you close it we lock your data and erase it after one year, except records the law makes us keep longer, such as invoices.</p>
+        <p><strong>Your rights:</strong> you can see, correct, download or erase your data, name someone to act for you, and withdraw consent at any time in <a href="settings.html#my-data">Settings &gt; My data</a> or by emailing <a href="mailto:gsevnservices@gmail.com">gsevnservices@gmail.com</a>. If you withdraw, we may not be able to run your account.</p>
+        <p><strong>Complaints:</strong> write to G7 Admin at <a href="mailto:gsevnservices@gmail.com">gsevnservices@gmail.com</a>. If you are not satisfied, you can complain to the <a href="https://www.meity.gov.in/data-protection-framework" target="_blank" rel="noopener">Data Protection Board of India</a>.</p>
+        <p>To read this notice in another Indian language, write to <a href="mailto:gsevnservices@gmail.com">gsevnservices@gmail.com</a>.</p>
+        <label><input type="checkbox" id="agreeNotice"><span>I have read this notice and agree to G7 Capital using my data to provide Scout.</span></label>
+        <label><input type="checkbox" id="agreeTerms"><span>I agree to the <a href="terms.html" target="_blank">Terms</a>.</span></label>
+        <label><input type="checkbox" id="agreeAge"><span>I am 18 or older and allowed to act for this business.</span></label>
+        <div class="err" id="errAgree"></div>
       </div>
 
       <div class="status-msg" id="statusMsg"></div>
@@ -264,7 +291,7 @@ async function handleSignup(e) {
   e.preventDefault();
 
   /* Clear previous errors */
-  ['errBiz','errName','errEmail','errPhone','errPwd','errPwd2'].forEach(clearErr);
+  ['errBiz','errName','errEmail','errPhone','errPwd','errPwd2','errAgree'].forEach(clearErr);
   document.getElementById('statusMsg').style.display = 'none';
 
   /* Read fields */
@@ -284,6 +311,12 @@ async function handleSignup(e) {
   if (!/^[6-9]\d{9}$/.test(phone)) { showErr('errPhone', 'Enter a valid 10-digit Indian mobile number'); ok = false; }
   if (pwd.length < 10) { showErr('errPwd', 'Password must be at least 10 characters'); ok = false; }
   if (pwd !== pwd2) { showErr('errPwd2', 'Passwords do not match'); ok = false; }
+  /* All three boxes must be ticked by hand */
+  var consent = {
+    notice: document.getElementById('agreeNotice').checked, terms: document.getElementById('agreeTerms').checked,
+    age: document.getElementById('agreeAge').checked, version: 'signup-v1'
+  };
+  if (!consent.notice || !consent.terms || !consent.age) { showErr('errAgree', 'Please tick all three boxes to continue.'); ok = false; }
   if (!ok) return;
 
   /* Disable button */
@@ -300,7 +333,7 @@ async function handleSignup(e) {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           businessName: biz, name: name, email: email,
-          phone: phone, password: pwd, website: honey
+          phone: phone, password: pwd, website: honey, consent: consent
         })
       });
       var df = await rf.json();
@@ -350,6 +383,7 @@ async function handleSignup(e) {
         phone: phone,
         password: pwd,
         plan: _plan,
+        consent: consent,
         website: honey  /* honeypot */
       })
     });

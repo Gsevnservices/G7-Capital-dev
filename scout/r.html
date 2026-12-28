@@ -21,7 +21,7 @@ body::before{content:'';position:fixed;inset:0;background-image:url("data:image/
   background:#0F0F0F;border:1px solid rgba(224,146,47,0.18);border-radius:12px;
   padding:40px 32px;max-width:400px;width:100%;position:relative;z-index:1
 }
-.join-biz{
+.join-biz{overflow-wrap:anywhere;
   font-family:'Cormorant Garamond',serif;font-size:24px;font-weight:300;
   text-align:center;margin-bottom:6px;color:#FAFAF8
 }
@@ -42,14 +42,6 @@ body::before{content:'';position:fixed;inset:0;background-image:url("data:image/
 .join-input::placeholder{color:#5A5855}
 .join-optional{font-size:9px;color:#5A5855;margin-left:4px}
 
-.join-consent{
-  display:flex;align-items:flex-start;gap:10px;margin:20px 0 24px;
-  font-size:12px;color:#8A8880;line-height:1.6;cursor:pointer
-}
-.join-consent input[type="checkbox"]{
-  margin-top:3px;accent-color:#E0922F;min-width:18px;min-height:18px;cursor:pointer
-}
-
 .join-btn{
   width:100%;padding:14px;background:#E0922F;border:none;border-radius:6px;
   color:#080808;font-size:12px;letter-spacing:.12em;text-transform:uppercase;
@@ -67,6 +59,15 @@ body::before{content:'';position:fixed;inset:0;background-image:url("data:image/
 
 .join-error{color:#C45A5A;font-size:12px;margin-top:8px;display:none}
 .join-phone-hint{font-size:10px;color:#5A5855;margin-top:4px}
+
+.notice{text-align:left;border:1px solid rgba(250,250,248,0.1);padding:16px;margin:20px 0;background:#080808}
+.notice h2{font-family:'Cormorant Garamond',serif;font-size:20px;font-weight:400;color:#FAFAF8;margin-bottom:10px;line-height:1.3;overflow-wrap:anywhere}
+.notice p{font-size:13px;line-height:1.65;color:#B5B2A8;margin-bottom:8px}
+.notice strong{color:#FAFAF8;font-weight:400}
+.notice a{color:#E0922F}
+.notice label{display:flex;gap:12px;align-items:flex-start;font-size:14px;line-height:1.6;color:#FAFAF8;padding:12px 0 4px;cursor:pointer;overflow-wrap:anywhere}
+.notice input[type=checkbox]{width:22px;height:22px;flex:0 0 auto;margin-top:1px;accent-color:#E0922F;cursor:pointer}
+.my-details-link{display:inline-block;color:#E0922F;font-size:14px;padding:14px 0}
 
 /* Honeypot — hidden from users */
 .join-hp{position:absolute;left:-9999px;opacity:0;height:0;overflow:hidden}
@@ -109,10 +110,8 @@ body::before{content:'';position:fixed;inset:0;background-image:url("data:image/
       <input type="text" id="jWebsite" name="website" tabindex="-1" autocomplete="off">
     </div>
 
-    <label class="join-consent">
-      <input type="checkbox" id="jConsent">
-      <span id="consentLabel">I agree to receive offers on WhatsApp.</span>
-    </label>
+    <!-- Notice and empty tick box, filled by JS -->
+    <div class="notice" id="notice"></div>
 
     <button class="join-btn" id="joinBtn" onclick="submitJoin()" disabled>Join</button>
     <div class="join-error" id="joinError"></div>
@@ -120,10 +119,12 @@ body::before{content:'';position:fixed;inset:0;background-image:url("data:image/
 
   <div id="joinSuccess" class="join-success" style="display:none">
     <div class="join-success-icon">&#10003;</div>
-    <div class="join-success-text" id="successText">You're in! We'll send you offers on WhatsApp.</div>
+    <div class="join-success-text" id="successText">You're in!</div>
+    <a class="my-details-link" id="detailsLink" href="my-details.html">Leave or change my details</a>
   </div>
 </div>
 
+<script src="../assets/customer-notice.js?v=1"></script>
 <script>
 var WORKER_URL = (function() {
   var h = location.hostname;
@@ -154,14 +155,16 @@ window.addEventListener('DOMContentLoaded', async function() {
     var d = await r.json();
     document.getElementById('bizName').textContent = d.businessName || 'Welcome';
     document.getElementById('offerText').textContent = d.offerText || '';
-    document.getElementById('consentLabel').textContent = 'I agree to receive offers from ' + (d.businessName || 'this business') + ' on WhatsApp.';
+    var detailsUrl = 'my-details.html?f=' + encodeURIComponent(code);
+    document.getElementById('detailsLink').href = detailsUrl;
+    drawCustomerNotice(document.getElementById('notice'), d.notice, detailsUrl);
   } catch (e) {
     document.getElementById('joinForm').innerHTML = '<div style="text-align:center;color:#C45A5A;font-size:13px">Could not load. Please try again.</div>';
     return;
   }
 
   /* Enable join button when consent is checked */
-  document.getElementById('jConsent').addEventListener('change', function() {
+  document.getElementById('agree').addEventListener('change', function() {
     document.getElementById('joinBtn').disabled = !this.checked;
   });
 });
@@ -181,13 +184,13 @@ async function submitJoin() {
   var name = document.getElementById('jName').value.trim();
   var phoneRaw = document.getElementById('jPhone').value.trim();
   var birthday = document.getElementById('jBirthday').value;
-  var consent = document.getElementById('jConsent').checked;
+  var consent = document.getElementById('agree').checked;
   var honeypot = document.getElementById('jWebsite').value;
 
   if (!name) { errEl.textContent = 'Please enter your name.'; errEl.style.display = 'block'; return; }
   var phone = validateIndianMobile(phoneRaw);
   if (!phone) { errEl.textContent = 'Please enter a valid 10-digit Indian mobile number.'; errEl.style.display = 'block'; return; }
-  if (!consent) { errEl.textContent = 'Please agree to receive offers.'; errEl.style.display = 'block'; return; }
+  if (!consent) { errEl.textContent = 'Please tick the box to continue.'; errEl.style.display = 'block'; return; }
 
   var btn = document.getElementById('joinBtn');
   btn.disabled = true;
@@ -203,6 +206,7 @@ async function submitJoin() {
         phone: phone,
         birthday: birthday,
         consent: true,
+        consentVersion: 'join-v1',
         hp: honeypot
       })
     });
@@ -216,6 +220,7 @@ async function submitJoin() {
     }
 
     /* Show success */
+    keepDetailsToken(code, d.detailsToken);
     document.getElementById('joinForm').style.display = 'none';
     document.getElementById('joinSuccess').style.display = 'block';
     if (d.returning) {
