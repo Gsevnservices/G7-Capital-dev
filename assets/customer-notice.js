@@ -32,8 +32,3 @@ function drawCustomerNotice(el, n, detailsUrl) {
   el.appendChild(label);
   return box;
 }
-
-/* The private link to this person's own details is kept on their phone only */
-function keepDetailsToken(code, token) {
-  if (token) try { localStorage.setItem('scout_me_' + code, token); } catch (e) {}
-}

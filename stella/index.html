@@ -1,0 +1,923 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev https://formspree.io; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<script src="../assets/page-guard.js?v=1"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Stella — Your AI Marketing Employee · G7 Capital</title>
+<meta name="description" content="Send Stella photos of your products. She turns them into reels, posts and WhatsApp Status, ready to post, with captions written for your customers.">
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
+<!-- Favicon: same "G" mark as the rest of the site, in Stella's rose -->
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23080808'/%3E%3Ctext y='.9em' font-size='70' font-family='serif' fill='%23D98BAA'%3EG%3C/text%3E%3C/svg%3E">
+<style>
+/* ============================================================
+   DESIGN TOKENS — same system as Scout's landing page,
+   with Stella's rose (from the main page planet tint)
+   ============================================================ */
+:root{
+  --black:#080808;--black2:#0F0F0F;--black3:#161616;
+  --rose:#B0567E;--rose-d:#8A3F60;--rose-l:#D98BAA;--gold:#C9A84C;
+  --white:#FAFAF8;--grey1:#8A8880;--grey2:#5A5855;
+  --border:rgba(176,86,126,0.22);--border2:rgba(250,250,248,0.08);--border3:rgba(250,250,248,0.04);
+  --serif:'Cormorant Garamond',Georgia,serif;--sans:'Tenor Sans',sans-serif;
+  --card:#0c0a0b;--card-h:#110e10;
+}
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{
+  font-family:var(--sans);color:var(--white);overflow-x:hidden;
+  background:
+    radial-gradient(ellipse 74% 58% at 58% 34%, rgba(176,86,126,0.16) 0%, rgba(110,50,80,0.06) 30%, rgba(8,8,8,0) 64%),
+    #080808;
+  background-attachment:fixed;
+}
+::selection{background:rgba(176,86,126,.32);color:var(--white)}
+/* film grain — brand signature */
+body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:900;opacity:.24;
+  background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E")}
+
+/* ============ NAV ============ */
+.topbar{position:fixed;top:0;left:0;right:0;z-index:600;display:flex;align-items:center;justify-content:space-between;
+  padding:24px 44px;transition:background .5s,backdrop-filter .5s,border-color .5s;border-bottom:1px solid transparent}
+.topbar.scrolled{background:rgba(8,8,8,.72);backdrop-filter:blur(14px);border-bottom-color:var(--border3)}
+.brand{display:flex;align-items:baseline;gap:18px}
+.wordmark{font-family:var(--serif);font-size:19px;font-weight:300;letter-spacing:.28em;text-transform:uppercase;text-decoration:none;color:var(--white);white-space:nowrap}
+.wordmark b{font-weight:400;color:var(--gold)}
+.brand-sep{width:1px;height:15px;background:var(--border);align-self:center}
+.brand-tag{font-size:9px;letter-spacing:.34em;text-transform:uppercase;color:var(--rose-l)}
+.nav-right{display:flex;align-items:center;gap:24px}
+.nav-link{font-size:10px;letter-spacing:.16em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .3s;padding:8px 4px}
+.nav-link:hover{color:var(--rose-l)}
+.btn-rose{font-family:var(--sans);font-size:10px;letter-spacing:.24em;text-transform:uppercase;color:var(--black);background:var(--rose);
+  padding:14px 30px;text-decoration:none;border:none;cursor:pointer;transition:all .35s;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;min-height:44px;line-height:1}
+.btn-rose:hover{background:var(--rose-l);transform:translateY(-2px);box-shadow:0 14px 44px rgba(176,86,126,.32)}
+.btn-ghost{font-family:var(--sans);font-size:10px;letter-spacing:.24em;text-transform:uppercase;color:var(--rose-l);background:transparent;
+  border:1px solid rgba(176,86,126,.4);padding:14px 30px;text-decoration:none;cursor:pointer;transition:all .35s;display:inline-flex;align-items:center;justify-content:center;white-space:nowrap;min-height:44px;line-height:1}
+.btn-ghost:hover{border-color:var(--rose-l);background:rgba(176,86,126,.08)}
+.nav-cta{padding:12px 26px;min-height:44px}
+
+/* ============ HERO ============ */
+.hero{position:relative;min-height:100vh;display:flex;align-items:center;overflow:hidden}
+#studio{position:absolute;inset:0;width:100%;height:100%;z-index:1}
+.hero-inner{position:relative;z-index:3;width:100%;max-width:1340px;margin:0 auto;padding:120px 64px 80px;pointer-events:none}
+.hero-copy{max-width:520px;pointer-events:auto}
+.eyebrow{display:inline-flex;align-items:center;gap:14px;font-size:10px;letter-spacing:.34em;text-transform:uppercase;color:var(--rose-l);margin-bottom:30px;opacity:0;animation:rise 1s ease .2s both}
+.eyebrow::before{content:'';width:34px;height:1px;background:var(--rose-l)}
+.hero h1{font-family:var(--serif);font-weight:300;line-height:1.02;letter-spacing:-.01em;color:var(--white);margin-bottom:26px;opacity:0;animation:rise 1s ease .35s both}
+.hero h1 .nm{display:block;font-size:clamp(56px,8vw,104px);line-height:.95}
+.hero h1 .rl{display:block;font-style:italic;color:var(--rose-l);font-size:clamp(26px,3.3vw,42px);margin-top:10px;line-height:1.1}
+.hero p{font-size:16px;line-height:1.95;color:var(--grey1);max-width:490px;margin-bottom:38px;opacity:0;animation:rise 1s ease .5s both}
+.hero-actions{display:flex;gap:18px;align-items:center;flex-wrap:wrap;opacity:0;animation:rise 1s ease .65s both}
+.hero-sub{font-family:var(--serif);font-style:italic;font-size:15px;color:var(--grey2);margin-top:14px;opacity:0;animation:rise 1s ease .8s both}
+.status-pill{display:inline-flex;align-items:center;gap:9px;font-size:9px;letter-spacing:.22em;text-transform:uppercase;color:var(--rose-l);
+  border:1px solid var(--border);padding:8px 14px;border-radius:999px}
+.status-pill::before{content:'';width:6px;height:6px;border-radius:50%;background:var(--rose-l);box-shadow:0 0 10px var(--rose-l)}
+@keyframes rise{from{opacity:0;transform:translateY(22px)}to{opacity:1;transform:translateY(0)}}
+.scrollcue{position:absolute;bottom:30px;left:50%;transform:translateX(-50%);display:flex;flex-direction:column;align-items:center;gap:9px;z-index:3;opacity:0;animation:rise 1s ease 1.2s both}
+.scrollcue .ln{width:1px;height:42px;background:linear-gradient(var(--rose-l),transparent);animation:cue 2.6s ease infinite}
+@keyframes cue{0%{transform:scaleY(0);transform-origin:top;opacity:0}50%{transform:scaleY(1);opacity:1}100%{transform:scaleY(0);transform-origin:bottom;opacity:0}}
+.scrollcue span{font-size:9px;letter-spacing:.26em;text-transform:uppercase;color:var(--grey2)}
+
+/* ============ SECTIONS ============ */
+.section{max-width:1180px;margin:0 auto;padding:128px 64px;border-top:1px solid var(--border3)}
+.sec-label{font-size:10px;letter-spacing:.3em;text-transform:uppercase;color:var(--rose-l);margin-bottom:26px}
+.sec-h{font-family:var(--serif);font-weight:300;line-height:1.12;letter-spacing:-.01em;color:var(--white)}
+.sec-h .it{font-style:italic;color:var(--rose-l)}
+.sec-body{font-size:16px;line-height:2;color:var(--grey1);max-width:660px}
+.sec-body strong{color:var(--white);font-weight:400}
+.sec-body + .sec-body{margin-top:26px}
+.reveal{opacity:0;transform:translateY(26px);transition:opacity .9s ease,transform .9s ease}
+.reveal.in{opacity:1;transform:none}
+
+/* pain cards (3 / 4 across) */
+.pains{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border3);border:1px solid var(--border3);margin-top:64px}
+.pains.four{grid-template-columns:repeat(4,1fr)}
+.pain{background:var(--card);padding:40px 32px;position:relative}
+.pain::before{content:'';position:absolute;left:0;top:0;bottom:0;width:2px;background:var(--rose);transform:scaleY(0);transform-origin:top;transition:transform .6s ease}
+.pain:hover::before{transform:scaleY(1)}
+.pain-t{font-family:var(--serif);font-weight:300;font-size:30px;color:var(--rose-l);margin-bottom:16px;line-height:1.05}
+.pain-d{font-size:14px;line-height:1.8;color:var(--grey1)}
+
+/* how Stella works (5 stages) */
+.flow{display:grid;grid-template-columns:1fr auto 1fr auto 1fr auto 1fr auto 1fr;align-items:stretch;gap:6px;margin-top:72px}
+.fnode{background:var(--card);border:1px solid var(--border3);padding:30px 18px;text-align:center;display:flex;flex-direction:column;align-items:center}
+.fnode .fn-no{font-size:9px;letter-spacing:.24em;color:var(--grey2);margin-bottom:14px}
+.fnode .fn-k{font-family:var(--serif);font-size:26px;font-weight:400;color:var(--rose-l);margin-bottom:12px;line-height:1}
+.fnode .fn-d{font-size:12.5px;line-height:1.7;color:var(--grey1)}
+.farrow{display:flex;align-items:center;justify-content:center;color:var(--rose-l);font-size:15px;opacity:.65}
+
+/* what Stella makes — numbered grid */
+.get-sub{font-size:16px;line-height:1.9;color:var(--grey1);max-width:640px;margin-top:24px}
+.get-group{display:flex;align-items:center;gap:14px;font-size:10px;letter-spacing:.28em;text-transform:uppercase;color:var(--rose-l);margin:60px 0 18px}
+.get-group::before{content:'';width:28px;height:1px;background:var(--rose-l)}
+.get-group.first{margin-top:56px}
+.gets{display:grid;grid-template-columns:repeat(3,1fr);gap:1px;background:var(--border3);border:1px solid var(--border3)}
+.get{background:var(--card);padding:36px 32px;min-height:200px;display:flex;flex-direction:column;transition:background .4s;position:relative}
+.get::before{content:'';position:absolute;left:0;top:0;height:2px;width:100%;background:var(--rose);transform:scaleX(0);transform-origin:left;transition:transform .5s ease}
+.get:hover::before{transform:scaleX(1)}
+.get:hover{background:var(--card-h)}
+.get-n{font-family:var(--serif);font-size:15px;color:var(--rose-l);letter-spacing:.08em;margin-bottom:22px}
+.get-t{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--white);margin-bottom:16px;line-height:1.5}
+.get-d{font-size:13px;line-height:1.85;color:var(--grey1);margin-top:auto}
+.get-ref{font-size:10px;letter-spacing:.12em;color:var(--grey2);margin-top:14px}
+
+/* "work with Stella" — three HTML frames that look like WhatsApp chats */
+.frames{display:grid;grid-template-columns:repeat(3,1fr);gap:24px;margin-top:64px}
+.frame{background:var(--card);border:1px solid var(--border3);display:flex;flex-direction:column}
+.frame-body{padding:22px 20px;display:flex;flex-direction:column;gap:12px;flex:1}
+.frame-cap{padding:18px 20px;font-size:10px;letter-spacing:.22em;text-transform:uppercase;color:var(--rose-l);border-top:1px solid var(--border3)}
+.who{display:flex;align-items:center;gap:10px;margin-bottom:4px}
+.who-av{width:28px;height:28px;border-radius:50%;background:rgba(176,86,126,.16);border:1px solid var(--border);display:flex;align-items:center;justify-content:center;
+  font-family:var(--serif);font-size:15px;color:var(--rose-l)}
+.who-n{font-size:12px;color:var(--white);letter-spacing:.04em}
+.who-r{font-size:10px;color:var(--grey2);letter-spacing:.06em}
+.msg{font-size:12.5px;line-height:1.75;color:#cfcdc6;background:rgba(250,250,248,.03);border:1px solid var(--border3);padding:12px 14px}
+.msg.me{background:rgba(176,86,126,.10);border-color:var(--border);align-self:flex-end;max-width:86%;color:var(--white)}
+.msg b{color:var(--white);font-weight:400}
+.chip{display:inline-block;font-size:9px;letter-spacing:.16em;text-transform:uppercase;padding:5px 9px;border:1px solid var(--border);color:var(--rose-l);margin-right:6px}
+.chip.warn{border-color:rgba(201,168,76,.35);color:var(--gold)}
+.row-kv{display:flex;justify-content:space-between;gap:12px;font-size:12px;color:var(--grey1);padding:9px 0;border-top:1px solid var(--border3)}
+.row-kv span:last-child{color:var(--white)}
+.row-kv .warn{color:var(--gold)}
+.row-kv .ok{color:var(--rose-l)}
+.file{font-size:11px;color:var(--grey1);letter-spacing:.04em;display:flex;gap:8px;align-items:center}
+.file::before{content:'';width:10px;height:12px;border:1px solid var(--grey2)}
+
+/* tag cloud (unused on this page, kept for parity with Aria) */
+.tags{display:flex;flex-wrap:wrap;gap:12px;margin-top:60px;max-width:940px}
+.tag{font-size:12px;letter-spacing:.06em;color:var(--grey1);border:1px solid var(--border);padding:10px 18px;border-radius:999px;transition:all .35s;cursor:default}
+.tag:hover{color:var(--rose-l);border-color:var(--rose-l);background:rgba(176,86,126,.06)}
+.tag-note{margin-top:42px;font-family:var(--serif);font-style:italic;font-size:19px;color:var(--rose-l);max-width:700px;line-height:1.5}
+
+/* four-step "product stays as it is" row */
+.books{display:grid;grid-template-columns:repeat(4,1fr);gap:1px;background:var(--border3);border:1px solid var(--border3);margin-top:56px}
+.book{background:var(--card);padding:30px 26px;text-align:center}
+.book-n{font-family:var(--serif);font-size:24px;font-weight:300;color:var(--white);margin-bottom:8px}
+.book-d{font-size:11px;letter-spacing:.12em;text-transform:uppercase;color:var(--grey2)}
+.promise{display:flex;flex-wrap:wrap;gap:28px;margin-top:36px}
+.promise span{display:flex;align-items:center;gap:10px;font-size:12.5px;color:var(--grey1)}
+.promise span::before{content:'';width:16px;height:16px;border-radius:50%;background:rgba(176,86,126,.14);
+  background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Cpath d='M4 8.5l2.5 2.5L12 5.5' fill='none' stroke='%23D98BAA' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");background-repeat:no-repeat;background-position:center}
+
+/* early access form */
+.access-wrap{display:flex;justify-content:center;margin-top:64px}
+.access{width:100%;max-width:540px;background:var(--card);border:1px solid var(--border);padding:46px 44px 40px;position:relative}
+.access::after{content:'';position:absolute;inset:0;border:1px solid transparent;background:linear-gradient(180deg,rgba(176,86,126,.55),transparent 60%) border-box;-webkit-mask:linear-gradient(#000 0 0) padding-box,linear-gradient(#000 0 0);-webkit-mask-composite:xor;mask-composite:exclude;pointer-events:none}
+.access-label{font-size:10px;letter-spacing:.3em;text-transform:uppercase;color:var(--rose-l);margin-bottom:28px;text-align:center}
+.field{display:flex;flex-direction:column;border-bottom:1px solid var(--border2);transition:border-color .3s;margin-bottom:22px}
+.field:focus-within{border-bottom-color:rgba(176,86,126,.6)}
+.field label{font-size:9px;letter-spacing:.2em;text-transform:uppercase;color:var(--grey2);padding:0 0 4px}
+.field input,.field select{background:transparent;border:none;outline:none;font-family:var(--serif);font-size:18px;font-weight:300;color:var(--white);padding:4px 0 12px;width:100%;min-height:40px}
+.field select{cursor:pointer;-webkit-appearance:none;appearance:none}
+.field select option{background:#0c0c0c;color:var(--white)}
+.field select:invalid{color:rgba(250,250,248,.32)}
+.field input::placeholder{color:rgba(250,250,248,.22)}
+.access .btn-rose{width:100%;text-align:center;padding:17px 20px;font-size:11px;margin-top:8px}
+.form-msg{font-family:var(--serif);font-style:italic;font-size:18px;color:var(--rose-l);text-align:center;padding:10px 0;line-height:1.5}
+.form-err{font-size:12px;color:#e08a7a;margin-top:12px;text-align:center;line-height:1.6;display:none}
+.form-err a{color:var(--rose-l)}
+.access-note{font-size:11px;color:var(--grey2);text-align:center;margin-top:18px;line-height:1.7}
+
+/* FAQ */
+.faq-list{max-width:740px;margin-top:48px}
+.faq-item{border-bottom:1px solid var(--border3)}
+.faq-q{width:100%;background:none;border:none;color:var(--white);font-family:var(--sans);font-size:14px;letter-spacing:.02em;
+  padding:22px 0;text-align:left;cursor:pointer;display:flex;justify-content:space-between;align-items:center;gap:16px;min-height:44px;line-height:1.5}
+.faq-q::after{content:'+';font-size:18px;color:var(--rose-l);transition:transform .3s;flex-shrink:0}
+.faq-item.open .faq-q::after{transform:rotate(45deg)}
+.faq-a{max-height:0;overflow:hidden;transition:max-height .4s ease,padding .4s ease}
+.faq-item.open .faq-a{max-height:240px;padding:0 0 20px 0}
+.faq-a p{font-size:13px;line-height:1.85;color:var(--grey1)}
+
+/* final CTA */
+.cta{position:relative;text-align:center;padding:150px 32px;overflow:hidden;border-top:1px solid var(--border3)}
+.cta::before{content:'';position:absolute;left:50%;top:48%;width:780px;height:780px;max-width:120vw;max-height:120vw;transform:translate(-50%,-50%);
+  background:radial-gradient(circle, rgba(176,86,126,.18) 0%, rgba(176,86,126,.06) 32%, rgba(8,8,8,0) 64%);pointer-events:none;z-index:0}
+.cta-inner{position:relative;z-index:2;max-width:760px;margin:0 auto;display:flex;flex-direction:column;align-items:center}
+.cta h2{font-family:var(--serif);font-weight:300;font-size:clamp(38px,5.4vw,56px);line-height:1.08;letter-spacing:-.01em;margin-bottom:18px}
+.cta h2 .it{font-style:italic;color:var(--rose-l)}
+.cta .lead{font-size:16px;line-height:1.9;color:var(--grey1);max-width:460px;margin-bottom:42px}
+.cta .btn-rose{font-size:11px;padding:18px 48px}
+
+/* footer */
+footer{border-top:1px solid var(--border3);padding:44px 64px;max-width:1340px;margin:0 auto;display:flex;align-items:center;justify-content:space-between;gap:24px;flex-wrap:wrap}
+.foot-l{font-size:11px;letter-spacing:.16em;text-transform:uppercase;color:var(--grey2)}
+.foot-l b{color:var(--rose-l);font-weight:400}
+.foot-c{font-size:11px;letter-spacing:.1em;color:var(--grey2)}
+.foot-r{display:flex;gap:24px;flex-wrap:wrap}
+.foot-r a{font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .35s}
+.foot-r a:hover{color:var(--rose-l)}
+
+/* ============ RESPONSIVE ============ */
+@media(max-width:980px){
+  .topbar{padding:20px 28px}
+  .brand{gap:12px}
+  .nav-link{display:none}
+  .hero-inner{padding:128px 32px 400px;text-align:center;display:flex;justify-content:center}
+  .hero-copy{max-width:600px}
+  .eyebrow{justify-content:center}
+  .hero p{margin-left:auto;margin-right:auto}
+  .hero-actions{justify-content:center}
+  .section{padding:96px 32px}
+  .scrollcue{display:none}
+  .pains,.pains.four,.gets{grid-template-columns:1fr}
+  .flow{grid-template-columns:1fr;gap:6px}
+  .farrow{transform:rotate(90deg);padding:2px 0}
+  .frames{grid-template-columns:1fr;max-width:440px;margin-left:auto;margin-right:auto}
+  .books{grid-template-columns:repeat(2,1fr)}
+}
+@media(max-width:560px){
+  .topbar{padding:16px 20px}
+  .brand-sep,.brand-tag{display:none}
+  .nav-cta{padding:11px 18px;font-size:9px;letter-spacing:.16em}
+  .section{padding:78px 22px}
+  .access{padding:38px 24px 32px}
+  footer{padding:38px 22px;flex-direction:column;text-align:center}
+  .foot-r{justify-content:center}
+  .cta{padding:110px 22px}
+}
+@media(max-width:375px){
+  .hero-inner{padding:110px 18px 360px}
+  .section{padding:64px 16px}
+  .access{padding:32px 18px 28px}
+  .books{grid-template-columns:1fr}
+}
+@media(prefers-reduced-motion:reduce){
+  html{scroll-behavior:auto}
+  .eyebrow,.hero h1,.hero p,.hero-actions,.hero-sub,.scrollcue{animation:none;opacity:1;transform:none}
+  .scrollcue .ln{animation:none}
+  .reveal{opacity:1;transform:none}
+}
+</style>
+</head>
+<body>
+
+<!-- ============================================================
+     NAV — G7 wordmark returns to the main site; Stella tag on the right
+     ============================================================ -->
+<div class="topbar" id="topbar">
+  <div class="brand">
+    <a href="../index.html" class="wordmark"><b>G7</b> Capital</a>
+    <span class="brand-sep"></span>
+    <span class="brand-tag">Stella</span>
+  </div>
+  <div class="nav-right">
+    <a href="#how" class="nav-link">How it works</a>
+    <a href="../index.html#employees" class="nav-link">All employees</a>
+    <a href="#access" class="btn-rose nav-cta">Get early access</a>
+  </div>
+</div>
+
+<!-- ============================================================
+     HERO — copy on the left, "content studio" canvas animation behind
+     ============================================================ -->
+<section class="hero" id="top">
+  <canvas id="studio" aria-hidden="true"></canvas>
+  <div class="hero-inner">
+    <div class="hero-copy">
+      <div class="eyebrow">G7 Capital · AI Employees</div>
+      <h1>
+        <span class="nm">Stella</span>
+        <span class="rl">Your AI Marketing Employee</span>
+      </h1>
+      <p>Send Stella photos of your products. She turns them into reels, posts and WhatsApp Status, ready to post, with captions written for your customers.</p>
+      <div class="hero-actions">
+        <a href="#access" class="btn-rose">Get early access</a>
+        <span class="status-pill">Early access</span>
+      </div>
+      <div class="hero-sub">Post every day. No designer needed.</div>
+    </div>
+  </div>
+  <div class="scrollcue"><div class="ln"></div><span>Scroll</span></div>
+</section>
+
+<!-- ============================================================
+     01 — THE PROBLEM
+     ============================================================ -->
+<section class="section" id="problem">
+  <div class="reveal">
+    <div class="sec-label">01 · The Problem</div>
+    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px);margin-bottom:46px">Your shop should post every day.<br><span class="it">You're busy running it.</span></h2>
+    <p class="sec-body">Your customers scroll Instagram and WhatsApp every day. But shooting, editing and writing captions takes hours, so most shops post for a week and then stop. <strong>When you stop posting, your customers stop seeing you.</strong></p>
+  </div>
+  <div class="pains reveal">
+    <div class="pain"><div class="pain-t">No time</div><div class="pain-d">The counter, the stock and the staff come first. Content always waits for tomorrow.</div></div>
+    <div class="pain"><div class="pain-t">No designer</div><div class="pain-d">Agencies and freelancers cost more than most shops can spend every month.</div></div>
+    <div class="pain"><div class="pain-t">Plain photos</div><div class="pain-d">A phone photo on a crowded shelf doesn't stop anyone's scroll.</div></div>
+  </div>
+</section>
+
+<!-- ============================================================
+     02 — MEET STELLA (5-stage flow)
+     ============================================================ -->
+<section class="section" id="how">
+  <div class="reveal">
+    <div class="sec-label">02 · Meet Stella</div>
+    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px);margin-bottom:46px">Your own marketing team.<br><span class="it">On WhatsApp.</span></h2>
+    <p class="sec-body">Stella learns your shop, your products and your customers. You send photos when new stock arrives. She plans what to post, makes it, and sends it back ready to go.</p>
+  </div>
+  <div class="flow reveal">
+    <div class="fnode"><div class="fn-no">STEP 01</div><div class="fn-k">Learn</div><div class="fn-d">Your shop, prices, language and customers.</div></div>
+    <div class="farrow">→</div>
+    <div class="fnode"><div class="fn-no">STEP 02</div><div class="fn-k">Plan</div><div class="fn-d">What to post: new arrivals, offers, festivals.</div></div>
+    <div class="farrow">→</div>
+    <div class="fnode"><div class="fn-no">STEP 03</div><div class="fn-k">Create</div><div class="fn-d">Reels, posts and Status from your photos.</div></div>
+    <div class="farrow">→</div>
+    <div class="fnode"><div class="fn-no">STEP 04</div><div class="fn-k">Check</div><div class="fn-d">Every piece checked against your real product.</div></div>
+    <div class="farrow">→</div>
+    <div class="fnode"><div class="fn-no">STEP 05</div><div class="fn-k">Deliver</div><div class="fn-d">Ready to post, on your WhatsApp.</div></div>
+  </div>
+</section>
+
+<!-- ============================================================
+     03 — WHAT STELLA MAKES
+     ============================================================ -->
+<section class="section" id="makes">
+  <div class="reveal">
+    <div class="sec-label">03 · What Stella Makes</div>
+    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">Everything your shop needs to post.<br><span class="it">Every day.</span></h2>
+    <p class="get-sub">From one set of product photos, Stella makes a full day's content, in the format each platform wants.</p>
+  </div>
+
+  <div class="get-group first reveal">Create</div>
+  <div class="gets reveal">
+    <div class="get"><div class="get-n">01</div><div class="get-t">Product Reels</div><div class="get-d">Your product with motion, text and music. Short enough to watch twice.</div><div class="get-ref">Instagram · Facebook · 9:16</div></div>
+    <div class="get"><div class="get-n">02</div><div class="get-t">Posts &amp; Carousels</div><div class="get-d">Clean, styled product posts with price and offer. Carousels for new collections.</div><div class="get-ref">Instagram · Facebook · 1:1 · 4:5</div></div>
+    <div class="get"><div class="get-n">03</div><div class="get-t">WhatsApp Status</div><div class="get-d">Vertical versions made for Status, where your regular customers already are.</div><div class="get-ref">WhatsApp · 9:16</div></div>
+  </div>
+
+  <div class="get-group reveal">Write</div>
+  <div class="gets reveal">
+    <div class="get"><div class="get-n">04</div><div class="get-t">Captions &amp; Hashtags</div><div class="get-d">Captions that sound like your shop, with local and festival hashtags.</div><div class="get-ref">Hindi · Hinglish · English</div></div>
+    <div class="get"><div class="get-n">05</div><div class="get-t">Voiceovers</div><div class="get-d">Natural voiceovers for reels, in the language your customers speak.</div><div class="get-ref">Hindi · Hinglish · English</div></div>
+    <div class="get"><div class="get-n">06</div><div class="get-t">Offers &amp; Prices</div><div class="get-d">Your prices, offers and combos, placed cleanly on every piece.</div><div class="get-ref">Sale · Combo · New arrival</div></div>
+  </div>
+
+  <div class="get-group reveal">Plan</div>
+  <div class="gets reveal">
+    <div class="get"><div class="get-n">07</div><div class="get-t">Content Calendar</div><div class="get-d">A plan for the week: new arrivals, best sellers, offers and reminders.</div><div class="get-ref">Weekly plan</div></div>
+    <div class="get"><div class="get-n">08</div><div class="get-t">Festivals &amp; Seasons</div><div class="get-d">Diwali, Eid, Christmas, wedding season: planned in advance, not the night before.</div><div class="get-ref">Indian festival calendar</div></div>
+    <div class="get"><div class="get-n">09</div><div class="get-t">Learns Your Taste</div><div class="get-d">Learns from what you approve, reject and ask her to change.</div><div class="get-ref">Better every week</div></div>
+  </div>
+</section>
+
+<!-- ============================================================
+     04 — WORK WITH STELLA (three WhatsApp-style frames built in HTML)
+     ============================================================ -->
+<section class="section" id="work">
+  <div class="reveal">
+    <div class="sec-label">04 · Work With Stella</div>
+    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">She works like a member of your team.<br><span class="it">Not like an app.</span></h2>
+    <p class="get-sub">Send her photos on WhatsApp, tell her about an offer, ask for a change. Stella comes back with content that's ready to post.</p>
+  </div>
+  <div class="frames reveal">
+
+    <!-- Frame 1: the owner sends new stock -->
+    <div class="frame">
+      <div class="frame-body">
+        <div class="who"><div class="who-av">S</div><div><div class="who-n">Stella</div><div class="who-r">WhatsApp</div></div></div>
+        <div class="msg me">New stock. 6 dinner sets, ₹1,499 each. Diwali offer: 10% off.</div>
+        <div class="msg">Got all 6. Tomorrow's pack: <b>1 reel, 1 carousel and 2 Status.</b> I'll keep the price on every piece and add the Diwali offer.</div>
+        <div><span class="chip">6 photos</span><span class="chip warn">In progress</span></div>
+      </div>
+      <div class="frame-cap">Send Photos</div>
+    </div>
+
+    <!-- Frame 2: the day's content pack -->
+    <div class="frame">
+      <div class="frame-body">
+        <div class="who"><div class="who-av">S</div><div><div class="who-n">Stella</div><div class="who-r">Today's pack · ready</div></div></div>
+        <div class="row-kv"><span>Reel · 12 sec</span><span class="ok">Ready</span></div>
+        <div class="row-kv"><span>Carousel · 5 slides</span><span class="ok">Ready</span></div>
+        <div class="row-kv"><span>WhatsApp Status</span><span class="ok">2 ready</span></div>
+        <div class="row-kv"><span>Caption</span><span>Hinglish</span></div>
+        <div class="file">dinner-set_reel.mp4</div>
+        <div class="file">dinner-set_carousel.zip</div>
+        <div class="msg">Checked against your photos: design and colour unchanged.</div>
+      </div>
+      <div class="frame-cap">Today's Pack</div>
+    </div>
+
+    <!-- Frame 3: Stella plans ahead -->
+    <div class="frame">
+      <div class="frame-body">
+        <div class="who"><div class="who-av">S</div><div><div class="who-n">Stella</div><div class="who-r">Next week's plan</div></div></div>
+        <div class="msg">Diwali is in 12 days. I've planned a <b>"gift-ready" series</b>: 5 days of gift sets under ₹2,000.</div>
+        <div class="msg me">Add the copper bottles too.</div>
+        <div class="msg">Added. The first piece comes to you tomorrow morning.</div>
+        <div><span class="chip">Plan</span><span class="chip">Approved</span></div>
+      </div>
+      <div class="frame-cap">Plan Ahead</div>
+    </div>
+
+  </div>
+</section>
+
+<!-- ============================================================
+     05 — YOUR PRODUCT, AS IT IS (fidelity promise)
+     ============================================================ -->
+<section class="section" id="product">
+  <div class="reveal">
+    <div class="sec-label">05 · Your Product, As It Is</div>
+    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">Your product stays<br><span class="it">exactly as it is.</span></h2>
+    <p class="get-sub">AI that redraws your product can change a print, a colour or a label. Stella doesn't. Your own photo stays the product; she builds the scene around it.</p>
+  </div>
+  <div class="books reveal">
+    <div class="book"><div class="book-n">Your photo</div><div class="book-d">Shot on your phone</div></div>
+    <div class="book"><div class="book-n">Cut out</div><div class="book-d">Product kept as shot</div></div>
+    <div class="book"><div class="book-n">New scene</div><div class="book-d">Background · light · motion</div></div>
+    <div class="book"><div class="book-n">Checked</div><div class="book-d">Matched to your original</div></div>
+  </div>
+  <div class="promise reveal">
+    <span>Your product is never redrawn</span>
+    <span>You approve before anything goes out</span>
+    <span>Your photos kept separate</span>
+    <span>Never shared or sold</span>
+  </div>
+</section>
+
+<!-- ============================================================
+     06 — WHO STELLA IS FOR
+     ============================================================ -->
+<section class="section" id="who">
+  <div class="reveal">
+    <div class="sec-label">06 · Built For</div>
+    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">Shops that sell<br><span class="it">things people can see.</span></h2>
+    <p class="get-sub">Stella starts with the businesses where a good photo sells.</p>
+  </div>
+  <div class="pains four reveal">
+    <div class="pain"><div class="pain-t">Fashion &amp; ethnic wear</div><div class="pain-d">New arrivals, outfit reveals and "three ways to style it", without a photoshoot.</div></div>
+    <div class="pain"><div class="pain-t">Supermarts &amp; kiranas</div><div class="pain-d">Offer of the day, combos and fresh stock: reasons to walk in today.</div></div>
+    <div class="pain"><div class="pain-t">Crockery &amp; home</div><div class="pain-d">Table settings, gift sets and festive collections, shown in a real home.</div></div>
+    <div class="pain"><div class="pain-t">Food &amp; bakeries</div><div class="pain-d">Today's menu, fresh bakes and festive boxes, looking as good as they taste.</div></div>
+  </div>
+</section>
+
+<!-- ============================================================
+     07 — EARLY ACCESS FORM (posts to Formspree)
+     ============================================================ -->
+<section class="section" id="access">
+  <div class="reveal">
+    <div class="sec-label">07 · Early Access</div>
+    <h2 class="sec-h" style="font-size:clamp(30px,4.4vw,44px)">Be among the first shops<br><span class="it">with Stella on the team.</span></h2>
+  </div>
+  <div class="access-wrap reveal">
+    <div class="access" id="accessBox">
+      <div class="access-label">Stella — Early Access</div>
+      <form id="accessForm" novalidate>
+        <div class="field"><label for="fPhone">WhatsApp number</label><input type="tel" id="fPhone" name="whatsapp" placeholder="98765 43210" required autocomplete="tel" inputmode="tel"></div>
+        <div class="field"><label for="fShop">Shop or brand name</label><input type="text" id="fShop" name="shop" placeholder="Shop name" required autocomplete="organization"></div>
+        <div class="field"><label for="fType">What do you sell?</label>
+          <select id="fType" name="category" required>
+            <option value="" disabled selected>Select your category</option>
+            <option>Fashion &amp; ethnic wear</option>
+            <option>Supermart / kirana</option>
+            <option>Crockery &amp; home</option>
+            <option>Food, bakery &amp; sweets</option>
+            <option>Other</option>
+          </select>
+        </div>
+        <div class="field"><label for="fCity">City</label><input type="text" id="fCity" name="city" placeholder="City" required autocomplete="address-level2"></div>
+        <div class="field"><label for="fInsta">Instagram handle (optional)</label><input type="text" id="fInsta" name="instagram" placeholder="@yourshop" autocomplete="off"></div>
+        <input type="hidden" name="product" value="Stella">
+        <button type="submit" class="btn-rose" id="fBtn">Request early access</button>
+        <div class="form-err" id="fErr"></div>
+      </form>
+      <div class="access-note">We'll reach out personally on WhatsApp. No spam.</div>
+    </div>
+  </div>
+</section>
+
+<!-- ============================================================
+     FAQ
+     ============================================================ -->
+<section class="section" id="faq">
+  <div class="reveal">
+    <div class="sec-label">Questions</div>
+    <h2 class="sec-h" style="font-size:clamp(28px,4vw,40px)">Frequently asked.</h2>
+  </div>
+  <div class="faq-list reveal" id="faqList"></div>
+</section>
+
+<!-- ============================================================
+     FINAL CTA
+     ============================================================ -->
+<section class="cta" id="start">
+  <div class="cta-inner reveal">
+    <h2>Show up every day.<br><span class="it">Without the daily work.</span></h2>
+    <p class="lead">Send your photos. Stella sends back content that's ready to post.</p>
+    <a href="#access" class="btn-rose">Get early access</a>
+  </div>
+</section>
+
+<!-- ============================================================
+     FOOTER
+     ============================================================ -->
+<footer>
+  <div class="foot-l"><b>Stella</b> · A G7 Capital AI Employee</div>
+  <div class="foot-c">© 2026 G7 Capital</div>
+  <div class="foot-r">
+    <a href="../index.html">G7 Capital</a>
+    <a href="../index.html#employees">Employees</a>
+    <a href="mailto:gsevnservices@gmail.com?subject=Stella">Contact</a>
+  </div>
+</footer>
+
+<script>
+/* ============================================================
+   SETTINGS — change these in one place
+   ============================================================ */
+var STELLA_SITE = {
+  formEndpoint: 'https://formspree.io/f/xzdjwjqy',   /* same Formspree endpoint as Aria; the hidden "product" field tells them apart */
+  email: 'gsevnservices@gmail.com'
+};
+
+/* ============================================================
+   FAQ CONTENT
+   ============================================================ */
+var FAQ = [
+  { q: 'Do I need a designer or editing skills?', a: 'No. You send product photos from your phone. Stella does the design, editing, captions and voiceover.' },
+  { q: 'What do I need to send?', a: 'Clear photos of your products, plus the price or offer if you want it shown. When new stock arrives, send new photos.' },
+  { q: 'Will my product look different?', a: 'No. Stella keeps your own photo of the product and builds the background, light and motion around it. Every piece is checked against your original before it reaches you.' },
+  { q: 'Does Stella post for me?', a: 'In early access, Stella sends finished reels, posts and Status to your WhatsApp, and you post them with a tap. Posting directly to Instagram for you is planned.' },
+  { q: 'Which languages does Stella write in?', a: 'Hindi, Hinglish and English, for captions and voiceovers.' },
+  { q: 'What does it cost?', a: 'Stella is in early access. We share pricing personally when we set up your shop.' },
+  { q: 'Is my data safe?', a: 'Your photos are used only to make your content, kept separate from every other shop, and never shared or sold. Delete them anytime on request.' }
+];
+
+/* ============================================================
+   RENDER — FAQ
+   ============================================================ */
+function esc(s){ var d=document.createElement('div'); d.textContent=s; return d.innerHTML; }
+
+(function renderFaq(){
+  var list=document.getElementById('faqList'); if(!list) return;
+  list.innerHTML = FAQ.map(function(f){
+    return '<div class="faq-item"><button class="faq-q" type="button" aria-expanded="false">'+esc(f.q)+
+      '</button><div class="faq-a"><p>'+esc(f.a)+'</p></div></div>';
+  }).join('');
+  /* open / close each answer */
+  list.querySelectorAll('.faq-q').forEach(function(b){
+    b.addEventListener('click',function(){
+      var item=b.parentNode, open=item.classList.toggle('open');
+      b.setAttribute('aria-expanded', open ? 'true' : 'false');
+    });
+  });
+})();
+
+/* ============================================================
+   EARLY ACCESS FORM — validates, posts to Formspree,
+   falls back to email if the request fails
+   ============================================================ */
+(function(){
+  var form=document.getElementById('accessForm'); if(!form) return;
+  var btn=document.getElementById('fBtn'), err=document.getElementById('fErr');
+
+  function showErr(html){ err.innerHTML=html; err.style.display='block'; }
+  /* clear the error as soon as the person edits any field */
+  form.addEventListener('input',function(){ err.style.display='none'; });
+  form.addEventListener('change',function(){ err.style.display='none'; });
+
+  form.addEventListener('submit',function(e){
+    e.preventDefault();
+    var phone=form.whatsapp.value.trim(), shop=form.shop.value.trim(), city=form.city.value.trim();
+    var digits=phone.replace(/\D/g,'');
+    if(digits.length<10 || digits.length>13){ showErr('Enter a valid WhatsApp number.'); form.whatsapp.focus(); return; }
+    if(!shop){ showErr('Enter your shop or brand name.'); form.shop.focus(); return; }
+    if(!form.category.value){ showErr('Select what you sell.'); form.category.focus(); return; }
+    if(!city){ showErr('Enter your city.'); form.city.focus(); return; }
+
+    btn.disabled=true; btn.textContent='Sending…';
+    fetch(STELLA_SITE.formEndpoint,{ method:'POST', headers:{'Accept':'application/json'}, body:new FormData(form) })
+      .then(function(r){
+        if(!r.ok) throw new Error('bad');
+        document.getElementById('accessBox').innerHTML =
+          '<div class="access-label">Stella — Early Access</div>'+
+          '<div class="form-msg">You’re on the list.<br>We’ll message you on WhatsApp to set up your shop.</div>';
+      })
+      .catch(function(){
+        btn.disabled=false; btn.textContent='Request early access';
+        var body=encodeURIComponent('Shop: '+shop+'\nCategory: '+form.category.value+'\nCity: '+city+'\nWhatsApp: '+phone+'\nInstagram: '+form.instagram.value.trim());
+        showErr('That didn’t go through. <a href="mailto:'+STELLA_SITE.email+'?subject=Stella%20early%20access&body='+body+'">Email us instead →</a>');
+      });
+  });
+})();
+
+/* ============================================================
+   NAV + SCROLL REVEAL
+   ============================================================ */
+var REDUCE = matchMedia('(prefers-reduced-motion:reduce)').matches;
+
+(function(){
+  var bar=document.getElementById('topbar');
+  var f=function(){ bar.classList.toggle('scrolled', scrollY>24); }; f();
+  addEventListener('scroll',f,{passive:true});
+})();
+
+(function(){
+  var els=document.querySelectorAll('.reveal');
+  if(REDUCE || !('IntersectionObserver' in window)){ els.forEach(function(el){el.classList.add('in');}); return; }
+  var io=new IntersectionObserver(function(es){ es.forEach(function(en){ if(en.isIntersecting){ en.target.classList.add('in'); io.unobserve(en.target); } }); },{threshold:0.12});
+  els.forEach(function(el){ io.observe(el); });
+})();
+
+/* ============================================================
+   HERO — "CONTENT STUDIO" CANVAS
+   One plain phone photo of a product (a vase) on a dull background.
+   Stella scans it, then three finished pieces build out of it:
+   a Reel (9:16), a Post (1:1) and a WhatsApp Status (9:16).
+   The product shape is identical in all four — only the scene
+   around it changes (the "your product stays as it is" promise).
+   Loop: UPLOAD → CREATE → DELIVER → repeat.
+   ============================================================ */
+(function(){
+  var canvas=document.getElementById('studio'); if(!canvas) return;
+  var ctx=canvas.getContext('2d');
+  var heroCopy=document.querySelector('.hero-copy');
+  var ROSE=[176,86,126], ROSE_L=[217,139,170], GOLD=[201,168,76], GREY=[138,136,128], WHITE=[250,250,248];
+  function rgba(c,a){ return 'rgba('+c[0]+','+c[1]+','+c[2]+','+Math.max(0,Math.min(1,a)).toFixed(3)+')'; }
+  function clamp(x){ return Math.max(0,Math.min(1,x)); }
+  function ease(x){ x=clamp(x); return 1-Math.pow(1-x,3); }
+  var TAU=Math.PI*2;
+
+  /* timing of one loop, in seconds */
+  var CYCLE=10, T_UP=2.6, T_CREATE=6.6;
+  var CAPTIONS={
+    UPLOAD: 'You send a photo from your phone.',
+    CREATE: 'Stella makes the day’s content.',
+    DELIVER: 'Ready to post, on your WhatsApp.'
+  };
+
+  var W,H,DPR,narrow,U,ax,ay,aw,ah,boxes={}, dust=[], dustW=-1, perf=0, last=0, raf=0, running=false;
+
+  /* size the canvas and lay out the photo + three outputs to the right of the copy (below it on mobile) */
+  function resize(){
+    DPR=Math.min(devicePixelRatio||1,2);
+    W=canvas.clientWidth; H=canvas.clientHeight;
+    canvas.width=Math.round(W*DPR); canvas.height=Math.round(H*DPR);
+    ctx.setTransform(DPR,0,0,DPR,0,0);
+    narrow=W<980;
+    var cr=canvas.getBoundingClientRect();
+    var hr=heroCopy?heroCopy.getBoundingClientRect():null;
+    var textRight=hr?hr.right-cr.left:W*0.4;
+    var copyBottom=hr?hr.bottom-cr.top:H*0.6;
+    var left = narrow ? W*0.06 : textRight+80;
+    var right = narrow ? W*0.94 : W-80;
+    var top = narrow ? Math.max(H-340, copyBottom+70) : H*0.27;
+    var bot = narrow ? H-120 : H*0.68;
+    aw=Math.max(200,right-left); ah=Math.max(120,bot-top);
+    /* everything is sized from U = height of the Reel frame.
+       widths: photo .6U, flow gap .32U, reel .5625U, gap .1U, post .62U, gap .1U, status .45U */
+    var TOTAL=0.6+0.32+0.5625+0.1+0.62+0.1+0.45;
+    U=Math.min(ah, aw/TOTAL, 380);
+    var x=left+(aw-U*TOTAL)/2, cy=top+ah/2;
+    ax=x; ay=cy-U/2;
+    boxes.photo ={x:x,              y:cy-0.4*U,  w:0.6*U,    h:0.8*U};   x+=0.6*U+0.32*U;
+    boxes.reel  ={x:x,              y:cy-0.5*U,  w:0.5625*U, h:U};       x+=0.5625*U+0.1*U;
+    boxes.post  ={x:x,              y:cy-0.31*U, w:0.62*U,   h:0.62*U};  x+=0.62*U+0.1*U;
+    boxes.status={x:x,              y:cy-0.4*U,  w:0.45*U,   h:0.8*U};
+    if(dustW!==W){
+      dustW=W; dust=[]; var n=narrow?30:60;
+      for(var i=0;i<n;i++) dust.push({x:Math.random()*W,y:Math.random()*H,s:Math.random()*1.2+0.4,b:Math.random()*0.28+0.08,ph:Math.random()*TAU,rose:Math.random()<0.4});
+    }
+  }
+
+  function phase(t){ return t<T_UP ? 'UPLOAD' : (t<T_CREATE ? 'CREATE' : 'DELIVER'); }
+
+  function roundRect(x,y,w,h,r){
+    ctx.beginPath();
+    if(ctx.roundRect){ ctx.roundRect(x,y,w,h,r); } else { ctx.rect(x,y,w,h); }
+  }
+
+  /* the product: a simple vase silhouette, same shape everywhere */
+  function vase(cx,base,h,a,lit){
+    var w=h*0.56;
+    ctx.save();
+    /* soft floor shadow */
+    ctx.fillStyle='rgba(0,0,0,'+(0.35*a).toFixed(3)+')';
+    ctx.beginPath(); ctx.ellipse(cx,base,w*0.42,h*0.05,0,0,TAU); ctx.fill();
+    ctx.beginPath();
+    ctx.moveTo(cx-h*0.11,base-h);                                   /* rim left */
+    ctx.lineTo(cx+h*0.11,base-h);                                   /* rim right */
+    ctx.bezierCurveTo(cx+h*0.09,base-h*0.82, cx+w*0.62,base-h*0.66, cx+w*0.5,base-h*0.34);
+    ctx.bezierCurveTo(cx+w*0.42,base-h*0.1, cx+h*0.16,base, cx+h*0.14,base);
+    ctx.lineTo(cx-h*0.14,base);
+    ctx.bezierCurveTo(cx-h*0.16,base, cx-w*0.42,base-h*0.1, cx-w*0.5,base-h*0.34);
+    ctx.bezierCurveTo(cx-w*0.62,base-h*0.66, cx-h*0.09,base-h*0.82, cx-h*0.11,base-h);
+    ctx.closePath();
+    var g=ctx.createLinearGradient(cx-w/2,0,cx+w/2,0);
+    g.addColorStop(0,rgba([70,60,54],a)); g.addColorStop(0.38,rgba([214,196,170],a)); g.addColorStop(1,rgba([110,92,78],a));
+    ctx.fillStyle=g; ctx.fill();
+    /* the painted band — the "print" that must never change */
+    ctx.clip();
+    ctx.fillStyle=rgba(ROSE,0.9*a); ctx.fillRect(cx-w,base-h*0.52,w*2,h*0.07);
+    ctx.fillStyle=rgba(GOLD,0.9*a); ctx.fillRect(cx-w,base-h*0.43,w*2,h*0.025);
+    if(lit){ ctx.fillStyle='rgba(255,255,255,'+(0.10*a*lit).toFixed(3)+')'; ctx.fillRect(cx-w*0.2,base-h,w*0.12,h); }
+    ctx.restore();
+  }
+
+  function drawDust(){
+    dust.forEach(function(d){
+      var tw=REDUCE?1:(0.6+0.4*Math.sin(perf*1.1+d.ph));
+      ctx.fillStyle = d.rose ? rgba(ROSE_L,d.b*tw) : rgba(WHITE,d.b*tw);
+      ctx.beginPath(); ctx.arc(d.x,d.y,d.s,0,TAU); ctx.fill();
+    });
+  }
+
+  function label(text,x,y,col,a,align){
+    ctx.font='9px "Tenor Sans", sans-serif';
+    if('letterSpacing' in ctx) ctx.letterSpacing='2px';
+    ctx.textAlign=align||'left'; ctx.textBaseline='bottom';
+    ctx.fillStyle=rgba(col,a); ctx.fillText(text,x,y);
+    if('letterSpacing' in ctx) ctx.letterSpacing='0px';
+  }
+
+  /* the plain phone photo: grey, slightly tilted shelf, the product off-centre */
+  function drawPhoto(t){
+    var b=boxes.photo, k=REDUCE?1:ease(t/0.8);
+    var a=k, dy=(1-k)*20;
+    ctx.save(); ctx.translate(0,dy);
+    roundRect(b.x,b.y,b.w,b.h,6);
+    ctx.fillStyle=rgba([46,45,42],a); ctx.fill();
+    ctx.strokeStyle=rgba(WHITE,0.12*a); ctx.lineWidth=1; ctx.stroke();
+    /* messy shelf line */
+    ctx.strokeStyle=rgba([90,88,84],a); ctx.beginPath(); ctx.moveTo(b.x,b.y+b.h*0.74); ctx.lineTo(b.x+b.w,b.y+b.h*0.70); ctx.stroke();
+    ctx.fillStyle=rgba([62,60,56],a); ctx.fillRect(b.x+b.w*0.68,b.y+b.h*0.42,b.w*0.22,b.h*0.3);
+    vase(b.x+b.w*0.42,b.y+b.h*0.76,b.h*0.5,a,0);
+    label('YOUR PHOTO',b.x,b.y-10,GREY,0.7*a);
+    /* scan line during UPLOAD */
+    if(t<T_UP && t>0.8 && !REDUCE){
+      var s=(t-0.8)/(T_UP-0.8), sy=b.y+s*b.h;
+      ctx.save(); ctx.shadowColor=rgba(ROSE_L,0.9); ctx.shadowBlur=14;
+      ctx.strokeStyle=rgba(ROSE_L,0.85); ctx.lineWidth=1.5;
+      ctx.beginPath(); ctx.moveTo(b.x-4,sy); ctx.lineTo(b.x+b.w+4,sy); ctx.stroke(); ctx.restore();
+      var g=ctx.createLinearGradient(0,sy-b.h*0.18,0,sy);
+      g.addColorStop(0,rgba(ROSE,0)); g.addColorStop(1,rgba(ROSE_L,0.14));
+      ctx.fillStyle=g; ctx.fillRect(b.x,Math.max(b.y,sy-b.h*0.18),b.w,Math.min(b.h*0.18,sy-b.y));
+    }
+    ctx.restore();
+  }
+
+  /* a finished piece: styled rose scene, same vase, extras per format */
+  function drawOutput(name,b,k,done,t){
+    if(k<=0) return;
+    var a=ease(k), sc=0.92+0.08*a;
+    var cx=b.x+b.w/2, cy=b.y+b.h/2;
+    ctx.save();
+    ctx.translate(cx,cy); ctx.scale(sc,sc); ctx.translate(-cx,-cy);
+    if(done>0){ ctx.save(); ctx.shadowColor=rgba(ROSE_L,0.5*done); ctx.shadowBlur=26*done; roundRect(b.x,b.y,b.w,b.h,8); ctx.fillStyle=rgba([20,12,16],a); ctx.fill(); ctx.restore(); }
+    roundRect(b.x,b.y,b.w,b.h,8);
+    var g=ctx.createLinearGradient(b.x,b.y,b.x,b.y+b.h);
+    g.addColorStop(0,rgba([58,24,40],a)); g.addColorStop(0.6,rgba([120,58,86],a)); g.addColorStop(1,rgba([44,20,32],a));
+    ctx.fillStyle=g; ctx.fill();
+    ctx.save(); roundRect(b.x,b.y,b.w,b.h,8); ctx.clip();
+    /* soft spotlight behind the product */
+    var rg=ctx.createRadialGradient(cx,b.y+b.h*0.5,0,cx,b.y+b.h*0.5,b.w*0.7);
+    rg.addColorStop(0,rgba(ROSE_L,0.32*a)); rg.addColorStop(1,rgba(ROSE_L,0));
+    ctx.fillStyle=rg; ctx.fillRect(b.x,b.y,b.w,b.h);
+    /* plinth */
+    var base = name==='post' ? b.y+b.h*0.78 : b.y+b.h*0.66;
+    ctx.fillStyle=rgba([235,220,226],0.10*a); ctx.fillRect(b.x,base,b.w,b.h-(base-b.y));
+    var vh = name==='post' ? b.h*0.52 : b.w*0.9;
+    /* reels move: a gentle float */
+    var fl = (name!=='post' && !REDUCE) ? Math.sin(perf*2)*b.h*0.01 : 0;
+    vase(cx,base+fl,vh,a,1);
+    var pad=b.w*0.09;
+    if(name==='reel'){
+      /* caption bars that type in, plus a progress bar */
+      var tk=REDUCE?1:clamp((t-T_UP-0.6)/2.2);
+      ctx.fillStyle=rgba(WHITE,0.85*a); ctx.fillRect(b.x+pad,b.y+b.h*0.76,(b.w-pad*2)*Math.min(1,tk*1.4),b.h*0.022);
+      ctx.fillStyle=rgba(WHITE,0.5*a);  ctx.fillRect(b.x+pad,b.y+b.h*0.81,(b.w-pad*2)*0.7*clamp(tk*1.4-0.4),b.h*0.016);
+      var pp=REDUCE?0.6:((perf*0.25)%1);
+      ctx.fillStyle=rgba(WHITE,0.18*a); ctx.fillRect(b.x+pad,b.y+b.h*0.92,b.w-pad*2,2);
+      ctx.fillStyle=rgba(ROSE_L,0.95*a); ctx.fillRect(b.x+pad,b.y+b.h*0.92,(b.w-pad*2)*pp,2);
+    } else if(name==='post'){
+      /* price tag + NEW chip */
+      ctx.font=Math.round(b.h*0.07)+'px "Tenor Sans", sans-serif';   /* sans: has a clean ₹ glyph */
+      ctx.textAlign='left'; ctx.textBaseline='top';
+      ctx.fillStyle=rgba(WHITE,0.95*a); ctx.fillText('₹899',b.x+pad,b.y+pad);
+      ctx.strokeStyle=rgba(GOLD,0.9*a); ctx.lineWidth=1;
+      var cw=b.w*0.26, ch=b.h*0.085;
+      roundRect(b.x+b.w-pad-cw,b.y+pad,cw,ch,ch/2); ctx.stroke();
+      ctx.font=Math.round(ch*0.48)+'px "Tenor Sans", sans-serif'; ctx.textAlign='center'; ctx.textBaseline='middle';
+      ctx.fillStyle=rgba(GOLD,0.95*a); ctx.fillText('NEW',b.x+b.w-pad-cw/2,b.y+pad+ch/2+0.5);
+    } else {
+      /* WhatsApp Status: segmented progress at the top */
+      var segs=3, gap=3, sw=(b.w-pad*2-gap*(segs-1))/segs, sp=REDUCE?1.4:((perf*0.4)%segs);
+      for(var i=0;i<segs;i++){
+        ctx.fillStyle=rgba(WHITE,0.22*a); ctx.fillRect(b.x+pad+i*(sw+gap),b.y+pad*0.8,sw,2);
+        ctx.fillStyle=rgba(WHITE,0.9*a);  ctx.fillRect(b.x+pad+i*(sw+gap),b.y+pad*0.8,sw*clamp(sp-i),2);
+      }
+      ctx.fillStyle=rgba(WHITE,0.8*a); ctx.fillRect(b.x+pad,b.y+b.h*0.8,(b.w-pad*2)*0.8,b.h*0.02);
+    }
+    ctx.restore();
+    ctx.strokeStyle=rgba(ROSE_L,(0.22+0.4*done)*a); ctx.lineWidth=1; roundRect(b.x,b.y,b.w,b.h,8); ctx.stroke();
+    ctx.restore();
+    label(name==='reel'?'REEL · 9:16':(name==='post'?'POST · 1:1':'STATUS'),b.x,b.y-10,ROSE_L,0.8*a);
+    /* DELIVER: a double tick in a small badge */
+    if(done>0){
+      var r=Math.max(9,U*0.05), bx=b.x+b.w-r*0.4, by=b.y+b.h-r*0.4, s=ease(done);
+      ctx.save(); ctx.translate(bx,by); ctx.scale(s,s);
+      ctx.fillStyle=rgba(ROSE_L,0.95); ctx.beginPath(); ctx.arc(0,0,r,0,TAU); ctx.fill();
+      ctx.strokeStyle='rgba(8,8,8,0.9)'; ctx.lineWidth=1.6; ctx.lineCap='round'; ctx.lineJoin='round';
+      ctx.beginPath(); ctx.moveTo(-r*0.55,0); ctx.lineTo(-r*0.25,r*0.32); ctx.lineTo(r*0.25,-r*0.3); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(-r*0.05,r*0.32); ctx.lineTo(r*0.5,-r*0.3); ctx.stroke();
+      ctx.restore();
+    }
+  }
+
+  /* particles stream from the photo into each piece while it is being made */
+  function drawFlow(t){
+    if(REDUCE || t<T_UP || t>T_CREATE) return;
+    var p=boxes.photo, sx=p.x+p.w, sy=p.y+p.h/2;
+    ['reel','post','status'].forEach(function(n,i){
+      var b=boxes[n], tx=b.x+b.w/2, ty=b.y+b.h/2;
+      for(var j=0;j<6;j++){
+        var f=((perf*0.7+j/6+i*0.13)%1);
+        var x=sx+(tx-sx)*f, y=sy+(ty-sy)*f-Math.sin(f*Math.PI)*U*0.12*(i-1);
+        ctx.fillStyle=rgba(ROSE_L,0.7*Math.sin(f*Math.PI));
+        ctx.beginPath(); ctx.arc(x,y,1.6,0,TAU); ctx.fill();
+      }
+    });
+  }
+
+  /* small header text above the whole area */
+  function drawHeader(){
+    var x0=boxes.photo.x, x1=boxes.status.x+boxes.status.w, y=ay-34;
+    label("TODAY'S CONTENT PACK",x0,y,GREY,0.6);
+    label('STELLA · CREATING',x1,y,ROSE_L,0.75,'right');
+  }
+
+  /* stage label + one line of copy under the area */
+  function drawCaption(t){
+    var ph=phase(t);
+    var start = ph==='UPLOAD'?0:(ph==='CREATE'?T_UP:T_CREATE);
+    var end = ph==='UPLOAD'?T_UP:(ph==='CREATE'?T_CREATE:CYCLE);
+    var sp=(t-start)/(end-start);
+    var fade=REDUCE?1:Math.min(1, Math.min(sp,1-sp)*6+0.25);
+    var y=ay+U+(narrow?34:44);
+    var mid=boxes.photo.x+(boxes.status.x+boxes.status.w-boxes.photo.x)/2;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.font='10px "Tenor Sans", sans-serif';
+    if('letterSpacing' in ctx) ctx.letterSpacing='3px';
+    ctx.fillStyle=rgba(ph==='CREATE'?GOLD:ROSE_L,0.9*fade); ctx.fillText(ph, mid, y);
+    if('letterSpacing' in ctx) ctx.letterSpacing='0px';
+    ctx.font='300 17px "Cormorant Garamond", serif';
+    ctx.fillStyle='rgba(240,239,233,'+(0.86*fade).toFixed(3)+')';
+    ctx.fillText(CAPTIONS[ph], mid, y+22);
+  }
+
+  function render(){
+    var t=REDUCE?(T_CREATE+1.5):(perf%CYCLE);
+    var fadeOut = (!REDUCE && t>CYCLE-0.6) ? Math.max(0,(CYCLE-t)/0.6) : 1;
+    ctx.clearRect(0,0,W,H);
+    drawDust();
+    ctx.save(); ctx.globalAlpha=fadeOut;
+    drawHeader();
+    drawPhoto(t);
+    drawFlow(t);
+    /* each piece builds in turn during CREATE, then gets its tick during DELIVER */
+    ['reel','post','status'].forEach(function(n,i){
+      var k = REDUCE?1:clamp((t-T_UP-0.3-i*0.9)/1.2);
+      var d = REDUCE?1:clamp((t-T_CREATE-0.2-i*0.35)/0.5);
+      drawOutput(n,boxes[n],k,d,t);
+    });
+    drawCaption(t);
+    ctx.restore();
+    /* darken behind the copy on desktop so text stays readable */
+    if(!narrow){
+      var sx=Math.max(0,(heroCopy?heroCopy.getBoundingClientRect().right:W*0.3));
+      var g=ctx.createLinearGradient(0,0,sx,0);
+      g.addColorStop(0,'rgba(8,8,8,1)'); g.addColorStop(0.7,'rgba(8,8,8,0.9)'); g.addColorStop(1,'rgba(8,8,8,0)');
+      ctx.fillStyle=g; ctx.fillRect(0,0,sx,H);
+    }
+  }
+
+  function tick(ts){
+    if(!last) last=ts; var dt=(ts-last)/1000; last=ts; if(dt>0.05) dt=0.05;
+    perf+=dt; render();
+    raf=requestAnimationFrame(tick);
+  }
+
+  resize();
+  addEventListener('resize',function(){ resize(); if(REDUCE) render(); });
+
+  if(REDUCE){
+    /* reduced motion: show the finished pack, all three pieces ticked */
+    render();
+  } else {
+    render(); running=true; last=0; raf=requestAnimationFrame(tick);
+    /* pause the animation when the hero is off screen */
+    var io=new IntersectionObserver(function(es){ es.forEach(function(en){
+      if(en.isIntersecting && !running){ running=true; last=0; raf=requestAnimationFrame(tick); }
+      else if(!en.isIntersecting && running){ running=false; cancelAnimationFrame(raf); }
+    }); },{threshold:0.02});
+    io.observe(canvas);
+  }
+})();
+</script>
+</body>
+</html>

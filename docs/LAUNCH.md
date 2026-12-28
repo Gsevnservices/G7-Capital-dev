@@ -285,6 +285,7 @@ The `scout/` HTML pages (landing, today, setup, settings, pipeline, terms, priva
 - `scripts/`
 - `tests/`
 - `cloudflare-worker.js` (the worker file)
+- `passwords.js` (part of the worker)
 
 A plain `git push prod main` publishes all of them, so do not use it as it stands. Until the Cloudflare move, push to prod only from a branch made from `prod/main` that holds the site files alone. After the move, publish only a folder with the site files. Afterwards, open each address above on `https://gsevnservices.in/` and check it says 404. A file that was public once stays readable in the repo's history until the repo is private.
 
@@ -680,7 +681,7 @@ Known small faults, left on purpose until after launch.
 
 3b. **Page rules (CSP) are a stopgap.** Every page carries a `<meta>` rule that limits what it loads and where it can send data. It still allows inline scripts, and a `<meta>` rule cannot stop other sites from framing the page. Real headers come with the Cloudflare move. A new outside service must be added to the rule of the page that uses it. Before launch, make one test-mode payment on dev and check the Razorpay window opens and closes normally.
 
-3c. **Passwords.** Stored with PBKDF2-SHA256, a random salt and 100,000 rounds. That is the most Cloudflare Workers allows: on 28 December 2026 we ran it on Cloudflare's own servers, and 100,001 rounds was refused ("iteration counts above 100000 are not supported"). It works on a computer with `wrangler dev`, so test this only on Cloudflare. OWASP advises 600,000 rounds, so the 10-character minimum, the block on the 10,000 most common passwords and the login limits carry more of the weight.
+3c. **Passwords.** Stored with PBKDF2-SHA256, a random salt and 100,000 rounds. That is the most Cloudflare Workers allows: on 28 December 2026 we ran it on Cloudflare's own servers, and 100,001 rounds was refused ("iteration counts above 100000 are not supported"). It works on a computer with `wrangler dev`, so test this only on Cloudflare. OWASP advises 600,000 rounds, so the 10-character minimum, the password rules and the login limits carry more of the weight. The rules are in `passwords.js`, next to the list of the 10,000 most common passwords (SecLists, MIT licence, noted in the file). Refused at sign-up, reset, change and admin reset: anything on the list, a listed word with a few digits or signs around it, repeats, keyboard runs, and the owner's phone number, email name or username. At sign-up the username does not exist yet, so only the other checks apply there. The worker imports this file, so the two are always deployed together.
 
 4. **Admin brute-force protection.** All `/admin/*` routes have KV-based rate limiting: 5 wrong passwords from one IP in a 15-minute window → that IP is blocked for 1 hour. KV keys: `admin:block:{ip}` (1h TTL) and `admin:fails:{ip}` (15min TTL). No rate limiting on non-admin routes beyond cost caps — monitor for abuse after launch.
 

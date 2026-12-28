@@ -219,7 +219,8 @@ footer{border-top:1px solid var(--border2);padding:40px 64px;max-width:1340px;ma
 
 /* ============ RESPONSIVE ============ */
 @media(max-width:980px){
-  .hero{flex-direction:column;justify-content:center;text-align:center;padding:130px 32px 90px;gap:8px}
+  /* overflow-x: the turning planet rings are wider than a phone; without this the page slides sideways */
+  .hero{flex-direction:column;justify-content:center;text-align:center;padding:130px 32px 90px;gap:8px;overflow-x:clip}
   .hero-copy{max-width:600px}
   .eyebrow{justify-content:center}
   .hero p{margin-left:auto;margin-right:auto}
@@ -345,7 +346,7 @@ const EMP = {
   priya:  { name:'Priya',  role:'AI Credit Analyst',    tint:'#3E8C84', live:false, sum:'Assesses creditworthiness and structures lending decisions.', desc:'Assesses creditworthiness and structures lending decisions. Built for NBFCs and banks.' },
   maya:   { name:'Maya',   role:'AI Portfolio Monitor', tint:'#4A6FA5', live:false, sum:'Tracks portfolio health and flags risks before they surface.', desc:'Tracks portfolio health and flags risks before they surface. Built for investors.' },
   aria:   { name:'Aria',   role:'AI Audit Employee',    tint:'#5A9E6F', live:false, stage:'Early Access', sum:'Audits your company before your auditor does.', desc:'Audits your company the way your statutory auditor will, all year, so the real audit has no surprises. Built for private and listed companies.', href:'aria/index.html' },
-  stella: { name:'Stella', role:'AI Marketing Officer', tint:'#B0567E', live:false, sum:'Plans and runs growth campaigns end to end.', desc:'Plans and runs growth campaigns end to end. Built for marketing and growth teams.' },
+  stella: { name:'Stella', role:'AI Marketing Employee', tint:'#B0567E', live:false, stage:'Early Access', sum:'Turns your product photos into content, every day.', desc:'Turns your product photos into reels, posts and WhatsApp Status, ready to post. Built for fashion, food, supermart and home stores.', href:'stella/index.html' },
 };
 const ORDER = ['alex','scout','priya','maya','aria','stella'];
 

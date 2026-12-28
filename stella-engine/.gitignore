@@ -1,0 +1,8 @@
+# Never commit: the Python environment, outputs, real customer photos, downloaded models
+.venv/
+output/
+samples/in/
+models/
+__pycache__/
+# The fake test photos are re-created any time by samples/fake/make_fakes.py
+samples/fake/*/

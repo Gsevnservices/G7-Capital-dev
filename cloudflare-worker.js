@@ -50,6 +50,8 @@
 // Without these records Mailchannels will reject sends (domain lockdown enforcement).
 // ─────────────────────────────────────────────────────────────────────────────
 
+import { passwordProblem } from './passwords.js';
+
 // The Anthropic endpoint this worker proxies to
 const ANTHROPIC_ENDPOINT = 'https://api.anthropic.com/v1/messages';
 
@@ -1083,12 +1085,22 @@ async function firmOfPublicCode(env, f, g) {
   return null;
 }
 
-/* A private link that opens this one customer's own details */
-async function newCustomerLink(env, firmCode, customerId) {
-  var t = longToken();
-  await env.DB.prepare("INSERT INTO customer_links (token_hash, firm_code, customer_id, created_at) VALUES (?, ?, ?, ?)")
-    .bind(await sha256Hex(t), firmCode, customerId, new Date().toISOString()).run();
-  return t;
+/* Birthday month: one of these twelve, or nothing. Used by every route that saves it. */
+const JOIN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+function cleanBirthday(person) {
+  if (person && typeof person === 'object' && 'birthday' in person && JOIN_MONTHS.indexOf(person.birthday) === -1) person.birthday = '';
+  return person;
+}
+/* The same for the customer list a browser sends inside its saved state */
+function cleanStateBirthdays(state, firmCode) {
+  ['scout_pipeline', 'scout_pipeline_' + firmCode].forEach(function(k) {
+    if (!state || !state[k]) return;
+    var asText = typeof state[k] === 'string', list;
+    try { list = asText ? JSON.parse(state[k]) : state[k]; } catch (e) { return; }
+    if (!list || !Array.isArray(list.people)) return;
+    list.people.forEach(cleanBirthday);
+    state[k] = asText ? JSON.stringify(list) : list;
+  });
 }
 
 /* ── Erase customers for real ── The row stays as an empty shell (code, id, Google place ID),
@@ -1145,6 +1157,33 @@ async function customersByPhone(env, firmCode, phone10) {
     "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(phone, ' ', ''), '-', ''), '+', ''), '(', ''), ')', '') LIKE ? LIMIT 50"
   ).bind(firmCode, '%' + phone10).all();
   return r.results || [];
+}
+
+/* Saves one person who joined on the contact link, after they got their answer.
+   A number already on the list is never added twice, renamed, or un-stopped: anyone can type it. */
+async function saveLinkJoin(env, firmCode, code, source, name, phone) {
+  var now = new Date().toISOString(), id = 'link_' + code + '_' + longToken().slice(0, 12);
+  for (var tries = 1; tries <= 2; tries++) {
+    try {
+      var known = (await customersByPhone(env, firmCode, phone.slice(-10)))[0], stopped = false;
+      if (known) {
+        id = known.id;
+        stopped = !!(await env.DB.prepare("SELECT json_extract(data, '$.optedOut') AS o FROM customers WHERE firm_code = ? AND id = ?").bind(firmCode, id).first() || {}).o;
+      } else {
+        await env.DB.prepare(
+          "INSERT INTO customers (firm_code, id, name, phone, kind, stage, source, value, data, created_at, updated_at, synced_at) VALUES (?1, ?2, ?3, ?4, 'lead', 'replied', ?5, 0, ?6, ?7, ?7, ?7)"
+        ).bind(firmCode, id, name, phone, source, JSON.stringify({ consentAt: now }), now).run();
+      }
+      if (!stopped) {
+        var st = await loadScoutState(env, firmCode), p = st && st.pick('scout_pending_result');
+        await saveConsent(env, firmCode, 'customer', id, customerNotice('link', (p && p.businessData && p.businessData.businessName) || '', await firmContact(env, firmCode)), now);
+      }
+      await env.DB.prepare("INSERT INTO customer_events (firm_code, customer_id, type, note, at) VALUES (?, ?, 'link_joined', ?, datetime('now'))").bind(firmCode, id, 'Joined via ' + source + ' link').run();
+      return;
+    } catch (e) {
+      if (tries === 2) await recordError(env, { source: 'worker', route: 'go/join', firmCode: firmCode, kind: 'save_failed', message: String(e.message || e) });
+    }
+  }
 }
 
 /* The customer asked for no more messages. Follow-ups stop; the owner sees why. */
@@ -1496,18 +1535,7 @@ function limitResponse(feature, plan, used, limit, period, message, reason) {
    keep working, and upgrades them on next successful login. */
 const PBKDF2_ITERATIONS = 100000;  /* the most Cloudflare Workers allows, see docs/LAUNCH.md */
 
-/* Password rule, the same everywhere: 10 characters or more, and not one of the
-   10,000 most common passwords (SecLists 10k-most-common). Only the entries with
-   10+ characters are listed here: the length rule already blocks the shorter ones. */
-const PASSWORD_MIN = 10;
-const COMMON_PASSWORDS = new Set('1234567890 1q2w3e4r5t absolutely basketball businessbabe california charlie123 cheerleaers christopher cocksucker contortionist deepthroat dragonball ejaculation enterprise experience experienced films+pic+galeries fuck_inside fuckinside gangbanged highlander housewifes insertions interacial intercourse knickerless lockerroom manchester masterbaiting masterbate masterbating masturbation motherfucker penetrating penetration peternorth playstation pornographic postov1000 primetime21 quant4307s qwertyuiop scandinavian techniques transexual unbelievable uncencored undertaker university washington'.split(' '));
-function passwordProblem(pw) {
-  pw = String(pw || '');
-  if (pw.length < PASSWORD_MIN) return 'Password must be at least ' + PASSWORD_MIN + ' characters.';
-  var low = pw.toLowerCase();
-  if (COMMON_PASSWORDS.has(low) || /^(.)\1+$/.test(low)) return 'That password is too common and easy to guess. Please choose another.';
-  return '';
-}
+/* The rule for new passwords, passwordProblem(), is in passwords.js with the list of common ones. */
 
 async function hashPassword(password) {
   const salt = crypto.getRandomValues(new Uint8Array(16));
@@ -3685,6 +3713,7 @@ async function ensureCustomersMigrated(env, firmCode) {
       var TOP_COLS = { id:1, name:1, phone:1, kind:1, status:1, source:1, value:1,
                        next_action_at:1, created_at:1, updated_at:1, deleted_at:1 };
       for (var k in p) { if (p.hasOwnProperty(k) && !TOP_COLS[k]) data[k] = p[k]; }
+      cleanBirthday(data);
       // INSERT OR IGNORE — only inserts if row doesn't exist yet
       stmts.push(env.DB.prepare(
         `INSERT OR IGNORE INTO customers (firm_code, id, name, phone, kind, stage, source, value, data, created_at, updated_at)
@@ -12048,8 +12077,6 @@ async function _sendForFirm(env, firmCode, day, sendOpts) {
 // ─────────────────────────────────────────────────────────────────────────────
 // MAIN HANDLER
 // ─────────────────────────────────────────────────────────────────────────────
-const JOIN_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
 async function handleFetch(request, env, ctx) {
     _env = env;
    try {
@@ -12262,22 +12289,10 @@ async function handleFetch(request, env, ctx) {
       } catch (e) {}
       var _gjCleanPhone = _gjPhone.replace(/\D/g, '');
       if (_gjCleanPhone.length === 10) _gjCleanPhone = '91' + _gjCleanPhone;
-      var _gjLeadId = 'link_' + _gjCode + '_' + Date.now().toString(36);
-      var _gjNow = new Date().toISOString();
-      try {
-        await env.DB.prepare(
-          "INSERT INTO customers (firm_code, id, name, phone, kind, stage, source, value, data, created_at, updated_at) VALUES (?, ?, ?, ?, 'lead', 'replied', ?, 0, ?, ?, ?)"
-        ).bind(_gjFirm, _gjLeadId, _gjName, _gjCleanPhone, _gjSource, JSON.stringify({ consentAt: _gjNow }), _gjNow, _gjNow).run();
-        var _gjSt = await loadScoutState(env, _gjFirm), _gjSp = _gjSt && _gjSt.pick('scout_pending_result');
-        await saveConsent(env, _gjFirm, 'customer', _gjLeadId, customerNotice('link', (_gjSp && _gjSp.businessData && _gjSp.businessData.businessName) || '', await firmContact(env, _gjFirm)), _gjNow);
-      } catch (e) {
-        return jsonResponse({ error: 'Could not save. Please try again.' }, 500);
-      }
-      try {
-        await env.DB.prepare(
-          "INSERT INTO customer_events (firm_code, customer_id, type, note, at) VALUES (?, ?, 'link_joined', ?, datetime('now'))"
-        ).bind(_gjFirm, _gjLeadId, 'Joined via ' + _gjSource + ' link').run();
-      } catch (e) {}
+      /* Same rule as the regulars card: this page must never tell a stranger who is on a
+         list. The answer is the same for a new and a known number, holds no private link,
+         and leaves before anything is looked up or saved, so its speed gives nothing away. */
+      ctx.waitUntil(saveLinkJoin(env, _gjFirm, _gjCode, _gjSource, _gjName, _gjCleanPhone));
       var _gjWaUrl = '';
       if (_gjLink.url && _gjLink.url.indexOf('wa.me') !== -1) {
         _gjWaUrl = _gjLink.url;
@@ -12294,7 +12309,7 @@ async function handleFetch(request, env, ctx) {
           }
         } catch (e) {}
       }
-      return jsonResponse({ ok: true, waUrl: _gjWaUrl, leadId: _gjLeadId, detailsToken: await newCustomerLink(env, _gjFirm, _gjLeadId) });
+      return jsonResponse({ ok: true, waUrl: _gjWaUrl });
     }
 
     // ── GET /go/{code} — tracked link redirect ────────────────────────────────
@@ -12632,7 +12647,6 @@ async function handleFetch(request, env, ctx) {
       const newPassword     = body.newPassword || '';
       const recoveryEmail   = (body.recoveryEmail || '').trim().toLowerCase();
 
-      if (passwordProblem(newPassword)) return jsonResponse({ error: passwordProblem(newPassword) }, 400);
       if (newPassword === currentPassword) {
         return jsonResponse({ error: 'Choose a password different from the one you were given.' }, 400);
       }
@@ -12644,6 +12658,8 @@ async function handleFetch(request, env, ctx) {
       let user = await env.G7_KV.get(key, 'json');
       if (!user) return jsonResponse({ error: 'Account not found.' }, 404);
       user = await withLatestPassword(env, session.firmCode, user);
+      var _cpBad = passwordProblem(newPassword, { phone: user.phone, email: [user.recoveryEmail, recoveryEmail], firmCode: session.firmCode });
+      if (_cpBad) return jsonResponse({ error: _cpBad }, 400);
 
       const check = await verifyPassword(currentPassword, user.passwordHash);
       if (!check.ok) return jsonResponse({ error: 'Your current password is not correct.' }, 401);
@@ -12730,19 +12746,22 @@ async function handleFetch(request, env, ctx) {
       const token = (body.token || '').trim();
       const newPassword = body.newPassword || '';
       if (!token) return jsonResponse({ error: 'This reset link is not valid.' }, 400);
-      if (passwordProblem(newPassword)) return jsonResponse({ error: passwordProblem(newPassword) }, 400);
 
       const rec = await env.G7_KV.get('auth:reset:' + token, 'json');
       if (!rec) {
         return jsonResponse({ error: 'This link has expired or has already been used. Request a new one.' }, 400);
       }
 
-      /* Burn the token before anything else, so it cannot be replayed. */
-      await env.G7_KV.delete('auth:reset:' + token);
-
       const key = 'auth:users:' + rec.firmCode;
       const user = await env.G7_KV.get(key, 'json');
       if (!user) return jsonResponse({ error: 'Account not found.' }, 404);
+
+      /* A refused password does not use up the link: the owner can try another */
+      var _rpBad = passwordProblem(newPassword, { phone: user.phone, email: user.recoveryEmail, firmCode: rec.firmCode });
+      if (_rpBad) return jsonResponse({ error: _rpBad }, 400);
+
+      /* Burn the token before anything is changed, so it cannot be replayed. */
+      await env.G7_KV.delete('auth:reset:' + token);
 
       const updated = Object.assign({}, user, {
         passwordHash: await hashPassword(newPassword),
@@ -12835,6 +12854,7 @@ async function handleFetch(request, env, ctx) {
 
       // Construct the KV key scoped to this firm
       const key = 'firms:' + session.firmCode + ':' + type;
+      if (type === 'scout_state') cleanStateBirthdays(data, session.firmCode);
 
       // Merge save: when _merge is true and type is scout_state, read the
       // existing blob and overwrite only the keys present in this request.
@@ -12976,7 +12996,8 @@ async function handleFetch(request, env, ctx) {
         return jsonResponse({ error: 'Firm code ' + normalizedCode + ' already exists. Choose another code.' }, 409);
       }
 
-      if (passwordProblem(password)) return jsonResponse({ error: passwordProblem(password) }, 400);
+      var _cfBad = passwordProblem(password, { firmCode: normalizedCode });
+      if (_cfBad) return jsonResponse({ error: _cfBad }, 400);
 
       // Hash the firm's login password for storage
       const passwordHash = await hashPassword(password);
@@ -13137,12 +13158,13 @@ async function handleFetch(request, env, ctx) {
       if (!normalizedCode) {
         return jsonResponse({ error: 'firmCode is required' }, 400);
       }
-      if (passwordProblem(newPassword)) return jsonResponse({ error: passwordProblem(newPassword) }, 400);
 
       const user = await env.G7_KV.get('auth:users:' + normalizedCode, 'json');
       if (!user) {
         return jsonResponse({ error: 'Firm not found: ' + normalizedCode }, 404);
       }
+      var _arBad = passwordProblem(newPassword, { phone: user.phone, email: user.recoveryEmail, firmCode: normalizedCode });
+      if (_arBad) return jsonResponse({ error: _arBad }, 400);
 
       const newHash = await hashPassword(newPassword);
       const updated = { ...user, passwordHash: newHash, passwordResetAt: Date.now(), passwordSetByUser: false };
@@ -17121,11 +17143,12 @@ async function handleFetch(request, env, ctx) {
             continue; // server version is newer, skip
           }
           const newStage = row.stage || 'contacted';
+          let kept; try { kept = typeof row.data === 'string' ? JSON.parse(row.data) : row.data; } catch (e) { kept = null; }
+          if (!kept || typeof kept !== 'object' || Array.isArray(kept)) kept = {};
+          row.data = cleanBirthday(kept);
           // "No more messages" from the customer survives any edit by the owner
           if (existing && existing.opted) {
-            let kept; try { kept = typeof row.data === 'string' ? JSON.parse(row.data) : (row.data || {}); } catch (e) { kept = {}; }
             kept.optedOut = existing.opted; if (existing.removal) kept.askedRemoval = existing.removal;
-            row.data = kept;
           }
           stmts.push(env.DB.prepare(
             `INSERT INTO customers (firm_code, id, name, phone, kind, stage, source, value, next_action_at, data, created_at, updated_at, deleted_at, synced_at)
@@ -17141,7 +17164,7 @@ async function handleFetch(request, env, ctx) {
             row.name || '', row.phone || '', row.kind || '',
             newStage, row.source || 'manual',
             row.value || 0, row.next_action_at || null,
-            typeof row.data === 'string' ? row.data : JSON.stringify(row.data || {}),
+            JSON.stringify(row.data),
             row.created_at || now, row.updated_at || now,
             null,
             now  // synced_at: server-stamped
@@ -17152,9 +17175,7 @@ async function handleFetch(request, env, ctx) {
             const before = await env.DB.prepare(
               "SELECT 1 FROM customer_events WHERE firm_code = ? AND customer_id = ? AND type = 'stage_change' AND to_stage IN ('won','joined') LIMIT 1"
             ).bind(session.firmCode, row.id).first();
-            let d = row.data;
-            try { if (typeof d === 'string') d = JSON.parse(d); } catch (e) { d = null; }
-            if (!before && existing) wonNow.push(d);
+            if (!before && existing) wonNow.push(row.data);
           }
           // Write event if stage changed
           // or if a new customer was added straight as Won (counted from the day they were added)
@@ -17762,7 +17783,8 @@ async function handleFetch(request, env, ctx) {
       if (!_bsName || _bsName.length < 2) return jsonResponse({ error: 'Your name is required' }, 400);
       if (!isValidEmail(_bsEmail)) return jsonResponse({ error: 'Enter a valid email address' }, 400);
       if (!/^[6-9]\d{9}$/.test(_bsPhone)) return jsonResponse({ error: 'Enter a valid 10-digit Indian mobile number' }, 400);
-      if (passwordProblem(_bsPwd)) return jsonResponse({ error: passwordProblem(_bsPwd) }, 400);
+      var _bsBad = passwordProblem(_bsPwd, { phone: _bsPhone, email: _bsEmail });
+      if (_bsBad) return jsonResponse({ error: _bsBad }, 400);
       if (consentProblem(_bsBody.consent)) return jsonResponse({ error: consentProblem(_bsBody.consent) }, 400);
       if (_bsPlan !== 'monthly' && _bsPlan !== 'yearly') return jsonResponse({ error: 'plan must be monthly or yearly' }, 400);
 
@@ -17913,7 +17935,8 @@ async function handleFetch(request, env, ctx) {
       if (!_sfName || _sfName.length < 2) return jsonResponse({ error: 'Your name is required' }, 400);
       if (!isValidEmail(_sfEmail)) return jsonResponse({ error: 'Enter a valid email address' }, 400);
       if (!/^[6-9]\d{9}$/.test(_sfPhone)) return jsonResponse({ error: 'Enter a valid 10-digit Indian mobile number' }, 400);
-      if (passwordProblem(_sfPwd)) return jsonResponse({ error: passwordProblem(_sfPwd) }, 400);
+      var _sfBad = passwordProblem(_sfPwd, { phone: _sfPhone, email: _sfEmail });
+      if (_sfBad) return jsonResponse({ error: _sfBad }, 400);
       if (consentProblem(_sfBody.consent)) return jsonResponse({ error: consentProblem(_sfBody.consent) }, 400);
 
       /* Check email uniqueness */
