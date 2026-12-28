@@ -1,0 +1,21 @@
+{
+  "_note": "Cosy bakery, wooden-coloured table.",
+  "bg_top": "#5A3A2A",
+  "bg_bottom": "#3A241A",
+  "glow": "#E8B27A",
+  "glow_strength": 0.55,
+  "lights": 12,
+  "surface": "table",
+  "surface_top": "#B98556",
+  "surface_side": "#7E5433",
+  "shadow": "#1C0F08",
+  "shadow_strength": 0.6,
+  "text_align": "center",
+  "reel": {
+    "zoom": 1.09,
+    "drift": [
+      50,
+      -12
+    ]
+  }
+}

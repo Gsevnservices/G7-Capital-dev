@@ -1,0 +1,12 @@
+{
+  "_note": "Made-up shop for testing. accent = offer badge and end card, accent2 = price tag. language: english or hinglish. festival: blank, or a name from engine/caption.py.",
+  "name": "रंगोली Boutique",
+  "city": "Jaipur",
+  "language": "english",
+  "handle": "@rangoli.demo",
+  "accent": "#1F5C57",
+  "accent2": "#E2B04A",
+  "category": "fashion",
+  "default_offer": "NEW",
+  "festival": ""
+}

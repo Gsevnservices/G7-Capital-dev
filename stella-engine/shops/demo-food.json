@@ -1,0 +1,12 @@
+{
+  "_note": "Made-up shop for testing. accent = offer badge and end card, accent2 = price tag. language: english or hinglish. festival: blank, or a name from engine/caption.py.",
+  "name": "Meetha Bakery",
+  "city": "Pune",
+  "language": "english",
+  "handle": "@meethabakery.demo",
+  "accent": "#7A3B1D",
+  "accent2": "#F0C987",
+  "category": "food",
+  "default_offer": "NEW",
+  "festival": ""
+}

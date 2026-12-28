@@ -1,0 +1,21 @@
+{
+  "_note": "Plain studio wall, the garment hangs.",
+  "bg_top": "#EFE6E1",
+  "bg_bottom": "#D8C5BE",
+  "glow": "#FFFAF5",
+  "glow_strength": 0.7,
+  "lights": 0,
+  "surface": "wall",
+  "surface_top": "#EFE6E1",
+  "surface_side": "#D8C5BE",
+  "shadow": "#33211F",
+  "shadow_strength": 0.45,
+  "text_align": "left",
+  "reel": {
+    "zoom": 1.07,
+    "drift": [
+      40,
+      -24
+    ]
+  }
+}

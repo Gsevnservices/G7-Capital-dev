@@ -1,0 +1,7 @@
+# Exact versions that were tested together (Python 3.14, Apple Silicon Mac).
+pillow==13.0.0
+numpy==2.5.5
+opencv-python-headless==5.1.0.95
+rembg[cpu]==2.0.98
+# Joins Hindi letters correctly. The ready-made Pillow package cannot do this by itself.
+uharfbuzz==0.57.0

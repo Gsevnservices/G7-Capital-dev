@@ -1,0 +1,21 @@
+{
+  "_note": "Bright and fresh, wide counter.",
+  "bg_top": "#FFF3CF",
+  "bg_bottom": "#FFD983",
+  "glow": "#FFFFFF",
+  "glow_strength": 0.7,
+  "lights": 9,
+  "surface": "table",
+  "surface_top": "#FFFFFF",
+  "surface_side": "#E9E4D8",
+  "shadow": "#3A2C10",
+  "shadow_strength": 0.5,
+  "text_align": "center",
+  "reel": {
+    "zoom": 1.1,
+    "drift": [
+      -56,
+      0
+    ]
+  }
+}

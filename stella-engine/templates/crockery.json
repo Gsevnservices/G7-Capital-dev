@@ -1,0 +1,21 @@
+{
+  "_note": "Warm home look, round stand.",
+  "bg_top": "#E9DFD2",
+  "bg_bottom": "#CDB9A3",
+  "glow": "#FFF6E8",
+  "glow_strength": 0.75,
+  "lights": 7,
+  "surface": "plinth",
+  "surface_top": "#F4ECE1",
+  "surface_side": "#D9C8B4",
+  "shadow": "#2E2118",
+  "shadow_strength": 0.55,
+  "text_align": "center",
+  "reel": {
+    "zoom": 1.09,
+    "drift": [
+      -50,
+      -14
+    ]
+  }
+}
