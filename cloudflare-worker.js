@@ -1048,10 +1048,17 @@ async function sha256Hex(text) {
 }
 function longToken() { return (crypto.randomUUID() + crypto.randomUUID()).replace(/-/g, ''); }
 
+/* Closed by its owner? Asks the database, which knows at once: a KV record can stay
+   out of date for a minute. If the database is down, the KV check still applies. */
+async function isClosedNow(env, firmCode) {
+  if (!env.DB) return false;
+  try { return !!(await env.DB.prepare("SELECT 1 FROM closures WHERE firm_code = ?").bind(firmCode).first()); }
+  catch (e) { return false; }
+}
 /* Is this account closed or deleted? Then its public pages stop taking new people. */
 async function firmIsClosed(env, firmCode) {
   var u = await env.G7_KV.get('auth:users:' + firmCode, 'json');
-  return !u || !!u.deleted_at;
+  return !u || !!u.deleted_at || await isClosedNow(env, firmCode);
 }
 /* The phone number the business gave, for its own customers to write to */
 async function firmContact(env, firmCode) {
@@ -2596,7 +2603,8 @@ function scrubText(t) {
     .replace(/\bBearer\s+[^\s"',]+/gi, 'Bearer [token]')
     .replace(/\b(sk-ant-|rzp_(?:live|test)_|re_|AIza)[A-Za-z0-9_\-]{6,}/g, '[key]')
     .replace(/([?&](?:token|t|key|sig|s|g|f|password)=)[^&\s"']+/gi, '$1[hidden]')
-    .replace(/eyJ[A-Za-z0-9_\-]{10,}(\.[A-Za-z0-9_\-]+)*/g, '[token]')
+    .replace(/eyJ[A-Za-z0-9_\-]{5,}(\.[A-Za-z0-9_\-]+)*/g, '[token]')
+    .replace(/\b[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}\.[A-Za-z0-9_\-]{10,}/g, '[token]')
     .replace(/\b[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}\b/gi, '[token]')
     .replace(/[a-f0-9]{32,}/gi, '[hash]')
     .replace(/(^|[^\d.])(\+?\d{10,14})(?!\d)/g, '$1[phone]')
@@ -2619,7 +2627,8 @@ async function dropFirmNames(env, firmCode, msg) {
     var u = await env.G7_KV.get('auth:users:' + firmCode, 'json') || {};
     [u.firmName, u.contactName, u.name].forEach(function(n) {
       n = String(n || '').trim();
-      if (n.length >= 3) msg = msg.split(n).join('[name]');
+      /* Whole words, in any mix of capitals */
+      if (n.length >= 3) msg = msg.replace(new RegExp('(?<![\\p{L}\\p{N}])' + n.replace(/[.*+?^${}()|[\]\\\/-]/g, function(c) { return c === '-' ? '\\x2d' : '\\' + c; }) + '(?![\\p{L}\\p{N}])', 'giu'), '[name]');
     });
   } catch (e) {}
   return msg;
@@ -2643,8 +2652,10 @@ async function errorHash(source, route, kind, message) {
 async function recordError(env, opts) {
   var msg = sanitizeErrorMsg(await dropFirmNames(env, opts.firmCode, String(opts.message || '')));
   var day = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
-  var hash = await errorHash(opts.source, opts.route, opts.kind, msg);
-  var logObj = { _err: true, day: day, source: opts.source, route: opts.route,
+  /* Page or route name only: nothing after ? or #, where links carry their secrets */
+  var route = scrubText(String(opts.route || '').split(/[?#]/)[0]).slice(0, 120);
+  var hash = await errorHash(opts.source, route, opts.kind, msg);
+  var logObj = { _err: true, day: day, source: opts.source, route: route,
     firm: opts.firmCode || '', kind: opts.kind, message: msg, hash: hash };
   logLine(logObj);
   if (!env.DB) return;
@@ -2661,7 +2672,7 @@ async function recordError(env, opts) {
         "VALUES (?, ?, ?, ?, ?, ?, ?) " +
         "ON CONFLICT (day, hash) DO UPDATE SET count = count + 1, " +
         "last_at = strftime('%Y-%m-%dT%H:%M:%fZ','now')"
-      ).bind(day, opts.source || 'worker', opts.route || '', opts.firmCode || '',
+      ).bind(day, opts.source || 'worker', route, opts.firmCode || '',
         opts.kind || '', msg, hash).run();
     }
   } catch (e) {
@@ -3234,7 +3245,7 @@ async function validateSession(request, env) {
 
   // ── Soft-deleted accounts: block all requests ──
   var _vsUser = await env.G7_KV.get('auth:users:' + session.firmCode, 'json');
-  if (_vsUser && _vsUser.deleted_at) {
+  if ((_vsUser && _vsUser.deleted_at) || await isClosedNow(env, session.firmCode)) {
     await env.G7_KV.delete('auth:sessions:' + token);
     return null;
   }
@@ -12079,6 +12090,7 @@ async function handleFetch(request, env, ctx) {
     if (request.method === 'POST' && path === '/my-data/download') {
       var _mcBody = await readJsonBody(request);
       if (!env.DB) return jsonResponse({ error: 'Database not available' }, 500);
+      if (await addCount(env, 'mydata:ip:' + (request.headers.get('cf-connecting-ip') || 'unknown'), 1, 3600) > 30) return jsonResponse({ error: 'Too many tries. Please wait an hour.' }, 429);
       var _mcHash = await sha256Hex(String(_mcBody.token || ''));
       if (await addCount(env, 'mydata:link:' + _mcHash.slice(0, 16), 1, 3600) > 10) return jsonResponse({ error: 'Too many tries. Please wait an hour.' }, 429);
       var _mcRec = await env.G7_KV.get('mydata:' + _mcHash, 'json');
@@ -12107,6 +12119,7 @@ async function handleFetch(request, env, ctx) {
 
     // ── GET /me/info?f= or ?g= — business name for the "my details" page ──
     if (request.method === 'GET' && path === '/me/info') {
+      if (env.DB && await addCount(env, 'meinfo:ip:' + (request.headers.get('cf-connecting-ip') || 'unknown'), 1, 86400) > 300) return jsonResponse({ error: 'Too many requests today. Please try again tomorrow.' }, 429);
       var _miFirm = await firmOfPublicCode(env, url.searchParams.get('f') || '', url.searchParams.get('g') || '');
       return _miFirm ? jsonResponse({ businessName: _miFirm.name }) : jsonResponse({ error: 'not found' }, 404);
     }
@@ -12529,7 +12542,7 @@ async function handleFetch(request, env, ctx) {
       }
 
       /* Block soft-deleted firms */
-      if (user.deleted_at) {
+      if (user.deleted_at || await isClosedNow(env, normalizedCode)) {
         return jsonResponse({ error: 'account_deleted', message: 'This account has been deleted.' }, 403);
       }
 
@@ -17609,7 +17622,7 @@ async function handleFetch(request, env, ctx) {
       if (_rjPhoneCount >= 10) return jsonResponse({ error: 'This number was already used many times today. Please try again tomorrow.' }, 429);
 
       var _rjNow = new Date().toISOString();
-      var _rjNotice = customerNotice('join', _rjData.businessName, await firmContact(env, _rjFirm)), _rjToken = '';
+      var _rjNotice = customerNotice('join', _rjData.businessName, await firmContact(env, _rjFirm));
 
       /* Increment rate limits */
       await kvPut(env, _rjIpKey, String(_rjIpCount + 1), { expirationTtl: 2 * 86400 });
@@ -17617,8 +17630,6 @@ async function handleFetch(request, env, ctx) {
       await kvPut(env, _rjCodeKey, String(_rjCodeCount + 1), { expirationTtl: 2 * 86400 });
 
       /* Dedup by phone: check if this phone already exists for this firm */
-      var _rjReturning = false;
-      var _rjVisits = 1;
       if (env.DB) {
         try {
           var _rjExisting = await env.DB.prepare(
@@ -17631,18 +17642,12 @@ async function handleFetch(request, env, ctx) {
             try { _rjOldData = JSON.parse(_rjExisting.data || '{}'); } catch (e) { _rjOldData = {}; }
             _rjOldData.visits = (_rjOldData.visits || 1) + 1;
             _rjOldData.lastVisitAt = _rjNow;
-            _rjVisits = _rjOldData.visits;
-            if (_rjBirthday && !_rjOldData.birthday) _rjOldData.birthday = _rjBirthday;
-            /* They agreed again after asking to stop: messages are fine again */
-            var _rjAgain = !!_rjOldData.optedOut;
-            delete _rjOldData.optedOut; delete _rjOldData.askedRemoval;
-            _rjOldData.consentAt = _rjNow;
-            delete _rjOldData.consentText;
+            /* Anyone can type this number, so a repeat join only counts a visit.
+               It never changes the saved name, and never undoes "stop messages". */
             await env.DB.prepare(
-              "UPDATE customers SET name = ?, data = ?, updated_at = datetime('now'), synced_at = datetime('now') WHERE firm_code = ? AND id = ?"
-            ).bind(_rjName, JSON.stringify(_rjOldData), _rjFirm, _rjExisting.id).run();
-            await saveConsent(env, _rjFirm, 'customer', _rjExisting.id, _rjNotice, _rjNow, _rjAgain);
-            _rjReturning = true;
+              "UPDATE customers SET data = ?, updated_at = datetime('now'), synced_at = datetime('now') WHERE firm_code = ? AND id = ?"
+            ).bind(JSON.stringify(_rjOldData), _rjFirm, _rjExisting.id).run();
+            if (!_rjOldData.optedOut) await saveConsent(env, _rjFirm, 'customer', _rjExisting.id, _rjNotice, _rjNow);
           } else {
             /* New regular */
             var _rjId = 'reg_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
@@ -17661,15 +17666,15 @@ async function handleFetch(request, env, ctx) {
               "ON CONFLICT (firm_code, id) DO NOTHING"
             ).bind(_rjFirm, _rjId, _rjName, _rjPhone, JSON.stringify(_rjCustData)).run();
             await saveConsent(env, _rjFirm, 'customer', _rjId, _rjNotice, _rjNow);
-            _rjToken = await newCustomerLink(env, _rjFirm, _rjId);
           }
         } catch (e) {
           return jsonResponse({ error: 'Could not save. Please try again.' }, 500);
         }
       }
 
-      /* The private link is only for a new entry: a number typed by somebody else must not open its details */
-      return jsonResponse({ ok: true, returning: _rjReturning, visits: _rjVisits, detailsToken: _rjToken });
+      /* The same answer for a new and a known number: this page must never tell
+         a stranger who is on a shop's list. So no visit count and no private link. */
+      return jsonResponse({ ok: true });
     }
 
     // ── ROUTE — POST /log/client-error ────────────────────────────────────────
@@ -18674,6 +18679,7 @@ async function handleFetch(request, env, ctx) {
       if (!_srUser) return jsonResponse({ error: 'firm_not_found' }, 404);
       delete _srUser.deleted_at;
       await kvPut(env, 'auth:users:' + _srFirm, JSON.stringify(_srUser));
+      if (env.DB) await env.DB.prepare("DELETE FROM closures WHERE firm_code = ?").bind(_srFirm).run(); /* no longer closed */
       var _srActions = ['deleted_at_cleared'];
 
       /* Restore billing + morningEmail from pre-delete state */
@@ -18711,6 +18717,12 @@ async function handleFetch(request, env, ctx) {
 
 export default {
   async fetch(request, env, ctx) {
+    /* Always https: a plain http address is sent to the secure one (not on your own computer) */
+    var _u = new URL(request.url);
+    if (_u.protocol === 'http:' && _u.hostname !== 'localhost' && _u.hostname !== '127.0.0.1') {
+      _u.protocol = 'https:';
+      return new Response(null, { status: 308, headers: { Location: _u.toString() } });
+    }
     return withCors(await handleFetch(request, env, ctx), request, env);
   },
 

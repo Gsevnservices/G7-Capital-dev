@@ -220,12 +220,8 @@ async function submitJoin() {
     }
 
     /* Show success */
-    keepDetailsToken(code, d.detailsToken);
     document.getElementById('joinForm').style.display = 'none';
     document.getElementById('joinSuccess').style.display = 'block';
-    if (d.returning) {
-      document.getElementById('successText').textContent = 'Welcome back! Visit #' + (d.visits || 2) + ' recorded.';
-    }
   } catch (e) {
     errEl.textContent = 'Network error. Please try again.';
     errEl.style.display = 'block';
