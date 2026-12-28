@@ -100,7 +100,7 @@ Already in `wrangler.toml` top-level `[vars]`:
 | `SITE_URL` | `https://gsevnservices.in` | Site URL |
 | `RAZORPAY_PLAN_MONTHLY` | `plan_UFtjID2pLF9UGm` | Razorpay live monthly plan ID. `/billing/start` reads this first, KV `billing:plan:monthly` as fallback. |
 | `CRON_BUDGET_MS` | `600000` | 10-minute wall-time budget for inline cron fallback |
-| `COST_CAP_FIRM` | `0.25` | Max API cost per firm per IST day ($). One-time Opus intelligence run (signup/activation) is excluded — it uses separate cost buckets (`day:activation`, `day:signup`). Scheduled Opus upgrades and route refreshes are excluded too (`day:intelligence`). |
+| `COST_CAP_FIRM` | `0.25` | Max API cost per firm per IST day ($). One-time Opus intelligence run (signup/activation) is excluded — it uses separate cost buckets (`day:activation`, `day:signup`). Scheduled Opus upgrades and route refreshes are excluded too (`day:intelligence`), and so is the Monday Google rank check (`day:rank`). |
 
 **Not set (intentional):** `ENVIRONMENT` is undefined in prod. This gates dev-only routes (they return 403/404 when `ENVIRONMENT !== 'dev'`).
 

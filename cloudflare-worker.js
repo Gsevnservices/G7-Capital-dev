@@ -657,7 +657,8 @@ async function featureIncrement(env, gate) {
 
 /* Read cost from D1 (preferred) or KV fallback.
    Exact match on day: side buckets like '{day}:intelligence', '{day}:activation',
-   '{day}:signup' and '{day}:sim' are never counted toward a cap. */
+   '{day}:signup', '{day}:rank' (Monday Google check) and '{day}:sim' are never
+   counted toward a cap. */
 async function getCostForDay(env, day, firmCode) {
   if (env.DB) {
     try {
@@ -17932,10 +17933,10 @@ export default {
               } catch (e) {}
               await fetchOwnReviews(env, _rptRFirm, _rptRProfile, _rptRLang, _rptRCost, _rptRRes ? _rptRRes.ownDetails : null);
               await runCompetitorSnapshot(env, _rptRFirm, _rptRProfile, _rptRRes.searchResults, _rptRCost);
-              await flushCost(env, _rptDay, _rptRFirm, _rptRCost);
+              await flushCost(env, _rptDay + ':rank', _rptRFirm, _rptRCost);
               _rptRnkReport.push({ firm: _rptRFirm, status: 'ok', costUsd: _rptRCost.usd, ms: Date.now() - _rptRt0 });
             } catch (e) {
-              await flushCost(env, _rptDay, _rptRFirm, _rptRCost);
+              await flushCost(env, _rptDay + ':rank', _rptRFirm, _rptRCost);
               _rptRnkReport.push({ firm: _rptRFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _rptRt0 });
             }
           }
@@ -18484,7 +18485,9 @@ export default {
             _rankReport.push({ firm: _rFirm, status: 'error', error: String(e.message || e).slice(0, 200), ms: Date.now() - _rt0 });
             try { await recordError(env, { source: 'worker', route: 'cron/rank', firmCode: _rFirm, kind: 'rank_check', message: String(e.message || e) }); } catch(e2) {}
           }
-          await flushCost(env, day, _rFirm, _rCost);
+          /* Scout's own weekly work: booked under '{day}:rank', so it never uses up the
+             firm's daily limit and Ask Scout and the check-in keep working on Mondays. */
+          await flushCost(env, day + ':rank', _rFirm, _rCost);
         }
       }
       report.rank = _rankReport;

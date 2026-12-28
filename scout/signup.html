@@ -3,12 +3,21 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Sign Up — G7 Scout</title>
+<title>Create your Scout account | G7 Capital</title>
+<meta name="description" content="Answer 3 questions. See how many businesses near you could become customers, with one lead free.">
+<meta property="og:title" content="Get your free Scout analysis">
+<meta property="og:description" content="Answer 3 questions. See how many businesses near you could become customers, with one lead free.">
+<meta property="og:type" content="website">
+<meta property="og:site_name" content="G7 Capital">
+<meta property="og:image" content="https://gsevnservices.in/assets/scout/share.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=58"></script>
+<script src="../assets/scout.js?v=59"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
 *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
@@ -31,46 +40,53 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
 .nav-logo{font-family:'Cormorant Garamond',serif;font-size:20px;font-weight:300;letter-spacing:.25em;text-transform:uppercase;color:var(--white);text-decoration:none}
 .nav-logo em{font-style:normal;color:var(--gold)}
 .nav-right{display:flex;align-items:center;gap:32px}
-.nav-link{font-size:10px;letter-spacing:.18em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .3s}
+.nav-link{font-size:12px;letter-spacing:.18em;text-transform:uppercase;color:var(--grey1);text-decoration:none;transition:color .3s}
 .nav-link:hover{color:var(--white)}
+.nav-logo,.nav-link,.login-link a{display:inline-flex;align-items:center;min-height:44px}
+.nav-logo{gap:.35em}
+.login-link a{min-width:44px;justify-content:center}
 @media(max-width:768px){nav{padding:0 24px}}
+/* The phone Menu button comes from scout.js: make it easy to tap and read here */
+nav .scout-menu-btn{min-height:44px;font-size:12px;letter-spacing:.1em;padding:0 18px}
+@media(max-width:700px){nav .nav-right .nav-link{font-size:14px;min-height:48px;padding:14px 0}}
+.pay-refund{font-size:13px;line-height:1.6;color:var(--grey1);text-align:center;margin-top:12px}
 
 /* Page layout */
 .page{margin-top:80px;display:flex;justify-content:center;padding:40px 24px 60px}
 .card{width:100%;max-width:390px;background:var(--black2);border:1px solid var(--border2);padding:36px 28px}
 
 /* Header */
-.eyebrow{font-size:9px;letter-spacing:.25em;text-transform:uppercase;color:var(--gold);margin-bottom:16px}
+.eyebrow{font-size:12px;letter-spacing:.25em;text-transform:uppercase;color:var(--gold);margin-bottom:16px}
 .page-heading{font-family:'Cormorant Garamond',serif;font-size:28px;font-weight:300;line-height:1.2;color:var(--white);margin-bottom:8px}
 .page-sub{font-size:13px;color:var(--grey1);line-height:1.6;margin-bottom:28px}
 
 /* Plan badge */
-.plan-badge{display:inline-block;font-size:10px;letter-spacing:.12em;text-transform:uppercase;background:rgba(224,146,47,0.12);color:var(--amber);padding:6px 14px;border:1px solid rgba(224,146,47,0.3);margin-bottom:24px}
+.plan-badge{display:inline-block;font-size:12px;letter-spacing:.12em;text-transform:uppercase;background:rgba(224,146,47,0.12);color:var(--amber);padding:6px 14px;border:1px solid rgba(224,146,47,0.3);margin-bottom:24px}
 
 /* Form fields */
 .field{margin-bottom:18px}
-.field label{display:block;font-size:9px;letter-spacing:.2em;text-transform:uppercase;color:var(--grey2);margin-bottom:6px}
-.field input{width:100%;background:var(--black);border:1px solid var(--border2);color:var(--white);font-family:'Tenor Sans',sans-serif;font-size:14px;padding:12px 14px;outline:none;transition:border-color .3s}
+.field label{display:block;font-size:12px;letter-spacing:.2em;text-transform:uppercase;color:var(--grey1);margin-bottom:6px}
+.field input{width:100%;background:var(--black);border:1px solid var(--border2);color:var(--white);font-family:'Tenor Sans',sans-serif;font-size:16px;min-height:46px;padding:12px 14px;outline:none;transition:border-color .3s}
 .field input:focus{border-color:var(--border)}
-.field input::placeholder{color:var(--grey2);font-size:13px}
-.field .hint{font-size:11px;color:var(--grey2);margin-top:4px}
-.field .err{font-size:11px;color:#C45A5A;margin-top:4px;display:none}
+.field input::placeholder{color:var(--grey1);font-size:13px}
+.field .hint{font-size:12px;color:var(--grey1);margin-top:4px}
+.field .err{font-size:12px;color:#C45A5A;margin-top:4px;display:none}
 
 /* Honeypot — invisible to users, bots fill it in */
 .hp{position:absolute;left:-9999px;height:0;width:0;overflow:hidden;opacity:0;pointer-events:none}
 
 /* Submit button */
-.submit-btn{display:block;width:100%;background:var(--amber);color:var(--black);font-family:'Tenor Sans',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px;border:none;cursor:pointer;transition:all .3s;margin-top:24px}
+.submit-btn{display:block;width:100%;background:var(--amber);color:var(--black);font-family:'Tenor Sans',sans-serif;font-size:12px;letter-spacing:.18em;text-transform:uppercase;padding:16px;border:none;cursor:pointer;transition:all .3s;margin-top:24px}
 .submit-btn:hover{background:var(--amber-l);transform:translateY(-2px)}
 .submit-btn:disabled{opacity:.5;cursor:not-allowed;transform:none}
 
 /* Status message */
-.status-msg{text-align:center;font-size:12px;color:var(--grey2);padding:12px 0;display:none;line-height:1.5}
+.status-msg{text-align:center;font-size:12px;color:var(--grey1);padding:12px 0;display:none;line-height:1.5}
 .status-msg.error{color:#C45A5A}
 .status-msg.success{color:var(--gold)}
 
 /* Login link */
-.login-link{text-align:center;font-size:12px;color:var(--grey2);margin-top:20px}
+.login-link{text-align:center;font-size:12px;color:var(--grey1);margin-top:20px}
 .login-link a{color:var(--gold);text-decoration:none;border-bottom:1px solid rgba(201,168,76,0.4)}
 .login-link a:hover{color:var(--gold-l)}
 
@@ -82,7 +98,7 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
 .success-heading{font-family:'Cormorant Garamond',serif;font-size:28px;font-weight:300;color:var(--white);margin-bottom:12px}
 .success-sub{font-size:13px;color:var(--grey1);line-height:1.6;margin-bottom:8px}
 .success-email{font-size:14px;color:var(--gold);margin-bottom:28px}
-.success-btn{display:inline-block;background:var(--amber);color:var(--black);font-family:'Tenor Sans',sans-serif;font-size:11px;letter-spacing:.18em;text-transform:uppercase;padding:16px 40px;text-decoration:none;transition:all .3s}
+.success-btn{display:inline-block;background:var(--amber);color:var(--black);font-family:'Tenor Sans',sans-serif;font-size:12px;letter-spacing:.18em;text-transform:uppercase;padding:16px 40px;text-decoration:none;transition:all .3s}
 .success-btn:hover{background:var(--amber-l);transform:translateY(-2px)}
 </style>
 </head>
@@ -102,7 +118,7 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
   <div class="card">
     <div class="eyebrow">Create your account</div>
     <h1 class="page-heading">Start getting customers</h1>
-    <p class="page-sub">Set up takes 2 minutes. Your first leads arrive tomorrow morning.</p>
+    <p class="page-sub" id="pageSub">Creating your account takes 2 minutes. Setup takes about 15 minutes, once.</p>
 
     <!-- Plan badge — filled by JS -->
     <div class="plan-badge" id="planBadge">Monthly — ₹3,000/month</div>
@@ -153,6 +169,7 @@ nav{position:fixed;top:0;left:0;right:0;z-index:999;display:flex;align-items:cen
       <div class="status-msg" id="statusMsg"></div>
 
       <button type="submit" class="submit-btn" id="submitBtn">Create account & pay</button>
+      <div class="pay-refund" id="payRefund">First payment fully refundable within 7 days, once per account.</div>
     </form>
 
     <div class="login-link">
@@ -209,6 +226,8 @@ document.addEventListener('mousemove', function(e) {
     badge.style.color = '#C9A84C';
     badge.style.borderColor = 'rgba(201,168,76,0.3)';
     btn.textContent = 'Get my free analysis';
+    document.getElementById('pageSub').textContent = 'Answer 3 questions. See how many businesses near you could become customers, with one lead free.';
+    document.getElementById('payRefund').style.display = 'none'; /* nothing to pay */
   } else {
     badge.textContent = 'Monthly — ₹3,000/month';
   }

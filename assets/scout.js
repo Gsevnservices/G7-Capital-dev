@@ -2274,7 +2274,6 @@ function buildScoutUserMessage(d) {
 
 /* Single source of truth for plan copy — matches landing page. */
 var SCOUT_PLAN = {
-  upgradeLabel: 'Paid plan \u2014 talk to us for pricing',
   upgradeEmail: 'gsevnservices@gmail.com',
   featureLabels: {
     ask: 'Ask Scout',
