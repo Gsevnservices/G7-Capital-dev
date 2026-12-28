@@ -271,9 +271,21 @@ The `scout/` HTML pages (landing, today, setup, settings, pipeline, terms, priva
 
 **Workflow:**
 1. All development happens on `main` branch locally
-2. After prod pushes are re-enabled (section 10): `git push prod main`
+2. After prod pushes are re-enabled (section 10): push the site files only (see "Never publish" below)
 3. GitHub Pages auto-deploys all scout/ pages to `gsevnservices.in`
 4. `assets/env.js` routes `gsevnservices.in` hostname to the prod Worker URL
+
+**Never publish.** GitHub Pages serves every file in the repo to anyone who types its address. These must never be on the public site:
+
+- `CLAUDE.md`
+- `docs/`
+- `wrangler.toml`
+- `migrations/`
+- `scripts/`
+- `tests/`
+- `cloudflare-worker.js` (the worker file)
+
+A plain `git push prod main` publishes all of them, so do not use it as it stands. Until the Cloudflare move, push to prod only from a branch made from `prod/main` that holds the site files alone. After the move, publish only a folder with the site files. Afterwards, open each address above on `https://gsevnservices.in/` and check it says 404. A file that was public once stays readable in the repo's history until the repo is private.
 
 **Dev site:** Separate repo `Gsevnservices/G7-Capital-dev`, deployed via `devlocal` branch push. URL: `gsevnservices.github.io/G7-Capital-dev`.
 
@@ -624,7 +636,11 @@ Known small faults, left on purpose until after launch.
 
 2. **Prod cron runs full schedule.** First deploy will trigger news generation, digest, creators, rank, expire cycles immediately on the next 30-min mark. If no firms exist in prod KV, these are no-ops, but monitor the first few runs.
 
-3. **CORS is `Access-Control-Allow-Origin: *`.** Any website can call the API. Auth is session-token-based, so this is acceptable but worth noting.
+3. **CORS.** Browsers may read the API only from `https://gsevnservices.in` and `https://www.gsevnservices.in` on prod, and only from `https://gsevnservices.github.io` on dev. The dev origin covers every GitHub Pages site of the same account, because an origin has no folder. A new site address must be added to `CORS_PROD` in the worker first, or the site stops working there.
+
+3b. **Page rules (CSP) are a stopgap.** Every page carries a `<meta>` rule that limits what it loads and where it can send data. It still allows inline scripts, and a `<meta>` rule cannot stop other sites from framing the page. Real headers come with the Cloudflare move. A new outside service must be added to the rule of the page that uses it. Before launch, make one test-mode payment on dev and check the Razorpay window opens and closes normally.
+
+3c. **Passwords.** Stored with PBKDF2-SHA256, a random salt and 100,000 rounds. That is the most Cloudflare Workers allows: on 28 December 2026 we ran it on Cloudflare's own servers, and 100,001 rounds was refused ("iteration counts above 100000 are not supported"). It works on a computer with `wrangler dev`, so test this only on Cloudflare. OWASP advises 600,000 rounds, so the 10-character minimum, the block on the 10,000 most common passwords and the login limits carry more of the weight.
 
 4. **Admin brute-force protection.** All `/admin/*` routes have KV-based rate limiting: 5 wrong passwords from one IP in a 15-minute window → that IP is blocked for 1 hour. KV keys: `admin:block:{ip}` (1h TTL) and `admin:fails:{ip}` (15min TTL). No rate limiting on non-admin routes beyond cost caps — monitor for abuse after launch.
 

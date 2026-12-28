@@ -2,11 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<script src="../assets/page-guard.js?v=1"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Privacy Policy — Scout · G7 Capital</title>
 <meta name="description" content="What Scout collects, who it is shared with and how to have it deleted.">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23080808'/%3E%3Ctext y='.9em' font-size='70' font-family='serif' fill='%23E0922F'%3EG%3C/text%3E%3C/svg%3E">
 <script src="../assets/scout-site.js?v=2"></script>
 <style>
@@ -82,7 +85,7 @@ footer{border-top:1px solid var(--border2);padding:32px;text-align:center}
     <li><strong>Cloudflare</strong> — hosting and data storage</li>
     <li><strong>Google (Places)</strong> — finding businesses near you. We send search words, your area, and your business listing</li>
     <li><strong>Anthropic (AI)</strong> — writing your analysis, recommendations, and messages from the business details you enter</li>
-    <li><strong>Razorpay (payments)</strong> — taking payments and making refunds. We do not see or store your card details</li>
+    <li><strong>Razorpay (payments)</strong> — taking payments and making refunds. You type your card or UPI details into Razorpay's own window, so they never reach us. We keep only the payment's ID, amount, date and status</li>
     <li><strong>Resend (email)</strong> — sending Scout's emails to your email address</li>
   </ul>
   <p>Data may be transferred to servers outside India for processing. We use providers with strong security and privacy practices.</p>

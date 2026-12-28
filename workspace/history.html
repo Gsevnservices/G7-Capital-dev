@@ -2,16 +2,20 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="../assets/page-guard.js?v=1"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Deal History — G7 Workspace</title>
 
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
 
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/alex-master-v1.js?v=16"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/workspace.js?v=17"></script>
+<script src="../assets/workspace.js?v=18"></script>
 
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 
@@ -714,7 +718,7 @@ function scoreCellHtml(score) {
   if (score === null || score === undefined)
     return '<span class="score-cell score-none">—</span>';
   var cls = score >= 70 ? 'score-high' : score >= 40 ? 'score-mid' : 'score-low';
-  return '<span class="score-cell ' + cls + '">' + score + '</span>';
+  return '<span class="score-cell ' + cls + '">' + escHtml(score) + '</span>';
 }
 
 
@@ -888,12 +892,12 @@ function renderTable(deals) {
       ? '<span class="risk-cell risk-high" title="' + escHtml(risk) + '">' + escHtml(risk.slice(0,40)) + (risk.length>40?'…':'') + '</span>'
       : '<span class="risk-cell" style="color:var(--grey2)">—</span>';
 
-    html += '<tr data-id="' + deal.id + '" ' + act('viewDeal', deal.id) + '>';
+    html += '<tr data-id="' + escHtml(deal.id) + '" ' + act('viewDeal', deal.id) + '>';
     html += '<td>';
     html += '<span class="company-name">' + escHtml(deal.companyName) + '</span>';
     html += '<span class="company-source">' + escHtml(deal.source || '—') + '</span>';
     html += '</td>';
-    html += '<td style="white-space:nowrap;color:var(--grey2)">' + formatDate(deal.dateScreened) + '</td>';
+    html += '<td style="white-space:nowrap;color:var(--grey2)">' + escHtml(formatDate(deal.dateScreened)) + '</td>';
     html += '<td>' + statusBadgeHtml(deal._status) + '</td>';
     html += '<td style="text-align:center">' + scoreCellHtml(deal._score) + '</td>';
     html += '<td style="font-size:12px;color:var(--grey1)">' + escHtml(deal._valuation || '—') + '</td>';
@@ -930,7 +934,7 @@ function renderMobileCards(deals) {
       html += '<span style="font-family:\'Tenor Sans\',sans-serif;font-size:9px;letter-spacing:0.15em;text-transform:uppercase;color:#4CAF50;border:1px solid #4CAF50;padding:2px 8px;">Emailed</span>';
     }
     html += '</div>';
-    html += '<span class="deal-card-date">' + formatDate(deal.dateScreened) + ' · ' + escHtml(deal.source || '—') + '</span>';
+    html += '<span class="deal-card-date">' + escHtml(formatDate(deal.dateScreened)) + ' · ' + escHtml(deal.source || '—') + '</span>';
     html += '</div>';
   });
   container.innerHTML = html;
@@ -958,9 +962,9 @@ function renderCalibrationLog(log) {
   sorted.forEach(function(entry) {
     html += '<div class="calib-card">';
     html += '<div class="calib-header">';
-    html += '<span class="calib-num">Calibration #' + entry.calibrationNumber + '</span>';
+    html += '<span class="calib-num">Calibration #' + escHtml(entry.calibrationNumber) + '</span>';
     html += '<span class="calib-company">' + escHtml(entry.dealId ? getDealName(entry.dealId) : '—') + '</span>';
-    html += '<span class="calib-date">' + formatDate(entry.date) + '</span>';
+    html += '<span class="calib-date">' + escHtml(formatDate(entry.date)) + '</span>';
     html += '</div>';  // /calib-header
 
     html += '<div class="calib-body">';
@@ -1072,7 +1076,7 @@ function initReveal() {
 // HTML ESCAPE HELPER
 // ─────────────────────────────────────────────
 function escHtml(str) {
-  if (!str) return '';
+  if (!str && str !== 0) return '';
   return String(str)
     .replace(/&/g,'&amp;').replace(/</g,'&lt;')
     .replace(/>/g,'&gt;').replace(/"/g,'&quot;').replace(/'/g,'&#39;');

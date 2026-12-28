@@ -2,12 +2,16 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="../assets/page-guard.js?v=1"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Screening Note — G7 Workspace</title>
 
 <!-- Fonts -->
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
 
 <!-- Alex's system prompt (required by workspace.js) -->
 <script src="../assets/env.js?v=2"></script>
@@ -15,7 +19,7 @@
 <script src="../assets/auth.js?v=19"></script>
 
 <!-- Workspace engine: callAlex, saveDeal, parseAlexScore, etc. -->
-<script src="../assets/workspace.js?v=17"></script>
+<script src="../assets/workspace.js?v=18"></script>
 
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 
@@ -2206,8 +2210,8 @@ function parseAlexOutput(raw) {
 // ─────────────────────────────────────────────
 
 function escapeHtml(str) {
-  if (!str) return '';
-  return str
+  if (!str && str !== 0) return '';
+  return String(str)
     .replace(/&/g,'&amp;')
     .replace(/</g,'&lt;')
     .replace(/>/g,'&gt;')
@@ -2462,7 +2466,7 @@ function renderSections(data) {
         html += '<span class="dep-num">' + (idx + 1) + '</span>';
         html += '<div class="dep-body">';
         html += '<div class="dep-text">' + escapeHtml(item.text) + '</div>';
-        html += '<span class="confidence-pill ' + confCls + '">' + item.confidence + ' CONFIDENCE</span>';
+        html += '<span class="confidence-pill ' + confCls + '">' + escapeHtml(item.confidence) + ' CONFIDENCE</span>';
         html += '</div></div>';
       });
       html += '</div>';
@@ -2496,7 +2500,7 @@ function renderSections(data) {
                     data.informationGaps.confidence === 'MEDIUM' ? 'conf-medium' : 'conf-low';
       html += '<div class="confidence-row">';
       html += '<span class="conf-label">Confidence Rating</span>';
-      html += '<span class="confidence-pill ' + confCls + '">' + data.informationGaps.confidence + '</span>';
+      html += '<span class="confidence-pill ' + confCls + '">' + escapeHtml(data.informationGaps.confidence) + '</span>';
       html += '</div>';
     }
     html += '</div></div>';
@@ -2523,7 +2527,7 @@ function renderRedFlagsHtml(flags) {
     var cls = flag.severity === 'HIGH'   ? 'flag-high'   :
               flag.severity === 'MEDIUM' ? 'flag-medium' : 'flag-low';
     html += '<div class="flag-item ' + cls + '">';
-    html += '<span class="flag-sev">' + flag.severity + '</span>';
+    html += '<span class="flag-sev">' + escapeHtml(flag.severity) + '</span>';
     html += '<span class="flag-text">' + escapeHtml(flag.text) + '</span>';
     html += '</div>';
   });
@@ -2971,7 +2975,7 @@ function buildRiskDashboard(parsedData) {
     var raosLabel = raosLabelMatch ? raosLabelMatch[1].trim() : '';
     raosEl.innerHTML =
       '<div class="risk-raos-label">Risk-Adjusted Opportunity Score</div>' +
-      '<div class="risk-raos-value">' + raosMatch[1] + '/10</div>' +
+      '<div class="risk-raos-value">' + escapeHtml(raosMatch[1]) + '/10</div>' +
       (raosLabel
         ? '<div style="font-family:\'Tenor Sans\',sans-serif;font-size:11px;' +
           'letter-spacing:0.1em;text-transform:uppercase;' +
@@ -3240,10 +3244,10 @@ function showClarifyingInterface(pending) {
   var html = '';
   questions.forEach(function(q) {
     html += '<div class="cq-question-card">';
-    html += '  <div class="cq-q-label">Question ' + q.number + '</div>';
+    html += '  <div class="cq-q-label">Question ' + escapeHtml(q.number) + '</div>';
     html += '  <div class="cq-q-text">' + escapeHtml(q.text) + '</div>';
     html += '  <div class="cq-answer-label">Your Answer</div>';
-    html += '  <textarea class="cq-textarea" id="cqAnswer-' + q.number + '" placeholder="Your answer..." rows="3"></textarea>';
+    html += '  <textarea class="cq-textarea" id="cqAnswer-' + escapeHtml(q.number) + '" placeholder="Your answer..." rows="3"></textarea>';
     html += '</div>';
   });
   container.innerHTML = html;

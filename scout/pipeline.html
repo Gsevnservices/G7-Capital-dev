@@ -2,13 +2,17 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="../assets/page-guard.js?v=1"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Customers — Scout</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=59"></script>
+<script src="../assets/scout.js?v=60"></script>
 <script src="../assets/pipeline.js?v=34"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
@@ -556,8 +560,8 @@ async function renderLinks() {
       html += '<div style="font-size:11px;color:var(--grey2);margin-top:2px">' + escHtml(lk.kind || 'general') + '</div>';
       html += '</div>';
       html += '<div style="display:flex;gap:16px;font-size:12px;flex-shrink:0">';
-      html += '<div style="text-align:center"><div style="color:var(--amber);font-weight:600">' + (lk.taps_7d || 0) + '</div><div style="color:var(--grey2);font-size:10px">7d</div></div>';
-      html += '<div style="text-align:center"><div style="color:var(--amber);font-weight:600">' + (lk.taps_30d || 0) + '</div><div style="color:var(--grey2);font-size:10px">30d</div></div>';
+      html += '<div style="text-align:center"><div style="color:var(--amber);font-weight:600">' + (escHtml(lk.taps_7d) || 0) + '</div><div style="color:var(--grey2);font-size:10px">7d</div></div>';
+      html += '<div style="text-align:center"><div style="color:var(--amber);font-weight:600">' + (escHtml(lk.taps_30d) || 0) + '</div><div style="color:var(--grey2);font-size:10px">30d</div></div>';
       html += '</div></div>';
     });
     el.innerHTML = html;
@@ -841,7 +845,7 @@ async function grankInlineSearch() {
         'style="padding:10px 12px;margin-bottom:4px;background:var(--black3);border:1px solid var(--border2);cursor:pointer;transition:all .2s">' +
         '<div style="font-size:13px;color:var(--white)">' + escHtml(place.name) + '</div>' +
         '<div style="font-size:10px;color:var(--grey2);margin-top:2px">' +
-        (place.rating ? place.rating + '\u2605 (' + place.reviews + ' reviews) \u00b7 ' : '') +
+        (place.rating ? escHtml(place.rating) + '\u2605 (' + escHtml(place.reviews) + ' reviews) \u00b7 ' : '') +
         escHtml(place.primaryType || '') + '</div>' +
         '</div>';
     });
@@ -931,7 +935,7 @@ async function loadGoogleRank() {
         }
         html += '<tr>';
         html += '<td style="color:var(--grey1);font-size:11px">' + escHtml(r.query) + '</td>';
-        html += '<td><span class="grank-rank' + rankClass + '">' + rankDisplay + '</span>' + changeHtml + '</td>';
+        html += '<td><span class="grank-rank' + rankClass + '">' + escHtml(rankDisplay) + '</span>' + changeHtml + '</td>';
         html += '<td style="font-size:11px;color:var(--grey2)">' + (r.top3 || []).map(function(n) { return escHtml(n); }).join('<br>') + '</td>';
         html += '</tr>';
       });
@@ -942,10 +946,10 @@ async function loadGoogleRank() {
     /* ── Rating vs nearby ── */
     if (rd.rank) {
       html += '<div class="grank-rating-bar">';
-      html += '<div class="grank-rating-card"><div class="grank-rating-num">' + (rd.rank.ownRating || '\u2014') + '</div><div class="grank-rating-label">Your rating</div></div>';
-      html += '<div class="grank-rating-card"><div class="grank-rating-num">' + (rd.rank.ownReviews || 0) + '</div><div class="grank-rating-label">Your reviews</div></div>';
-      html += '<div class="grank-rating-card"><div class="grank-rating-num">' + (rd.rank.nearbyAvgRating || '\u2014') + '</div><div class="grank-rating-label">Nearby avg rating</div></div>';
-      html += '<div class="grank-rating-card"><div class="grank-rating-num">' + (rd.rank.nearbyAvgReviews || 0) + '</div><div class="grank-rating-label">Nearby avg reviews</div></div>';
+      html += '<div class="grank-rating-card"><div class="grank-rating-num">' + (escHtml(rd.rank.ownRating) || '\u2014') + '</div><div class="grank-rating-label">Your rating</div></div>';
+      html += '<div class="grank-rating-card"><div class="grank-rating-num">' + (escHtml(rd.rank.ownReviews) || 0) + '</div><div class="grank-rating-label">Your reviews</div></div>';
+      html += '<div class="grank-rating-card"><div class="grank-rating-num">' + (escHtml(rd.rank.nearbyAvgRating) || '\u2014') + '</div><div class="grank-rating-label">Nearby avg rating</div></div>';
+      html += '<div class="grank-rating-card"><div class="grank-rating-num">' + (escHtml(rd.rank.nearbyAvgReviews) || 0) + '</div><div class="grank-rating-label">Nearby avg reviews</div></div>';
       html += '</div>';
     }
 
@@ -954,8 +958,8 @@ async function loadGoogleRank() {
       var rg = rd.rank.reviewGoal;
       html += '<div class="grank-goal">';
       if (rg.needed > 0) {
-        html += '<div class="grank-goal-num">+' + rg.needed + ' reviews needed</div>';
-        html += '<div class="grank-goal-text">To match top-5 average (' + rg.top5Avg + ' reviews). Pace: ' + escHtml(rg.pace) + '</div>';
+        html += '<div class="grank-goal-num">+' + escHtml(rg.needed) + ' reviews needed</div>';
+        html += '<div class="grank-goal-text">To match top-5 average (' + escHtml(rg.top5Avg) + ' reviews). Pace: ' + escHtml(rg.pace) + '</div>';
       } else {
         html += '<div class="grank-goal-num" style="color:#4caf50">\u2713 Ahead of the pack</div>';
         html += '<div class="grank-goal-text">You have more reviews than the top-5 average.</div>';
@@ -1015,13 +1019,13 @@ async function loadGoogleRank() {
       html += '<div style="font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:var(--amber);margin-bottom:12px">Competitors This Week</div>';
       if (comp.newPlaces && comp.newPlaces.length > 0) {
         comp.newPlaces.forEach(function(np) {
-          html += '<div class="grank-comp-item grank-comp-new">\u2728 New: ' + escHtml(np.name) + ' (' + np.rating + '\u2605, ' + np.reviews + ' reviews)</div>';
+          html += '<div class="grank-comp-item grank-comp-new">\u2728 New: ' + escHtml(np.name) + ' (' + escHtml(np.rating) + '\u2605, ' + escHtml(np.reviews) + ' reviews)</div>';
         });
       }
       if (comp.ratingChanges && comp.ratingChanges.length > 0) {
         comp.ratingChanges.forEach(function(rc) {
           var arrow = rc.newRating > rc.oldRating ? '\u2191' : '\u2193';
-          html += '<div class="grank-comp-item grank-comp-change">' + arrow + ' ' + escHtml(rc.name) + ': ' + rc.oldRating + ' \u2192 ' + rc.newRating + '</div>';
+          html += '<div class="grank-comp-item grank-comp-change">' + arrow + ' ' + escHtml(rc.name) + ': ' + escHtml(rc.oldRating) + ' \u2192 ' + escHtml(rc.newRating) + '</div>';
         });
       }
       if (comp.topComplaint && comp.topComplaint.yourAngle) {
@@ -1124,10 +1128,10 @@ async function loadRegulars() {
         html += '<div style="display:flex;align-items:center;gap:12px;padding:10px 0;border-bottom:1px solid var(--border2);flex-wrap:wrap">';
         html += '<span style="font-size:13px;color:var(--white);min-width:100px">' + escHtml(reg.name) + '</span>';
         html += '<span style="font-size:11px;color:var(--grey2)">' + daysSince + ' days ago</span>';
-        html += '<span style="font-size:11px;color:var(--grey2)">' + reg.visits + ' visits</span>';
+        html += '<span style="font-size:11px;color:var(--grey2)">' + escHtml(reg.visits) + ' visits</span>';
         if (waNum.length === 10) {
           html += '<button class="grank-btn bring-back-btn" style="margin-left:auto;font-size:9px;padding:6px 12px" ' +
-            'data-name="' + escHtml(reg.name) + '" data-wa="' + waNum + '" data-id="' + escHtml(reg.id) + '">Bring Back</button>';
+            'data-name="' + escHtml(reg.name) + '" data-wa="' + escHtml(waNum) + '" data-id="' + escHtml(reg.id) + '">Bring Back</button>';
         }
         html += '</div>';
       });
@@ -1147,9 +1151,9 @@ async function loadRegulars() {
         var lastVisit = reg.lastVisitAt ? new Date(reg.lastVisitAt).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' }) : '—';
         html += '<tr>';
         html += '<td style="padding:6px 8px 6px 0;color:var(--white)">' + escHtml(reg.name) + '</td>';
-        html += '<td style="padding:6px 8px 6px 0;color:var(--grey1)">' + reg.visits + '</td>';
+        html += '<td style="padding:6px 8px 6px 0;color:var(--grey1)">' + escHtml(reg.visits) + '</td>';
         html += '<td style="padding:6px 8px 6px 0;color:var(--grey1)">' + lastVisit + '</td>';
-        html += '<td style="padding:6px 8px 6px 0;color:var(--grey1)">' + (reg.birthday || '—') + '</td>';
+        html += '<td style="padding:6px 8px 6px 0;color:var(--grey1)">' + (escHtml(reg.birthday) || '—') + '</td>';
         html += '</tr>';
       });
       html += '</tbody></table>';

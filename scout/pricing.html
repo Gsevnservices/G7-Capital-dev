@@ -2,6 +2,10 @@
 <html lang="en">
 <head>
 <meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline' https://*.razorpay.com; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: https://*.razorpay.com; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev https://*.razorpay.com; frame-src https://*.razorpay.com; worker-src 'none'; form-action 'self' https://*.razorpay.com; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<script src="../assets/page-guard.js?v=1"></script>
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Scout pricing: ₹3,000/month | G7 Capital</title>
 <meta name="description" content="Up to 5 nearby businesses a day, with a message ready for each. ₹3,000/month or ₹28,800/year. First payment refundable within 7 days.">
@@ -15,11 +19,10 @@
 <meta property="og:image:width" content="1200">
 <meta property="og:image:height" content="630">
 <meta name="twitter:card" content="summary_large_image">
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link href="https://fonts.googleapis.com/css2?family=Cormorant+Garamond:ital,wght@0,300;0,400;0,600;1,300;1,400&family=Tenor+Sans&display=swap" rel="stylesheet">
+<link href="../assets/fonts/fonts.css?v=1" rel="stylesheet">
 <script src="../assets/env.js?v=2"></script>
 <script src="../assets/auth.js?v=19"></script>
-<script src="../assets/scout.js?v=59"></script>
+<script src="../assets/scout.js?v=60"></script>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='100' fill='%23080808'/><text y='.9em' font-size='70' font-family='serif' fill='%23C9A84C'>G</text></svg>">
 <style>
 *,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
@@ -255,7 +258,7 @@ async function startCheckout(plan) {
     });
     var d = await r.json();
     if (d.error) {
-      showStatus(d.error, 'error');
+      showStatus(escHtml(d.error), 'error');
       btn.disabled = false;
       btn.textContent = plan === 'monthly' ? 'Start monthly plan' : 'Start yearly plan';
       return;
@@ -338,7 +341,7 @@ async function verifyPayment(plan, response) {
         setTimeout(function() { window.location.href = 'today.html'; }, 1500);
       }
     } else {
-      showStatus(d.error || 'Verification failed. Contact support.', 'error');
+      showStatus(escHtml(d.error || 'Verification failed. Contact support.'), 'error');
     }
   } catch (e) {
     showStatus('Could not verify payment. Contact support if charged.', 'error');

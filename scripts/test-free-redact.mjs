@@ -16,6 +16,8 @@ const DEV_SITE = 'https://gsevnservices.github.io/G7-Capital-dev';
 const DEV_WORKER = 'https://g7-proxy-dev.gsevnservices.workers.dev';
 
 const ADMIN_PW = process.env.ADMIN_PASSWORD;
+/* A new random password for the throwaway account on every run: none is kept in this file */
+const TEST_PASSWORD = 'T' + crypto.randomUUID();
 if (!ADMIN_PW) { console.error('ADMIN_PASSWORD not set. Run: source .env.local && ADMIN_PASSWORD=$ADMIN_PASSWORD node scripts/test-free-redact.mjs'); process.exit(1); }
 
 let OK = 0, FAIL = 0;
@@ -38,7 +40,7 @@ async function createFreshFirm(prefix) {
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
       email: prefix + Date.now() + '@test.example',
-      password: 'TestPass123!',
+      password: TEST_PASSWORD,
       name: prefix + ' Tester',
       businessName: prefix + ' Test Biz',
       phone: '98' + String(10000000 + Math.floor(Math.random() * 89999999)),
