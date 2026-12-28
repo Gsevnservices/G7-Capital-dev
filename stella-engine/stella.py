@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image, ImageCms
 
 from engine import caption, cutout, reel, scene, text, verify
-from engine.formats import FORMATS, Box, fit_box
+from engine.formats import FORMATS, fit_box
 from engine.load import PHOTO_TYPES, load_photo
 
 HERE = Path(__file__).resolve().parent
@@ -88,24 +88,20 @@ def make_pack(path, folder, shop, tpl, offer, session):
             results[out.name] = verify.check(np.array(saved.convert("RGB")), photo, cut.alpha, cut.bbox, box)
     seconds["pictures"] = round(time.perf_counter() - t0, 1)
 
-    # --- the reel: fits at its biggest zoom, so the product never leaves its area ---
+    # --- the reel, with its own check made for video ---
     t0 = time.perf_counter()
     fmt = FORMATS["reel_9x16"]
-    end = fit_box(cut, fmt.product, hang)
-    l, t, r, b = fmt.product
-    anchor = ((l + r) / 2, (t + b) / 2 if hang else b)
-    z = tpl["reel"]["zoom"]
-    start = Box(*end.zoomed(1 / z, *anchor).__dict__.values())
+    start, anchor = reel.start_position(cut, fmt, tpl)
     out = folder / "reel_9x16.mp4"
-    for quality in reel.QUALITY:                  # second, higher quality only if the first fails
-        reel.make_reel(out, fmt, tpl, shop, product, cut, start, anchor, quality)
+    for crf in reel.CRF:                          # second, higher quality only if the first fails
+        reel.make_reel(out, fmt, tpl, shop, product, cut, start, anchor, crf)
         frames = reel.read_frames(out, REEL_CHECKS, fmt.width, fmt.height)
-        checks = {f"{s}s": verify.check(fr, photo, cut.alpha, cut.bbox, reel.box_at(s, start, anchor, tpl))
+        checks = {f"{s}s": verify.check_video(fr, photo, cut.alpha, cut.bbox, reel.box_at(s, start, anchor, tpl))
                   for s, fr in zip(REEL_CHECKS, frames)}
         passed = all(c["result"] == "PASS" for c in checks.values())
         if passed:
             break
-    results[out.name] = {"result": "PASS" if passed else "FAIL", "video_quality": quality, "frames": checks}
+    results[out.name] = {"result": "PASS" if passed else "FAIL", "crf": crf, "frames": checks}
     seconds["reel"] = round(time.perf_counter() - t0, 1)
 
     # --- caption ---

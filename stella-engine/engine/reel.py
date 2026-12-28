@@ -12,12 +12,24 @@ import cv2
 import numpy as np
 
 from . import scene, text
+from .formats import fit_box
 
 FPS, SECONDS = 30, 10
-# Video quality, lower is better and bigger. The first keeps the product within the fidelity
-# limits on our tests (15 did not). The second is a retry for photos with very fine detail.
-QUALITY = (10, 6)
+# Video quality (ffmpeg's CRF): lower is better and bigger. The second is used only when the
+# reel fails its fidelity check at the first.
+CRF = (20, 16)
 BADGE_AT, PRICE_AT, END_AT, FADE = 1.5, 3.0, 8.0, 0.4
+
+
+def start_position(cut, fmt, tpl):
+    """Product position at 0s, and the fixed point it zooms around.
+
+    Sized so the product still fits its area at the biggest zoom.
+    """
+    hang = tpl["surface"] == "wall"
+    l, t, r, b = fmt.product
+    anchor = ((l + r) / 2, (t + b) / 2 if hang else b)
+    return fit_box(cut, fmt.product, hang).zoomed(1 / tpl["reel"]["zoom"], *anchor), anchor
 
 
 def push_in(t, tpl):
@@ -41,7 +53,7 @@ def pop(t, start):
     return 1 + 2.2 * (p - 1) ** 3 + 1.2 * (p - 1) ** 2
 
 
-def make_reel(path, fmt, tpl, shop, product, cut, start_box, anchor, quality):
+def make_reel(path, fmt, tpl, shop, product, cut, start_box, anchor, crf):
     W, H = fmt.width, fmt.height
     far = scene.backdrop(tpl, W, H)
     near = scene.surface(tpl, cut, start_box, W, H)
@@ -75,7 +87,7 @@ def make_reel(path, fmt, tpl, shop, product, cut, start_box, anchor, quality):
     cmd = ["ffmpeg", "-y", "-loglevel", "error", "-f", "rawvideo", "-pix_fmt", "rgb24",
            "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-", "-an",
            "-vf", "scale=out_color_matrix=bt709:out_range=tv:flags=lanczos+accurate_rnd+full_chroma_int,format=yuv420p",
-           "-c:v", "libx264", "-preset", "veryfast", "-crf", str(quality),
+           "-c:v", "libx264", "-preset", "veryfast", "-crf", str(crf),
            "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709", "-color_range", "tv",
            "-movflags", "+faststart", str(path)]
     ff = subprocess.Popen(cmd, stdin=subprocess.PIPE)

@@ -33,14 +33,30 @@ In the reel, the offer appears at 1.5 seconds, the price at 3 seconds and the en
 redrawing. Text has its own area and never covers the product.
 
 **How it is checked:** the check opens the finished file, takes the product again from the original photo,
-resizes it to the same place, and compares the two. A file passes only if:
+resizes it to the same place, and compares the two. There are two checks, because pictures and videos are
+saved differently.
+
+**Pictures: strict, pixel by pixel.** A saved picture keeps almost every pixel, so any real difference
+means something is wrong. A picture passes only if:
 
 - the average difference is 2.0 or less, on a scale of 0 to 255;
 - fewer than 0.5% of product pixels differ by more than 12 in red, green or blue;
 - at least 70% of the product could be compared. Soft edge pixels are left out.
 
-The reel is checked at 0, 4 and 8 seconds. If it fails, it is made once more at higher video quality. A
-file that still fails goes to a `rejected` folder.
+**Reels: structure and colour.** Video has to be compressed, and that smooths away fine camera grain. A
+pixel-by-pixel check counts lost grain as damage, and forced reels of 11 to 22 MB. The reel check asks what
+matters to a customer: the same shapes, the same print and the same colours. It looks at 0, 4 and 8 seconds,
+and each moment passes only if:
+
+- the structure score (SSIM, measured on brightness) is 0.97 or more, where 1 is identical;
+- the average red, green and blue are each within 3 of the photo;
+- the average hue change is 4 degrees or less;
+- at least 70% of the product could be compared.
+
+Reels are saved at quality CRF 20 (a lower number means better quality and a bigger file). If a reel fails,
+it is made once more at CRF 16. Photos with a lot of camera grain usually need the retry.
+
+A picture or reel that still fails goes to a `rejected` folder.
 
 **What the check cannot see:**
 
