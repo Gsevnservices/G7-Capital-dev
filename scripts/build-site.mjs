@@ -49,8 +49,10 @@ const files = wanted.filter(f => {
   fail('do not know this kind of file: ' + f + '. Add its type to FILE_TYPES if it belongs on the site.');
 });
 if (!files.includes('index.html')) fail('no homepage found at ' + ref);
-fs.rmSync(OUT, { recursive: true, force: true });
-const put = (f, data) => { const to = path.join(OUT, f); fs.mkdirSync(path.dirname(to), { recursive: true }); fs.writeFileSync(to, data); };
+/* Files are written over the old ones, not deleted first: macOS can leave copies such as
+   "404 2.html" behind when a folder is deleted and made again quickly. */
+const written = new Set();
+const put = (f, data) => { written.add(f); const to = path.join(OUT, f); fs.mkdirSync(path.dirname(to), { recursive: true }); fs.writeFileSync(to, data); };
 for (const f of files) put(f, git('show', ref + ':' + f));
 /* Without a 404 page Cloudflare answers unknown addresses with the homepage */
 if (!files.includes('404.html')) put('404.html', fs.readFileSync(path.join(REPO, '404.html')));
@@ -116,7 +118,11 @@ put('_headers', H.join('\n') + '\n');
 put('_redirects', pages.map(f => { const [full, short] = addresses(f); return full + ' ' + short + ' 200'; }).join('\n') + '\n');
 
 /* ── Last check, on what is really in the folder ── */
-const made = fs.readdirSync(OUT, { recursive: true, withFileTypes: true }).filter(e => !e.isDirectory()).map(e => path.relative(OUT, path.join(e.parentPath, e.name)));
+const list = () => fs.readdirSync(OUT, { recursive: true, withFileTypes: true }).filter(e => !e.isDirectory()).map(e => path.relative(OUT, path.join(e.parentPath, e.name)));
+/* Remove anything this build did not write (old files, macOS copies), then make sure it is gone */
+for (const f of list()) if (!written.has(f)) fs.rmSync(path.join(OUT, f), { force: true });
+const made = list(), extra = made.filter(f => !written.has(f));
+if (extra.length || made.length !== written.size) fail('the folder does not hold exactly the files of this build: ' + (extra.join(', ') || 'some are missing'));
 const bad = made.filter(f => NEVER.some(n => n.test(f)));
 if (bad.length) { fs.rmSync(OUT, { recursive: true, force: true }); fail('private files in the folder: ' + bad.join(', ')); }
 console.log(`${NAME}: ${made.length} files, ${pages.length} pages, from ${ref} (${git('rev-parse', '--short', ref).toString().trim()}). No private files.`);
