@@ -1,23 +1,27 @@
-# Stella's content engine (v1, runs on this computer)
+# Stella's content engine (runs on this computer)
 
 Put product photos in a folder, run one command, and get a ready-to-post pack for each photo.
 It uses no paid services and nothing is uploaded. The full description is in `docs/STELLA.md`.
 
 ## Set up (once)
 
-You need Python 3.10 or newer and ffmpeg. From the main project folder:
+You need Python 3.10 or newer, Node 18 or newer, and ffmpeg. From the main project folder:
 
 ```
 cd stella-engine
 /usr/local/bin/python3.14 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
+cd motion && npm ci && cd ..
 ```
 
 - Line 2 makes a private Python folder, so nothing else on the computer changes.
 - Line 3 installs the tools Stella needs into that folder.
+- Line 4 installs Remotion, which makes the reels, into `motion/node_modules`.
 - Use the full path `/usr/local/bin/python3.14` on this Mac. The Homebrew `python3` here has a
   fault and cannot install packages.
-- The first run also downloads the cut-out model (about 170 MB, once).
+- The first run also downloads the cut-out model (about 170 MB, once) and Remotion's own Chrome. Stella keeps
+  a copy of that Chrome in `~/Library/Caches/stella-motion`, because macOS does not let it run from inside
+  the Documents folder.
 
 ## Use it on your own photos
 
@@ -32,32 +36,65 @@ cd stella-engine
 
 - Shops to choose from: `demo-crockery`, `demo-fashion`, `demo-supermart`, `demo-food`. To use a real
   shop, copy one of these files and change the details.
+- Add `--template hookreveal`, `collection` or `offerblast` to make only that reel. The default is `all`.
 - Add `--offer "15% OFF"` to change the offer, or `--offer none` to show no offer.
 - JPG, PNG and WEBP work. iPhone HEIC photos do not: save them as JPG first.
 
 ## What you get
 
-Each photo gets a folder inside `stella-engine/output/`:
-
-| File | What it is |
-|---|---|
-| `post_1x1.jpg` | Square post, 1080 x 1080 |
-| `post_4x5.jpg` | Tall post, 1080 x 1350 |
-| `status_9x16.jpg` | WhatsApp Status, 1080 x 1920 |
-| `reel_9x16.mp4` | Silent 10-second reel, 1080 x 1920 |
-| `caption.txt` | Caption and hashtags |
-| `verify.json` | Result of the fidelity check |
+```
+output/
+  dinner-set_rs1499/          one folder per photo
+    post_1x1.jpg              square post, 1080 x 1080
+    post_4x5.jpg              tall post, 1080 x 1350
+    status_9x16.jpg           WhatsApp Status, 1080 x 1920
+    reel_hookreveal.mp4       9-second reel
+    reel_offerblast.mp4       8-second reel (only when there is an offer)
+    caption.txt               caption and hashtags
+    verify.json               result of the fidelity check
+  collection/                 only with 3 or more photos
+    reel_collection.mp4       10 to 15 second reel, first 6 products
+    carousel_01.jpg ...       cover, one slide per product, closing slide (1080 x 1350)
+    caption.txt
+    verify.json
+```
 
 - Running again replaces these files for the same photo.
 - A picture or reel that fails the check goes into a `rejected` folder. Do not post it.
 - "please check" means the outline of the product may be wrong. Look at it before posting.
+
+## Preview a template live
+
+After running `stella.py` at least once:
+
+```
+cd motion
+npm run preview
+```
+
+This opens Remotion Studio in your browser with the newest job. Pick HookReveal, Collection or OfferBlast on
+the left and press play. When the newest job has 3 or more photos, all three templates work with it. To see
+another job, add its folder name from `motion/public/jobs/`, for example
+`npm run preview -- demo-crockery-collection`. Press Ctrl+C in the terminal to stop.
+
+## Music
+
+Copy your own licensed track into `music/` and list it in `music/index.json`:
+
+```
+{"tracks": [{"file": "happy.mp3", "categories": ["crockery"], "start": 0}]}
+```
+
+Cuts and the price then land on its beats. Without a track, reels are silent. Git ignores the tracks.
 
 ## Tests
 
 ```
 .venv/bin/python samples/fake/make_fakes.py
 .venv/bin/python tests/test_verify.py
+.venv/bin/python tests/test_motion.py
 ```
 
-The first line draws 4 pretend products. The second proves that honest pictures pass and changed
-products fail.
+The first line draws 12 pretend products. The second and third prove that honest pictures and reels pass,
+changed products fail, and text stays off the product. The third makes many real reels and takes several
+minutes. To run one part, add its name, for example `tests/test_motion.py Layout`.

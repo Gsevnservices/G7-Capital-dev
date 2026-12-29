@@ -6,3 +6,10 @@ models/
 __pycache__/
 # The fake test photos are re-created any time by samples/fake/make_fakes.py
 samples/fake/*/
+# Remotion: installed tools, packed templates, and the working files of each job
+motion/node_modules/
+motion/build/
+motion/public/jobs/
+# Your own music tracks stay private; only the sample list is kept
+music/*
+!music/index.json

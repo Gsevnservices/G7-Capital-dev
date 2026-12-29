@@ -17,5 +17,21 @@
       40,
       -24
     ]
+  },
+  "motion": {
+    "pattern": "stripes",
+    "sticker": "tag",
+    "hooks": {
+      "hinglish": {
+        "full": "Is season ka favourite?",
+        "no_price": "Is season ka favourite?",
+        "plain": "Is season ka favourite?"
+      },
+      "english": {
+        "full": "Your next favourite?",
+        "no_price": "Your next favourite?",
+        "plain": "Your next favourite?"
+      }
+    }
   }
 }

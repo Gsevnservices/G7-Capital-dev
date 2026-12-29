@@ -61,3 +61,12 @@ def make_caption(shop, product):
     tags += FESTIVAL_TAGS.get(shop.get("festival", ""), []) + [_tag(shop["name"])]
     lines.append(" ".join("#" + t for t in dict.fromkeys(tags) if t))
     return "\n".join(lines) + "\n"
+
+
+def make_set_caption(shop, title, products):
+    """Caption for a Collection reel or carousel: the title, then each product with its price."""
+    words = WORDS[shop["language"]]
+    lines = [title, ""]
+    lines += [f"• {p['name'] or words['item']}" + (f": {p['price']}" if p["price"] else "") for p in products]
+    one = make_caption(shop, {**products[0], "price": ""}).split("\n")       # its offer, address and hashtags
+    return "\n".join(lines + [""] + one[2:])

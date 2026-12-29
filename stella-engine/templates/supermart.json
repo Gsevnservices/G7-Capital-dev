@@ -17,5 +17,21 @@
       -56,
       0
     ]
+  },
+  "motion": {
+    "pattern": "rays",
+    "sticker": "burst",
+    "hooks": {
+      "hinglish": {
+        "full": "Ghar mein {name} khatam?",
+        "no_price": "Ghar mein {name} khatam?",
+        "plain": "Aaj kya khatam hua?"
+      },
+      "english": {
+        "full": "Out of {name}?",
+        "no_price": "Out of {name}?",
+        "plain": "What ran out today?"
+      }
+    }
   }
 }

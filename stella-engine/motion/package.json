@@ -1,0 +1,23 @@
+{
+  "name": "stella-motion",
+  "description": "Stella's reel templates. Free Remotion licence covers individuals and companies of up to 3 people; larger companies need a paid one (remotion.dev/license).",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "preview": "node scripts/preview.mjs",
+    "bundle": "remotion bundle src/index.ts --out-dir=build",
+    "check": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@remotion/cli": "4.0.552",
+    "@remotion/renderer": "4.0.552",
+    "esbuild": "0.28.2",
+    "react": "19.3.1",
+    "react-dom": "19.3.1",
+    "remotion": "4.0.552"
+  },
+  "devDependencies": {
+    "@types/react": "^19.0.0",
+    "typescript": "^5.9.0"
+  }
+}
