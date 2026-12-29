@@ -24,7 +24,8 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tests"))
 import test_verify as v1                                                    # noqa: E402
-from engine import cutout, motion, posts, reel, verify                     # noqa: E402
+import stella                                                                # noqa: E402
+from engine import caption, cutout, motion, posts, reel, text, verify      # noqa: E402
 from engine.load import load_photo                                          # noqa: E402
 
 TEMPLATES = ["HookReveal", "OfferBlast", "Collection"]
@@ -54,7 +55,7 @@ def products_of(category):
         bbox = (int(xs.min()) - p, int(ys.min()) - p, int(xs.max()) + 1 + p, int(ys.max()) + 1 + p)
         cut = cutout.Cutout(cutout.crop_padded(photo, bbox, True), cutout.crop_padded(alpha, bbox, False), bbox)
         name, price = path.stem.split("_rs")
-        out.append(({"name": name.replace("-", " ").title(), "price": motion.rupees(int(price)), "offer": "10% OFF"}, photo, cut))
+        out.append(({"name": name.replace("-", " ").title(), "price": text.rupees(int(price)), "offer": "10% OFF"}, photo, cut))
     return out
 
 
@@ -230,11 +231,31 @@ class Posts(unittest.TestCase):
 
 
 class Prices(unittest.TestCase):
-    def test_new_price_is_only_shown_when_the_offer_says_so(self):
-        for offer, want in {"10% OFF": ("₹1,499", "₹1,349"), "₹200 off": ("₹1,499", "₹1,299"), "Rs. 200 OFF": ("₹1,499", "₹1,299"),
-                            "NEW": ("", ""), "COMBO": ("", ""), "UPTO 50% OFF": ("", ""), "₹2000 OFF": ("", ""), "": ("", "")}.items():
-            self.assertEqual(motion.offer_prices({"price": "₹1,499", "offer": offer}), want, offer)
-        self.assertEqual(motion.offer_prices({"price": "", "offer": "10% OFF"}), ("", ""))
+    """The price in the photo name is what the customer pays. A struck-out price needs _mrp. Offers never change a price."""
+
+    def test_photo_names(self):
+        for stem, want in {"dinner-set_rs1349_mrp1499": ("Dinner Set", "₹1,349", "₹1,499"), "dinner-set_rs1499": ("Dinner Set", "₹1,499", ""),
+                           "Dinner-Set_RS1349_MRP1499": ("Dinner Set", "₹1,349", "₹1,499"), "dinner-set": ("Dinner Set", "", ""),
+                           "dinner-set_rs1499_mrp1499": ("Dinner Set", "₹1,499", ""), "dinner-set_rs1499_mrp999": ("Dinner Set", "₹1,499", "")}.items():
+            got = stella.read_name(Path(f"{stem}.jpg"), "10% OFF")
+            self.assertEqual((got["name"], got["price"], got["mrp"]), want, stem)
+
+    def test_offer_blast_and_captions(self):
+        shop = shop_of("crockery")
+        _, photo, cut = products_of("crockery")[0]
+        for stem, struck in (("vase_rs1349_mrp1499", ["MRP ₹1,499"]), ("vase_rs1499", [])):
+            for offer in ("10% OFF", "₹200 OFF"):
+                words = stella.read_name(Path(f"{stem}.jpg"), offer)
+                job, _ = job_for(f"price-{len(struck)}", "crockery", [(words, photo, cut)], ["OfferBlast"])
+                out = subprocess.run(["node", "scripts/audit.mjs", str(job), "OfferBlast"], cwd=motion.MOTION, check=True, capture_output=True, text=True).stdout
+                seen = {(x["tag"], x["text"]) for f in json.loads(out)["OfferBlast"]["frames"].values() for x in f["texts"]}
+                self.assertEqual(sorted({t for tag, t in seen if tag == "old"}), struck)
+                self.assertEqual({t for tag, t in seen if tag == "price"}, {words["price"]})
+                for words_out in (caption.make_caption(shop, words), caption.make_set_caption(shop, "All", [words])):
+                    self.assertIn(words["price"], words_out)
+                    self.assertEqual("MRP" in words_out, bool(struck))
+                    self.assertFalse({"₹1,214", "₹1,149", "₹1,299"} & set(words_out.replace("(", " ").split()), "a price was worked out from the offer")
+        print("prices: only the photo name decides them OK")
 
 
 class Music(unittest.TestCase):

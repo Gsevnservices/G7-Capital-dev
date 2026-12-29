@@ -1,11 +1,11 @@
 // THE PRODUCT RULE. The product may only be moved, resized evenly and faded. This file is the only
 // place that decides where it is. The templates draw it here, and the fidelity check looks for it here.
-import {collectionTimes, hookTimes, offerTimes, ramp, settle, shake, smooth} from './timing';
+import {cinemaTimes, collectionTimes, easeIn, easeOut, hookTimes, offerTimes, ramp, settle, shake, smooth} from './timing';
 import type {Product, Props, Template} from './types';
 
 export type Box = {x: number; y: number; scale: number; opacity: number; lift: number};
 export type Area = [number, number, number, number];                     // left, top, right, bottom
-export type Hold = {frame: number; products: number[]};                  // which products to check when
+export type Hold = {frame: number; products: number[]; window?: Area};   // which products to check when; window = a close-up's area
 
 const MAX_UPSCALE = 2;                                                   // more would look blurry
 export const PUSH = 1.25;                                                // the "second angle" in HookReveal
@@ -105,9 +105,82 @@ const collectionBox = (f: number, props: Props, i: number): Box | null => {
   return punch === 1 ? a : zoom(a, punch, 540, SHOW_AREA[3]);
 };
 
+// ---- Cinematic ----
+export const WINDOW: Area = [0, 0, 1080, 1230];                          // close-ups fill this; words stay below it
+const TALL = 866;                                                         // 45% of the screen's height at the start
+
+type Camera = {zoom: number; pan: number};
+/** The camera: how close it is and how far it has slid. The scene follows it by depth, the product as one piece. */
+const leg = (f: number): [Camera, Camera, number] => {
+  const t = cinemaTimes;
+  const [start, near, dive, away, wide, last] = [
+    {zoom: 1, pan: -18}, {zoom: 1.03, pan: 0}, {zoom: 1.5, pan: 26}, {zoom: 1.32, pan: -30}, {zoom: 1, pan: 0}, {zoom: 1.05, pan: 0}];
+  if (f < t.go) return [start, near, easeOut(ramp(f, 0, t.arrive))];
+  if (f < (t.in1Done + t.back) / 2) return [near, dive, easeIn(ramp(f, t.go, t.in1Done))];
+  if (f < t.drift) return [away, wide, easeOut(ramp(f, t.back, t.settled))];
+  return [wide, last, smooth(ramp(f, t.drift, t.total))];
+};
+export const camera = (f: number): Camera => {
+  const [a, b, p] = leg(f);
+  return {zoom: a.zoom + (b.zoom - a.zoom) * p, pan: a.pan + (b.pan - a.pan) * p};
+};
+
+/** The whole product standing in the scene. */
+export const heroBox = (f: number, props: Props): Box => {
+  const base = props.scene!.baseY;
+  const rest = fit(props.products[0], [90, base - TALL, 990, base], false, MAX_UPSCALE / 1.05);
+  const at = (c: Camera) => moved(zoom(rest, c.zoom, 540, base), c.pan, 0);
+  const [a, b, p] = leg(f);
+  return p === 0 ? at(a) : p === 1 ? at(b) : between(at(a), at(b), p);
+};
+
+/** Close-up number i: the product at one fixed, larger scale, sliding slowly behind the window. */
+export const closeUpBox = (f: number, props: Props, i: number): Box => {
+  const t = cinemaTimes;
+  const c = props.closeUps![i];
+  const [from, still, leave, gone] = i === 0 ? [t.in1, t.still1, t.sweep1, t.in2Done] : [t.in2, t.still2, t.sweep2, t.backDone];
+  const slide = f < still ? 54 * (1 - easeOut(ramp(f, from, still))) : -46 * easeIn(ramp(f, leave, gone));
+  const rise = i === 0 ? 0.55 : -0.55;
+  return {
+    x: Math.round((WINDOW[0] + WINDOW[2]) / 2 - c.x * c.zoom) + slide,
+    y: Math.round((WINDOW[1] + WINDOW[3]) / 2 - c.y * c.zoom) + slide * rise,
+    scale: c.zoom, opacity: 1, lift: 0,
+  };
+};
+
+const cinemaBox = (f: number, props: Props): Box | null => {
+  const t = cinemaTimes;
+  if (f >= t.endDone) return null;
+  if (f < t.in1Done || f >= t.back) return heroBox(f, props);
+  return closeUpBox(f, props, f < t.in2Done ? 0 : 1);
+};
+
+/** For the tests: every part of the screen that shows product on this frame. */
+export const productAreas = (f: number, props: Props, template: Template): Area[] => {
+  const area = (b: Box, p: Product): Area => {
+    const m = p.pad * b.scale;
+    return [b.x + m, b.y + m, b.x + p.w * b.scale - m, b.y + p.h * b.scale - m];
+  };
+  if (template !== 'Cinematic') {
+    return props.products.flatMap((p, i) => {
+      const b = productBox(f, props, template, i);
+      return b ? [area(b, p)] : [];
+    });
+  }
+  const t = cinemaTimes;
+  const p = props.products[0];
+  const clip = ([l, a, r, b]: Area): Area => [Math.max(l, WINDOW[0]), Math.max(a, WINDOW[1]), Math.min(r, WINDOW[2]), Math.min(b, WINDOW[3])];
+  return [
+    ...(f < t.in1Done || (f >= t.back && f < t.endDone) ? [area(heroBox(f, props), p)] : []),
+    ...(f >= t.in1 && f < t.in2Done ? [clip(area(closeUpBox(f, props, 0), p))] : []),
+    ...(f >= t.in2 && f < t.backDone ? [clip(area(closeUpBox(f, props, 1), p))] : []),
+  ];
+};
+
 /** Where product number `index` is on this frame, or null when it is not on screen. */
 export const productBox = (frame: number, props: Props, template: Template, index = 0): Box | null => {
   if (template !== 'Collection' && index > 0) return null;               // these show one product
+  if (template === 'Cinematic') return cinemaBox(frame, props);
   if (template === 'HookReveal') return hookBox(frame, props);
   if (template === 'OfferBlast') return offerBox(frame, props);
   return collectionBox(frame, props, index);

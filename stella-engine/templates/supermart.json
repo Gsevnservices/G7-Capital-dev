@@ -32,6 +32,11 @@
         "no_price": "Out of {name}?",
         "plain": "What ran out today?"
       }
+    },
+    "cinematic": {
+      "glossy": true,
+      "hinglish": "Roz ki zaroorat, ek hi jagah",
+      "english": "Everyday needs, all in one place"
     }
   }
 }

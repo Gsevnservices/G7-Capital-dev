@@ -64,6 +64,7 @@ def check(finished, photo, alpha, bbox, box):
 # wrong question for a video. This asks: same shapes, same print, same colours?
 # ---------------------------------------------------------------------------------------
 MIN_SSIM, MAX_DRIFT, MAX_HUE = 0.97, 3.0, 4.0
+MIN_FILLED = 0.25                    # a close-up must be at least this full of product
 
 
 def _ssim(x, y, inside):
@@ -92,8 +93,12 @@ def _hue_shift(got, want):
     return float(np.average(np.abs(np.degrees(np.angle(a * np.conj(b)))), weights=np.abs(b) + 1e-6))
 
 
-def check_video(frame, photo, alpha, bbox, box):
-    """Same inputs as check(), for one frame read back from the finished reel."""
+def check_video(frame, photo, alpha, bbox, box, window=None):
+    """Same inputs as check(), for one frame read back from the finished reel.
+
+    window: for close-ups, the part of the screen (left, top, right, bottom) that shows the product. Only
+    that crop is compared, with the same crop of the original at the same zoom.
+    """
     H, W = frame.shape[:2]
     x0, y0, x1, y1 = bbox
     h, w = alpha.shape
@@ -105,6 +110,8 @@ def check_video(frame, photo, alpha, bbox, box):
     s = box.scale
     left, top = int(np.ceil(box.x)), int(np.ceil(box.y))
     right, bottom = int(box.x + w * s), int(box.y + h * s)
+    if window:
+        left, top, right, bottom = max(left, window[0]), max(top, window[1]), min(right, window[2]), min(bottom, window[3])
     if left < 0 or top < 0 or right > W or bottom > H:
         return {"result": "FAIL", "reason": "product runs outside the picture"}
     part = ((left - box.x) / s, (top - box.y) / s, min((right - box.x) / s, w), min((bottom - box.y) / s, h))
@@ -117,6 +124,8 @@ def check_video(frame, photo, alpha, bbox, box):
     covered = inside.sum() / max((a >= 128).sum(), 1)
     if covered < MIN_COVERED:
         return {"result": "FAIL", "reason": f"only {covered:.0%} of the product could be compared"}
+    if window and inside.sum() < MIN_FILLED * (window[2] - window[0]) * (window[3] - window[1]):
+        return {"result": "FAIL", "reason": "the close-up shows too little of the product"}
 
     luma = np.array([0.2126, 0.7152, 0.0722])                # brightness, HD video standard
     ssim = _ssim(got @ luma, want @ luma, inside)

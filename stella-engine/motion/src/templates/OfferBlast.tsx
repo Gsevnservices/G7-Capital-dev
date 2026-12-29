@@ -1,4 +1,4 @@
-// C) OFFER BLAST: one product, 8 seconds. Giant offer, product drops and bounces, price is struck, stamp, confetti.
+// C) OFFER BLAST: one product, 8 seconds. Giant offer, product drops and bounces, MRP is struck out if there is one, stamp, confetti.
 import type {FC} from 'react';
 import {AbsoluteFill, useCurrentFrame} from 'remotion';
 import {DARK, LIGHT, contrast, inkOn, mix} from '../lib/colour';
@@ -27,8 +27,8 @@ export const OfferBlast: FC<Props> = (props) => {
 
   const giant = useFit(text.offer, 960, 460, 2);
   const name = useFit(product.name || ' ', 624, 52);
-  const old = useFit(text.oldPrice || ' ', 420, 54);
-  const now = useFit(text.newPrice || product.price || ' ', 600, 112);
+  const old = useFit(text.mrp ? `MRP ${text.mrp}` : ' ', 480, 50);
+  const now = useFit(product.price || ' ', 600, 112);
 
   // Giant offer: there at frame 0, throbs, then flies up while a one-line headline takes over.
   const headFit = useFit(text.offer, 940, 190);
@@ -63,20 +63,20 @@ export const OfferBlast: FC<Props> = (props) => {
       {box ? <><Shadow props={props} product={product} box={box} /><ProductImage product={product} box={box} /></> : null}
 
       <AbsoluteFill style={{transform: `translate(${bx}px, ${by}px)`}}>
-        {/* Left column: name, old price with a line through it, new price. */}
+        {/* Left column: name, MRP with a line through it (only if the photo name has one), price. */}
         {product.name && f >= 60 ? (
           <div style={{position: 'absolute', left: 64, top: 1282, transform: `translateX(${(1 - settle(f, 60, 12, 16)) * -760}px)`}}>
             <Line tag="name" size={name.size} style={{background: LIGHT, color: DARK, padding: '2px 26px', borderRadius: 16}}>{name.lines[0]}</Line>
           </div>
         ) : null}
-        {text.oldPrice && f >= t.old ? (
+        {text.mrp && f >= t.old ? (
           <div style={{position: 'absolute', left: 64, top: 1360, transform: `scale(${settle(f, t.old, 9, 12)})`, transformOrigin: '0 50%'}}>
             <Line tag="old" size={old.size} style={{background: mix(LIGHT, DARK, 0.12), color: DARK, padding: '0 24px', borderRadius: 14}}>{old.lines[0]}</Line>
             <div style={{position: 'absolute', left: 12, right: 12, top: '46%', height: 8, borderRadius: 4, background: '#D32020', transform: `rotate(-6deg) scaleX(${strike})`, transformOrigin: '0 50%'}} />
           </div>
         ) : null}
-        {(text.newPrice || product.price) && f >= t.price - 5 ? (
-          <div style={{position: 'absolute', left: 64, top: text.oldPrice ? 1440 : 1390, transformOrigin: '0 50%', ...slam(f, t.price)}}>
+        {product.price && f >= t.price - 5 ? (
+          <div style={{position: 'absolute', left: 64, top: text.mrp ? 1440 : 1390, transformOrigin: '0 50%', ...slam(f, t.price)}}>
             <Line tag="price" size={now.size} style={{background: shop.accent2, color: inkOn(shop.accent2), padding: '0 34px', borderRadius: 20, lineHeight: 1.12}}>{now.lines[0]}</Line>
           </div>
         ) : null}

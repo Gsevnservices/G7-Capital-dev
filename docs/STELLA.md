@@ -36,6 +36,9 @@ AI writing and no AI video. A free AI model that runs on the computer finds the 
 | Carousel | 1080 x 1350 JPGs | Cover, one slide per product (up to 18), closing slide |
 | Caption and check report | Text files | As above |
 
+**Only when asked for (`--template cinematic`):** one Cinematic reel, 1080 x 1920, 10 seconds, with its caption
+and check report. See section 10.
+
 Reels are 30 frames a second, H.264, and silent unless the shop owner adds music.
 
 ## 4. The fidelity rule
@@ -65,7 +68,10 @@ frame** (see section 9), and each one passes only if:
 - at least 70% of the product could be compared.
 
 Reels are saved at quality CRF 20 (a lower number means better quality and a bigger file). If a reel fails,
-it is made once more at CRF 16.
+it is made once more at CRF 16. Cinematic tries CRF 18 in between, which keeps its file smaller.
+
+In a close-up only part of the product is on screen. The check compares that part with the same part of the
+original photo at the same zoom.
 
 A picture or reel that still fails goes to a `rejected` folder.
 
@@ -87,6 +93,10 @@ One file per shop, in `stella-engine/shops/`:
 |---|---|
 | `name` | Shop name, in English or Hindi letters |
 | `city` | Used in the caption, hashtags and end card |
+| `area` | Required. Part of town, for the branding strip and end card |
+| `address` | Required. One line, for the end card |
+| `phone`, `whatsapp` | Required. They may be the same. Stella refuses anything that is not a real-looking number, unless the file says `"_demo": true` |
+| `logo` | Optional PNG next to the shop file. Without one, the end card shows the shop's initials |
 | `language` | `english` or `hinglish`, for captions |
 | `handle` | Instagram handle, can be blank |
 | `accent` | Colour of the offer badge and end card |
@@ -95,7 +105,10 @@ One file per shop, in `stella-engine/shops/`:
 | `default_offer` | For example `10% OFF`, `NEW` or `COMBO`; can be blank |
 | `festival` | Optional; adds festival hashtags from a short placeholder list, and turns confetti into sparkles (`diwali` also adds diyas) |
 
-The product name and price come from the photo's file name, for example `dinner-set_rs1499.jpg`.
+The product name and price come from the photo's file name, for example `dinner-set_rs1349.jpg`.
+
+**Price rule.** The price in the name is always what the customer pays. A struck-out MRP appears only when the
+name has one: `dinner-set_rs1349_mrp1499.jpg`. Stella never works out a price from an offer.
 
 ## 6. Category templates
 
@@ -166,11 +179,10 @@ on this computer. Nothing is uploaded.
 |---|---|---|---|
 | HookReveal | 9s | Hook text on the first frame; product whips in at 0.6s; light sweep; name types on; price slams in with a shake; offer sticker spins in; closer look at 1.25x; end card at 7.4s | 1.2s, 5.0s, 6.8s |
 | Collection | 10 to 15s | Title card; one product per beat, hard cuts and slides in turn; all products in a grid; end card | Middle of each product, then the grid |
-| OfferBlast | 8s | Giant offer on the first frame; product drops and bounces; old price is struck out; new price; stamp; confetti; end card at 6.6s | 2.2s, 6.2s |
+| OfferBlast | 8s | Giant offer on the first frame; product drops and bounces; MRP struck out if the photo name has one; price; stamp; confetti; end card at 6.6s | 2.2s, 6.2s |
 
-**Words.** Only the shop file, the photo name and the fixed opening lines are used. OfferBlast works out a new
-price only for offers such as `10% OFF` or `₹200 OFF`. It treats the price in the photo's name as the price
-**before** the offer, and drops paise. For `NEW` or `COMBO` it shows the normal price.
+**Words.** Only the shop file, the photo name and the fixed opening lines are used. Prices follow the
+price rule in section 5.
 
 **Music.** Put tracks in `stella-engine/music/` and list them in `music/index.json`. Stella picks one by
 category and finds its beats. Collection cuts and the HookReveal price slam then land on beats, and the music
@@ -178,3 +190,41 @@ fades out over the end card. Without a track the reel is silent, with the same t
 
 **Pictures** are made in Python, not Remotion. The strict check needs exact pixels, and Python resizes the
 product once with no browser in between.
+
+## 10. Cinematic
+
+One premium template, meant to look like a product film: the shop's real product standing in a scene, a slow
+camera with depth, real close-ups, and the shop's details. Nothing shakes, slams or bounces.
+
+| Time | What is on screen | Hold |
+|---|---|---|
+| 0 to 1.2s | Product in the scene, camera moves in, opening line on the first frame | 0.6s |
+| 1.2 to 4.2s | Two close-ups of the product's own surface, product name below | 1.9s and 3.5s |
+| 4.2 to 6.7s | Back to the full scene, price card | 5.5s |
+| 6.7 to 10s | End card: logo or initials, shop, area, address, phone, WhatsApp; fades out | |
+
+A strip with shop name, area and phone stays on screen from 0.6s until the end card. During close-ups the product
+fills the top of the screen and all words sit on a panel below, so text never covers it.
+
+**The scene photo.** Put one per category in `stella-engine/scenes/`, for example `scenes/crockery.jpg`, or use
+`--scene path`. Git ignores this folder. A good one is upright, at least 1300 x 2200 pixels, shows an empty table
+from the front with a wall behind it, and has light from one side. Without one, Stella builds a simple wall, table
+and window light by itself, without AI. That stand-in is for testing; it will not pass for a real photoshoot.
+
+**How it works**
+
+1. A free AI model on this computer (Depth Anything V2 Small, about 100 MB, downloaded once) works out how near each
+   part of the scene is. Without it, Stella uses a simple top-to-bottom depth and says so.
+2. Stella finds the table's far edge and crops the scene so the product stands on the table.
+3. The scene is tinted and brightened part of the way toward the product, and blurred away from it. **The product
+   is never graded.**
+4. Shadow, faint reflection (shiny surfaces only) and a thin rim of light are drawn behind the product. The rim
+   starts outside its outline.
+5. The two most detailed parts of the product are chosen for the close-ups. The photo is never enlarged more than
+   2x, and less if it is not sharp enough.
+
+**Files:** `engine/plate.py` (scene), `engine/cinema.py` (shadows, close-ups), `motion/src/lib/backdrop.tsx` (moving
+background), `motion/src/templates/Cinematic.tsx`, `tests/test_cinematic.py`.
+
+**Not proven yet:** real product photos, real scene photos, and how it looks. The checks cannot judge beauty.
+Hanging clothes work, but the scene is a table, so a scene made for clothes would suit them better.

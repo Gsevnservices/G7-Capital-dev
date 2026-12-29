@@ -32,6 +32,11 @@
         "no_price": "Your next favourite?",
         "plain": "Your next favourite?"
       }
+    },
+    "cinematic": {
+      "glossy": false,
+      "hinglish": "Aapka agla favourite outfit",
+      "english": "Your next favourite outfit"
     }
   }
 }

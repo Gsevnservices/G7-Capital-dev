@@ -26,8 +26,9 @@ cd motion && npm ci && cd ..
 ## Use it on your own photos
 
 1. Copy your photos into `stella-engine/samples/in/`. Git ignores this folder, so they stay private.
-2. Name each photo with the product and price: `dinner-set_rs1499.jpg` puts "Dinner Set" and
-   "₹1,499" on the content. Without `_rs1499` no price is shown.
+2. Name each photo with the product and price: `dinner-set_rs1349.jpg` puts "Dinner Set" and
+   "₹1,349" on the content. This is always the price the customer pays. To show a struck-out MRP as well, use
+   `dinner-set_rs1349_mrp1499.jpg`. Without `_rs1349` no price is shown.
 3. Run this from inside `stella-engine`:
 
 ```
@@ -39,6 +40,18 @@ cd motion && npm ci && cd ..
 - Add `--template hookreveal`, `collection` or `offerblast` to make only that reel. The default is `all`.
 - Add `--offer "15% OFF"` to change the offer, or `--offer none` to show no offer.
 - JPG, PNG and WEBP work. iPhone HEIC photos do not: save them as JPG first.
+
+## The Cinematic reel
+
+```
+.venv/bin/python stella.py --shop shops/demo-crockery.json --in samples/in/your-photo.jpg --out output/review --template cinematic
+```
+
+- With one photo, the reel, caption and report go straight into the `--out` folder. With a folder of photos, each
+  photo gets its own folder inside it.
+- Put a background photo in `scenes/`, named after the category (`scenes/crockery.jpg`), or add `--scene path`.
+  Without one, Stella uses a simple stand-in scene and says so.
+- The first run downloads a depth model (about 100 MB, once).
 
 ## What you get
 
@@ -72,8 +85,8 @@ cd motion
 npm run preview
 ```
 
-This opens Remotion Studio in your browser with the newest job. Pick HookReveal, Collection or OfferBlast on
-the left and press play. When the newest job has 3 or more photos, all three templates work with it. To see
+This opens Remotion Studio in your browser with the newest job. Pick a template on the left and press play. Cinematic only
+works with a job made by `--template cinematic`. When the newest job has 3 or more photos, all three templates work with it. To see
 another job, add its folder name from `motion/public/jobs/`, for example
 `npm run preview -- demo-crockery-collection`. Press Ctrl+C in the terminal to stop.
 
@@ -93,8 +106,9 @@ Cuts and the price then land on its beats. Without a track, reels are silent. Gi
 .venv/bin/python samples/fake/make_fakes.py
 .venv/bin/python tests/test_verify.py
 .venv/bin/python tests/test_motion.py
+.venv/bin/python tests/test_cinematic.py
 ```
 
-The first line draws 12 pretend products. The second and third prove that honest pictures and reels pass,
-changed products fail, and text stays off the product. The third makes many real reels and takes several
+The first line draws 12 pretend products. The others prove that honest pictures and reels pass,
+changed products fail, and text stays off the product. The last two make many real reels and take several
 minutes. To run one part, add its name, for example `tests/test_motion.py Layout`.

@@ -32,6 +32,11 @@
         "no_price": "Craving {name}?",
         "plain": "Craving something sweet?"
       }
+    },
+    "cinematic": {
+      "glossy": true,
+      "hinglish": "Aaj kuch meetha ho jaye",
+      "english": "Something sweet for today"
     }
   }
 }

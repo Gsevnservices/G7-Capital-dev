@@ -6,17 +6,17 @@ import {ramp, settle} from './timing';
 
 const LINE = 1.32;                              // line height; tall enough for Hindi vowel signs
 let pen: CanvasRenderingContext2D | null = null;
-export const textWidth = (text: string, size: number, weight = 700) => {
+export const textWidth = (text: string, size: number, weight = 700, font = FONT) => {
   pen ??= document.createElement('canvas').getContext('2d')!;
-  pen.font = `${weight} 100px ${FONT}`;
+  pen.font = `${weight} 100px ${font}`;
   return (pen.measureText(text).width * size) / 100;
 };
 
-const wrap = (text: string, size: number, maxW: number, weight: number) => {
+const wrap = (text: string, size: number, maxW: number, weight: number, font: string) => {
   const lines: string[] = [];
   for (const word of text.split(/\s+/)) {
     const joined = lines.length ? `${lines[lines.length - 1]} ${word}` : word;
-    if (lines.length && textWidth(joined, size, weight) <= maxW) lines[lines.length - 1] = joined;
+    if (lines.length && textWidth(joined, size, weight, font) <= maxW) lines[lines.length - 1] = joined;
     else lines.push(word);
   }
   return lines;
@@ -24,16 +24,16 @@ const wrap = (text: string, size: number, maxW: number, weight: number) => {
 
 export type Fitted = {lines: string[]; size: number; height: number};
 /** Biggest size at which the text fits in the width with at most `rows` lines. Too long: ends with "…". */
-export const fitText = (text: string, maxW: number, maxSize: number, rows = 1, weight = 700, minSize = 30): Fitted => {
+export const fitText = (text: string, maxW: number, maxSize: number, rows = 1, weight = 700, minSize = 30, font = FONT): Fitted => {
   for (let size = maxSize; size >= minSize; size -= 2) {
-    const lines = wrap(text, size, maxW, weight);
-    if (lines.length <= rows && lines.every((l) => textWidth(l, size, weight) <= maxW)) {
+    const lines = wrap(text, size, maxW, weight, font);
+    if (lines.length <= rows && lines.every((l) => textWidth(l, size, weight, font) <= maxW)) {
       return {lines, size, height: lines.length * size * LINE};
     }
   }
-  const lines = wrap(text, minSize, maxW, weight).slice(0, rows);
+  const lines = wrap(text, minSize, maxW, weight, font).slice(0, rows);
   let last = [...lines[lines.length - 1]];
-  while (last.length > 1 && textWidth(last.join('') + '…', minSize, weight) > maxW) last = last.slice(0, -1);
+  while (last.length > 1 && textWidth(last.join('') + '…', minSize, weight, font) > maxW) last = last.slice(0, -1);
   lines[lines.length - 1] = last.join('').trimEnd() + '…';
   return {lines, size: minSize, height: lines.length * minSize * LINE};
 };

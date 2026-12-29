@@ -10,7 +10,7 @@ const {HOLD_FRAMES, DURATION, productBox, sharpKey} = await loadTemplates();
 const out = {};
 for (const t of names) {
   const holds = [];
-  for (const {frame, products} of HOLD_FRAMES[t](props)) {
+  for (const {frame, products, window} of HOLD_FRAMES[t](props)) {
     for (const product of products) {
       const box = productBox(frame, props, t, product);
       if (!box || box.opacity !== 1) throw new Error(`${t}: product ${product} is not fully visible at frame ${frame}`);
@@ -20,7 +20,7 @@ for (const t of names) {
           throw new Error(`${t}: product ${product} is moving around frame ${frame}`);
         }
       }
-      holds.push({frame, product, x: box.x, y: box.y, scale: box.scale, key: sharpKey(box.scale)});
+      holds.push({frame, product, x: box.x, y: box.y, scale: box.scale, key: sharpKey(box.scale), ...(window ? {window} : {})});
     }
   }
   out[t] = {frames: DURATION[t](props), holds};

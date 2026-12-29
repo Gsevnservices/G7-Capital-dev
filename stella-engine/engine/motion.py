@@ -5,7 +5,6 @@ productBox() as the templates, and gives those places to the fidelity check.
 """
 import json
 import os
-import re
 import shutil
 import subprocess
 import time
@@ -17,16 +16,17 @@ from PIL import Image
 
 from . import music, reel, verify
 from .cutout import PAD
-from .text import rupees
 
 ROOT = Path(__file__).resolve().parent.parent
 MOTION = ROOT / "motion"
 JOBS = MOTION / "public" / "jobs"
 BUILD = MOTION / "build"
 CRF = reel.CRF                                   # 20 first, 16 only if the check fails
-FILES = {"HookReveal": "reel_hookreveal.mp4", "OfferBlast": "reel_offerblast.mp4", "Collection": "reel_collection.mp4"}
+STEPS = {"Cinematic": (20, 18, 16)}               # its product is smaller on screen, so a middle step saves file size
+FILES = {"Cinematic": "reel_cinematic.mp4", "HookReveal": "reel_hookreveal.mp4", "OfferBlast": "reel_offerblast.mp4", "Collection": "reel_collection.mp4"}
 ORDER = "DM to order"
 W, H = 1080, 1920
+GRAPHICS = {"Cinematic": ["--gl=angle"]}         # its moving background is drawn by the graphics chip
 
 
 class MotionError(RuntimeError):
@@ -66,20 +66,6 @@ def hook_line(tpl, shop, product):
     return tpl["motion"]["hooks"][shop["language"]][kind].format(**product)
 
 
-def offer_prices(product):
-    """(old, new) price for '10% OFF' or '₹100 OFF' and a priced product, otherwise ('', '').
-
-    The price in the file name is the price before the offer. Paise are dropped.
-    """
-    if not product["price"]:
-        return "", ""
-    was = int(re.sub(r"\D", "", product["price"]))
-    percent = re.fullmatch(r"\s*(\d{1,2})\s*%\s*off\s*", product["offer"], re.IGNORECASE)
-    flat = re.fullmatch(r"\s*(?:₹|rs\.?)\s*([\d,]+)\s*off\s*", product["offer"], re.IGNORECASE)
-    now = was * (100 - int(percent[1])) // 100 if percent else was - int(flat[1].replace(",", "")) if flat else was
-    return (product["price"], rupees(now)) if 0 < now < was else ("", "")
-
-
 # ---------- the job folder ----------
 def _silhouette(cut):
     """Blurred, quarter-size outline in black: the soft shadow behind the product."""
@@ -98,8 +84,11 @@ def _sharp(cut, scale):
     return Image.merge("RGBA", (*rgb.split(), a))
 
 
-def write_job(slug, shop, tpl, items, templates, title=None, music_folder=music.FOLDER):
-    """items: list of (product words, Cutout). Writes everything the templates need; returns (job file, boxes)."""
+def write_job(slug, shop, tpl, items, templates, title=None, music_folder=music.FOLDER, extras=None):
+    """items: list of (product words, Cutout). Writes everything the templates need; returns (job file, boxes).
+
+    extras(folder, slug): writes more pictures into the job folder and returns more job facts (Cinematic).
+    """
     folder = JOBS / slug
     shutil.rmtree(folder, ignore_errors=True)
     folder.mkdir(parents=True)
@@ -116,19 +105,21 @@ def write_job(slug, shop, tpl, items, templates, title=None, music_folder=music.
                          "base": list(cut.base_span()), "sharp": {}})
 
     first = items[0][0]
-    old, new = offer_prices(first)
     track = music.pick(shop["category"], slug, music_folder)
-    job = {"shop": {k: shop[k] for k in ("name", "city", "handle", "accent", "accent2")},
+    job = {"shop": {k: shop[k] for k in ("name", "city", "area", "address", "phone", "whatsapp", "handle", "accent", "accent2")},
            "style": {"bg": [tpl["bg_top"], tpl["bg_bottom"]], "glow": tpl["glow"], "surface": tpl["surface"],
                      "surfaceTop": tpl["surface_top"], "surfaceSide": tpl["surface_side"], "shadow": tpl["shadow"],
                      "pattern": tpl["motion"]["pattern"], "sticker": tpl["motion"]["sticker"]},
            "text": {"hook": hook_line(tpl, shop, first), "title": title or f"New arrivals at {shop['name']}", "order": ORDER,
-                    "offer": first["offer"], "oldPrice": old, "newPrice": new},
+                    "offer": first["offer"], "mrp": first.get("mrp", "")},
            "festival": shop.get("festival", ""), "products": products, "beats": [], "music": "", "musicStart": 0}
     if track:
         shutil.copyfile(track["path"], folder / f"music{track['path'].suffix.lower()}")
         job |= {"music": f"jobs/{slug}/music{track['path'].suffix.lower()}", "musicStart": track["start"],
                 "beats": list(music.beats(str(track["path"]), track["start"]))}
+
+    if extras:
+        job |= extras(folder, slug)
 
     path = folder / "job.json"
     path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
@@ -148,7 +139,7 @@ def write_job(slug, shop, tpl, items, templates, title=None, music_folder=music.
 def render(template, job, out, crf):
     _run(["node_modules/.bin/remotion", "render", "build", template, str(Path(out).resolve()), f"--props={job}",
           "--codec=h264", f"--crf={crf}", "--color-space=bt709", "--pixel-format=yuv420p", "--image-format=png",
-          f"--concurrency={min(max((os.cpu_count() or 4) // 2, 1), 6)}", "--log=error"], f"Rendering {template}")
+          *GRAPHICS.get(template, []), f"--concurrency={min(max((os.cpu_count() or 4) // 2, 1), 6)}", "--log=error"], f"Rendering {template}")
 
 
 class _Box:
@@ -164,15 +155,15 @@ def check(out, holds, originals):
     results = {}
     for h in holds:
         photo, cut = originals[h["product"]]
-        key = f"{h['frame'] / reel.FPS:.1f}s" + (f" product {h['product'] + 1}" if len(originals) > 1 else "")
-        results[key] = verify.check_video(pictures[h["frame"]], photo, cut.alpha, cut.bbox, _Box(h))
+        key = f"{h['frame'] / reel.FPS:.1f}s" + (f" product {h['product'] + 1}" if len(originals) > 1 else "") + (f" close-up {h['scale']:.2f}x" if h.get("window") else "")
+        results[key] = verify.check_video(pictures[h["frame"]], photo, cut.alpha, cut.bbox, _Box(h), h.get("window"))
     return results
 
 
 def make_reel(template, job, boxes, out, originals):
-    """Render, check, and render once more at higher quality only if the check failed."""
+    """Render, check, and render again at higher quality only if the check failed."""
     started = time.perf_counter()
-    for crf in CRF:
+    for crf in STEPS.get(template, CRF):
         render(template, job, out, crf)
         checks = check(out, boxes[template]["holds"], originals)
         passed = all(c["result"] == "PASS" for c in checks.values())

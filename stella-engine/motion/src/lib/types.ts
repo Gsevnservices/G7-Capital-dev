@@ -1,5 +1,5 @@
 // The shape of job.json, written by engine/motion.py. Everything on screen comes from here.
-export type Template = 'HookReveal' | 'Collection' | 'OfferBlast';
+export type Template = 'HookReveal' | 'Collection' | 'OfferBlast' | 'Cinematic';
 
 export type Product = {
   name: string;
@@ -14,8 +14,22 @@ export type Product = {
   sharp: Record<string, string>;  // scale -> the same pixels already resized to that scale
 };
 
+/** Cinematic only: the background and the shadow layer, written by engine/cinema.py. */
+export type Scene = {
+  src: string;                    // scene photo, matched to the product, `edge` pixels bigger on every side
+  soft: string;                   // the same scene, strongly blurred
+  travel: string;                 // how much each point follows the camera (red x 256 + green)
+  edge: number;
+  baseY: number;                  // the product's base stands here
+  light: -1 | 1;                  // light from the left or the right
+  top: string;                    // colour behind the headline
+  shade: string;
+  glow: string;
+  under: {src: string; x: number; y: number; scale: number; w: number; h: number};   // in the product's own pixels
+};
+
 export type Props = {
-  shop: {name: string; city: string; handle: string; accent: string; accent2: string};
+  shop: {name: string; city: string; area: string; address: string; phone: string; whatsapp: string; handle: string; accent: string; accent2: string};
   style: {
     bg: [string, string];
     glow: string;
@@ -26,11 +40,16 @@ export type Props = {
     pattern: 'rings' | 'stripes' | 'rays' | 'lights';
     sticker: 'scallop' | 'tag' | 'burst' | 'seal';
   };
-  text: {hook: string; title: string; order: string; offer: string; oldPrice: string; newPrice: string};
+  text: {hook: string; title: string; order: string; offer: string; mrp: string};
   festival: string;
   products: Product[];
   beats: number[];                // seconds, empty without music
   music: string;                  // file name, empty without music
   musicStart: number;             // seconds to skip at the start of the track
+  scene?: Scene;
+  closeUps?: {x: number; y: number; zoom: number}[];   // centre of each close-up in the cut-out, and its scale
+  logo?: string;
+  initials?: string;
+  headline?: string;
   audit?: boolean;                // tests only: report where every text is
 };

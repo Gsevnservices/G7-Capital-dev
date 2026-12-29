@@ -2,12 +2,14 @@
 import {createContext, useContext, useEffect, useState, type FC, type ReactNode} from 'react';
 import {AbsoluteFill, cancelRender, continueRender, delayRender, staticFile} from 'remotion';
 import bold from '../../../fonts/NotoSans-Bold.ttf';
+import serif from '../../../fonts/PlayfairDisplay.ttf';
 import regular from '../../../fonts/NotoSans-Regular.ttf';
 import hindiBold from '../../../fonts/NotoSansDevanagari-Bold.ttf';
 import hindiRegular from '../../../fonts/NotoSansDevanagari-Regular.ttf';
 import type {Props} from './types';
 
 export const FONT = 'Stella, StellaHindi';
+export const SERIF = 'StellaSerif, StellaHindi, Stella';
 const Pictures = createContext<Record<string, HTMLImageElement>>({});
 export const usePicture = (src: string) => useContext(Pictures)[src];
 
@@ -19,11 +21,14 @@ const picture = async (src: string) => {
 };
 
 const loadAll = async (props: Props) => {
-  const faces = [['Stella', bold, '700'], ['Stella', regular, '400'], ['StellaHindi', hindiBold, '700'], ['StellaHindi', hindiRegular, '400']];
+  const faces = [['Stella', bold, '700'], ['Stella', regular, '400'], ['StellaHindi', hindiBold, '700'], ['StellaHindi', hindiRegular, '400'],
+    ['StellaSerif', serif, '400 900']];
   await Promise.all(faces.map(async ([family, url, weight]) => {
     (document.fonts as unknown as Set<FontFace>).add(await new FontFace(family, `url(${url})`, {weight}).load());
   }));
   const files = props.products.flatMap((p) => [p.src, p.shadow, ...Object.values(p.sharp)]);
+  if (props.scene) files.push(props.scene.src, props.scene.soft, props.scene.travel, props.scene.under.src);
+  if (props.logo) files.push(props.logo);
   return Object.fromEntries(await Promise.all([...new Set(files)].map(picture)));
 };
 

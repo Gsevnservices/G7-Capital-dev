@@ -32,6 +32,11 @@
         "no_price": "{name} for your home?",
         "plain": "A new look for your home?"
       }
+    },
+    "cinematic": {
+      "glossy": true,
+      "hinglish": "Kuch khaas, aapke ghar ke liye",
+      "english": "Something special for your home"
     }
   }
 }

@@ -114,7 +114,7 @@ export const ProductImage: FC<{product: Product; box: Box}> = ({product: p, box}
 };
 
 /** A bright band that crosses the product once. Only used outside hold frames. */
-export const Sweep: FC<{product: Product; box: Box; progress: number}> = ({product: p, box, progress}) => {
+export const Sweep: FC<{product: Product; box: Box; progress: number; strength?: number}> = ({product: p, box, progress, strength = 0.62}) => {
   const ref = useRef<HTMLCanvasElement>(null);
   const im = usePicture(p.src);
   const w = Math.ceil(p.w * box.scale);
@@ -130,11 +130,11 @@ export const Sweep: FC<{product: Product; box: Box; progress: number}> = ({produ
     const x = -0.6 * w + progress * 2.2 * w;
     const g = c.createLinearGradient(x - 0.24 * w, 0, x + 0.24 * w, 0.24 * w);
     g.addColorStop(0, 'rgba(255,255,255,0)');
-    g.addColorStop(0.5, 'rgba(255,255,255,0.62)');
+    g.addColorStop(0.5, `rgba(255,255,255,${strength})`);
     g.addColorStop(1, 'rgba(255,255,255,0)');
     c.fillStyle = g;
     c.fillRect(0, 0, w, h);
-  }, [im, w, h, progress]);
+  }, [im, w, h, progress, strength]);
   if (progress <= 0 || progress >= 1) return null;
   return <canvas ref={ref} width={w} height={h} style={{position: 'absolute', left: box.x, top: box.y}} />;
 };

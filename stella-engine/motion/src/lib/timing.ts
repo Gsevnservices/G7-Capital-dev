@@ -42,6 +42,16 @@ export const offerTimes = (p: Props) => ({
   stamp: 126, burst: 128, clear: 178, hold2: 186, end: 198, total: 240,
 });
 
+/** Cinematic: fixed times, no beats. Every hold has at least 3 still frames on each side. */
+export const cinemaTimes = {
+  arrive: 15, hold1: 18, go: 21, hookOut: 29, in1: 34, in1Done: 44,
+  still1: 54, hold2: 58, sweep1: 62, in2: 80, in2Done: 90,
+  still2: 100, hold3: 104, sweep2: 108, back: 124, backDone: 136,
+  settled: 159, hold4: 165, drift: 171, cardOut: 200, end: 202, endDone: 216, dim: 287, total: 300,
+};
+export const easeOut = (p: number) => 1 - (1 - p) ** 3;
+export const easeIn = (p: number) => p ** 3;
+
 /** Title, then one product per cut (0.9 to 1.3 seconds, on a beat if there is music), grid, end card. */
 export const collectionTimes = (p: Props) => {
   const cuts = [onBeat(p.beats, 24, 20, 30)];
