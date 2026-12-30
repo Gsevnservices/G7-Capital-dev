@@ -1,19 +1,23 @@
-// D) CINEMATIC: one product, 10 seconds, like a product film. Real scene with depth, two real close-ups,
+// D) CINEMATIC: one product, 10 seconds, like a product film. A set with depth, two real close-ups (or one slow
+// push-in when the photo is too soft for them),
 // a quiet price card, and the shop's own details. Slow and smooth: nothing shakes, slams or bounces.
 import type {CSSProperties, FC, ReactNode} from 'react';
 import {AbsoluteFill, Img, staticFile, useCurrentFrame} from 'remotion';
 import {DeepScene, Dust} from '../lib/backdrop';
 import {DARK, LIGHT, contrast, fade, inkOn, mix} from '../lib/colour';
-import {WINDOW, closeUpBox, heroBox, type Hold} from '../lib/product';
+import {WINDOW, camera, closeUpBox, heroBox, pushBox, pushCamera, pushShift, type Box, type Hold} from '../lib/product';
 import {SERIF} from '../lib/ready';
 import {Music, ProductImage, Sweep} from '../lib/scene';
 import {Line, textWidth, useFit} from '../lib/text';
 import {cinemaTimes as t, easeOut, ramp, smooth} from '../lib/timing';
 import type {Props} from '../lib/types';
 
-export const HOLD_FRAMES = (): Hold[] => [
-  {frame: t.hold1, products: [0]}, {frame: t.hold2, products: [0], window: WINDOW},
-  {frame: t.hold3, products: [0], window: WINDOW}, {frame: t.hold4, products: [0]},
+export const HOLD_FRAMES = (props: Props): Hold[] => [
+  {frame: t.hold1, products: [0]},
+  ...(props.closeUps!.length
+    ? [t.hold2, t.hold3].map((frame) => ({frame, products: [0], window: WINDOW, label: 'close-up'}))
+    : [{frame: t.pushHold, products: [0], label: 'push-in'}]),
+  {frame: t.hold4, products: [0]},
 ];
 export const DURATION = () => t.total;
 
@@ -145,6 +149,34 @@ const EndCard: FC<{props: Props; frame: number}> = ({props, frame}) => {
   );
 };
 
+/** The set, the shadow and the product standing on it. */
+const Standing: FC<{props: Props; frame: number; box: Box; zoom: number; pan: number}> = ({props, frame, box, zoom, pan}) => {
+  const {under} = props.scene!;
+  return (
+    <>
+      <DeepScene scene={props.scene!} frame={frame} zoom={zoom} pan={pan} />
+      <Dust scene={props.scene!} frame={frame} />
+      <Img src={staticFile(under.src)} style={{position: 'absolute', left: 0, top: 0, maxWidth: 'none', width: under.w, height: under.h, transformOrigin: '0 0',
+        transform: `translate(${box.x + under.x * box.scale}px, ${box.y + under.y * box.scale}px) scale(${under.scale * box.scale})`}} />
+      <ProductImage product={props.products[0]} box={box} />
+    </>
+  );
+};
+
+/** Instead of close-ups: the whole item, nearer, still standing on its surface. */
+const PushIn: FC<{props: Props; frame: number}> = ({props, frame}) => {
+  const box = pushBox(frame, props);
+  const up = pushShift(props);
+  return (
+    <div style={{position: 'absolute', left: 0, top: 0, width: WINDOW[2], height: WINDOW[3], overflow: 'hidden', opacity: go(frame, t.in1, t.in1Done)}}>
+      <div style={{position: 'absolute', left: 0, top: -up, width: 1080, height: 1920}}>
+        <Standing props={props} frame={frame} box={{...box, y: box.y + up}} {...pushCamera(frame, props)} />
+      </div>
+      <Sweep product={props.products[0]} box={box} progress={smooth(ramp(frame, 60, 86))} strength={0.22} />
+    </div>
+  );
+};
+
 /** One close-up: the product's own pixels, nothing over them except one soft light after the hold. */
 const CloseUp: FC<{props: Props; frame: number; i: number}> = ({props, frame, i}) => {
   const [from, to, sweep] = i === 0 ? [t.in1, t.in1Done, t.sweep1] : [t.in2, t.in2Done, t.sweep2];
@@ -164,11 +196,10 @@ export const Cinematic: FC<Props> = (props) => {
   const accentDark = mix(shop.accent, '#000000', 0.62);
   const head = useFit(props.headline || p.name || shop.name, 900, 98, 2, 600, 40, SERIF);
   const third = useFit(p.name || props.headline || shop.name, 900, 88, 1, 600, 36, SERIF);
-  if (!scene || !props.closeUps) {
+  if (!scene || !props.closeUps || !props.item) {
     return <AbsoluteFill style={{background: '#222', color: 'white', font: '48px sans-serif', padding: 80, paddingTop: 300}}>This job has no scene. Run stella.py with --template cinematic, then preview again.</AbsoluteFill>;
   }
   const hero = f < t.in1Done || f >= t.back;
-  const box = heroBox(f, props);
   const ink = inkOn(scene.top);
   const headOut = 1 - go(f, t.go, t.hookOut);
   const close = 1 - go(f, t.back, t.backDone);
@@ -179,11 +210,7 @@ export const Cinematic: FC<Props> = (props) => {
       <AbsoluteFill style={{opacity: 1 - go(f, t.dim, t.total - 1)}}>
         {hero && f < t.endDone ? (
           <>
-            <DeepScene scene={scene} frame={f} />
-            <Dust scene={scene} frame={f} />
-            <Img src={staticFile(scene.under.src)} style={{position: 'absolute', left: 0, top: 0, maxWidth: 'none', width: scene.under.w, height: scene.under.h, transformOrigin: '0 0',
-              transform: `translate(${box.x + scene.under.x * box.scale}px, ${box.y + scene.under.y * box.scale}px) scale(${scene.under.scale * box.scale})`}} />
-            <ProductImage product={p} box={box} />
+            <Standing props={props} frame={f} box={heroBox(f, props)} {...camera(f)} />
           </>
         ) : null}
 
@@ -201,8 +228,8 @@ export const Cinematic: FC<Props> = (props) => {
               <Img src={staticFile(scene.soft)} style={{position: 'absolute', left: 0, top: -WINDOW[3], width: 1080, height: 1920}} />
               <AbsoluteFill style={{background: fade(accentDark, 0.88), borderTop: `2px solid ${shop.accent2}`}} />
             </div>
-            <CloseUp props={props} frame={f} i={0} />
-            {f >= t.in2 ? <CloseUp props={props} frame={f} i={1} /> : null}
+            {props.closeUps.length ? <CloseUp props={props} frame={f} i={0} /> : <PushIn props={props} frame={f} />}
+            {props.closeUps.length && f >= t.in2 ? <CloseUp props={props} frame={f} i={1} /> : null}
           </AbsoluteFill>
         ) : null}
         {nameIn > 0 ? (

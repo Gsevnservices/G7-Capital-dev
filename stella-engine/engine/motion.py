@@ -67,6 +67,12 @@ def hook_line(tpl, shop, product):
 
 
 # ---------- the job folder ----------
+def rest_place(cut, item):
+    """Size and place of a Cinematic product at rest, from the same code the template uses (product.ts)."""
+    h, w = cut.alpha.shape
+    return json.loads(_run(["node", "scripts/place.mjs", json.dumps({"w": w, "h": h, "pad": PAD, "item": item})], "Working out the product's size"))
+
+
 def _silhouette(cut):
     """Blurred, quarter-size outline in black: the soft shadow behind the product."""
     margin = int(round(0.12 * max(cut.alpha.shape) / 4)) * 4
@@ -84,10 +90,11 @@ def _sharp(cut, scale):
     return Image.merge("RGBA", (*rgb.split(), a))
 
 
-def write_job(slug, shop, tpl, items, templates, title=None, music_folder=music.FOLDER, extras=None):
+def write_job(slug, shop, tpl, items, templates, title=None, music_folder=music.FOLDER, extras=None, smooth=None):
     """items: list of (product words, Cutout). Writes everything the templates need; returns (job file, boxes).
 
     extras(folder, slug): writes more pictures into the job folder and returns more job facts (Cinematic).
+    smooth(picture): softens the edge of close-ups (Cinematic).
     """
     folder = JOBS / slug
     shutil.rmtree(folder, ignore_errors=True)
@@ -129,7 +136,8 @@ def write_job(slug, shop, tpl, items, templates, title=None, music_folder=music.
             sharp = products[hold["product"]]["sharp"]
             if hold["key"] not in sharp:
                 name = f"sharp{hold['product']}_{hold['key']}.png"
-                _sharp(items[hold["product"]][1], hold["scale"]).save(folder / name, compress_level=1)
+                pic = _sharp(items[hold["product"]][1], hold["scale"])
+                (smooth(pic) if smooth and hold.get("window") else pic).save(folder / name, compress_level=1)
                 sharp[hold["key"]] = f"jobs/{slug}/{name}"
     path.write_text(json.dumps(job, ensure_ascii=False), encoding="utf-8")
     return path, boxes
@@ -155,7 +163,7 @@ def check(out, holds, originals):
     results = {}
     for h in holds:
         photo, cut = originals[h["product"]]
-        key = f"{h['frame'] / reel.FPS:.1f}s" + (f" product {h['product'] + 1}" if len(originals) > 1 else "") + (f" close-up {h['scale']:.2f}x" if h.get("window") else "")
+        key = f"{h['frame'] / reel.FPS:.1f}s" + (f" product {h['product'] + 1}" if len(originals) > 1 else "") + (f" {h['label']} {h['scale']:.2f}x" if h.get("label") else "")
         results[key] = verify.check_video(pictures[h["frame"]], photo, cut.alpha, cut.bbox, _Box(h), h.get("window"))
     return results
 

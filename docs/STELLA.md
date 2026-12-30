@@ -63,6 +63,7 @@ matters to a customer: the same shapes, the same print and the same colours. It 
 frame** (see section 9), and each one passes only if:
 
 - the structure score (SSIM, measured on brightness) is 0.97 or more, where 1 is identical;
+- no single area of the item differs by more than 2.5 brightness levels, so damage in one place is not averaged away;
 - the average red, green and blue are each within 3 of the photo;
 - the average hue change is 4 degrees or less;
 - at least 70% of the product could be compared.
@@ -193,38 +194,64 @@ product once with no browser in between.
 
 ## 10. Cinematic
 
-One premium template, meant to look like a product film: the shop's real product standing in a scene, a slow
-camera with depth, real close-ups, and the shop's details. Nothing shakes, slams or bounces.
+One premium template, meant to look like a product film: the shop's real product standing on a set, a slow
+camera with depth, real close-ups, and the shop's details. Nothing shakes, slams or bounces. The look (layout,
+fonts, colours, timing) was approved with the blue vase reel.
+
+**The shop sends only the product photo.** Stella draws the set behind it to suit the item, without AI.
 
 | Time | What is on screen | Hold |
 |---|---|---|
-| 0 to 1.2s | Product in the scene, camera moves in, opening line on the first frame | 0.6s |
-| 1.2 to 4.2s | Two close-ups of the product's own surface, product name below | 1.9s and 3.5s |
+| 0 to 1.2s | Item on its set, camera moves in, opening line on the first frame | 0.6s |
+| 1.2 to 4.2s | Two close-ups, item name below. Soft photo: one slow push-in on the whole item | 1.9s and 3.5s, or 3.3s |
 | 4.2 to 6.7s | Back to the full scene, price card | 5.5s |
 | 6.7 to 10s | End card: logo or initials, shop, area, address, phone, WhatsApp; fades out | |
 
-A strip with shop name, area and phone stays on screen from 0.6s until the end card. During close-ups the product
-fills the top of the screen and all words sit on a panel below, so text never covers it.
+A strip with shop name, area and phone stays on screen from 0.6s until the end card. Text never covers the item.
 
-**The scene photo.** Put one per category in `stella-engine/scenes/`, for example `scenes/crockery.jpg`, or use
-`--scene path`. Git ignores this folder. A good one is upright, at least 1300 x 2200 pixels, shows an empty table
-from the front with a wall behind it, and has light from one side. Without one, Stella builds a simple wall, table
-and window light by itself, without AI. That stand-in is for testing; it will not pass for a real photoshoot.
+**1. Reading the photo** (`engine/item.py`, results in `verify.json` under `item`)
 
-**How it works**
+- **Shape:** tall, square, wide or flat.
+- **Camera angle:** from the oval at the top of a cup, or the curve of the base. Side (under 10 degrees), slightly
+  above (10 to 35) or top-down (over 35). If it cannot be read, a normal phone angle of 15 degrees is assumed.
+- **Base:** where the item touches the ground. Handles are ignored.
+- **Light:** which side of the item is brighter.
+- **Usable zoom:** how far the photo can be enlarged before it looks soft, 1.6x at most.
 
-1. A free AI model on this computer (Depth Anything V2 Small, about 100 MB, downloaded once) works out how near each
-   part of the scene is. Without it, Stella uses a simple top-to-bottom depth and says so.
-2. Stella finds the table's far edge and crops the scene so the product stands on the table.
-3. The scene is tinted and brightened part of the way toward the product, and blurred away from it. **The product
-   is never graded.**
-4. Shadow, faint reflection (shiny surfaces only) and a thin rim of light are drawn behind the product. The rim
-   starts outside its outline.
-5. The two most detailed parts of the product are chosen for the close-ups. The photo is never enlarged more than
-   2x, and less if it is not sharp enough.
+**2. The set** (`engine/plate.py`) is drawn from the same camera angle as the photo. A low angle shows a thin
+table, a higher one a deep table, and top-down only the surface. Light comes from the item's own bright side.
 
-**Files:** `engine/plate.py` (scene), `engine/cinema.py` (shadows, close-ups), `motion/src/lib/backdrop.tsx` (moving
-background), `motion/src/templates/Cinematic.tsx`, `tests/test_cinematic.py`.
+| Category | Set |
+|---|---|
+| Crockery | Warm wall, window shadows, light stone table (the approved look) |
+| Food | Warm wall, wooden table |
+| Supermart | Clean bright wall, counter |
+| Fashion | Plain studio backdrop without a table edge, soft floor shadow |
 
-**Not proven yet:** real product photos, real scene photos, and how it looks. The checks cannot judge beauty.
-Hanging clothes work, but the scene is a table, so a scene made for clothes would suit them better.
+The set is tinted and brightened part of the way toward the item. **The item is never graded.**
+
+**3. Size and place** (`restPlace()` in `motion/src/lib/product.ts`)
+
+| Shape | Size on screen |
+|---|---|
+| Tall | 52% of the height is the aim, but 45% is the most that fits between the words, so tall items get 45% |
+| Square | 40% of the height |
+| Wide | 78% of the width |
+| Flat | 82% of the width, or as much as fits between the words |
+
+The item's base must be within 2 pixels of the set's surface on every frame that shows the whole item.
+`boxes.mjs` checks this first and stops the render if it is not.
+
+**4. Close-ups** always show at least 45% of the item's width and part of its outline, so it stays recognisable.
+The two are chosen far apart. The cut-out edge is softened by one pixel, outside the item only. If the usable zoom
+is under 1.2x, one slow push-in on the whole item replaces them, and `verify.json` says so.
+
+**Files:** `engine/item.py`, `engine/plate.py`, `engine/cinema.py` (shadows, reflection), `motion/scripts/place.mjs`,
+`motion/src/lib/backdrop.tsx` (moving background), `motion/src/templates/Cinematic.tsx`, `tests/test_cinematic.py`.
+
+**Limits:** checks cannot judge beauty. A round ball looks the same as a plate from above, so it would be treated as
+one. A box photographed from above has a straight front edge and is read as a side view. Only one real photo has been
+tried so far.
+
+For developers only: `--scene path` uses a scene photo instead of the set. A small local AI model (Depth Anything V2
+Small) then works out its depth. This is the only thing that needs `torch` and `transformers`.

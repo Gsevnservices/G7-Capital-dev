@@ -46,6 +46,7 @@ export const offerTimes = (p: Props) => ({
 export const cinemaTimes = {
   arrive: 15, hold1: 18, go: 21, hookOut: 29, in1: 34, in1Done: 44,
   still1: 54, hold2: 58, sweep1: 62, in2: 80, in2Done: 90,
+  pushStill: 92, pushHold: 98, pushOn: 104,             // when the photo is too soft for close-ups
   still2: 100, hold3: 104, sweep2: 108, back: 124, backDone: 136,
   settled: 159, hold4: 165, drift: 171, cardOut: 200, end: 202, endDone: 216, dim: 287, total: 300,
 };

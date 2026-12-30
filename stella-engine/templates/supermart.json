@@ -36,7 +36,12 @@
     "cinematic": {
       "glossy": true,
       "hinglish": "Roz ki zaroorat, ek hi jagah",
-      "english": "Everyday needs, all in one place"
+      "english": "Everyday needs, all in one place",
+      "set": {
+        "kind": "counter",
+        "wall": "#F4F2EC",
+        "table": "#ECEBE6"
+      }
     }
   }
 }

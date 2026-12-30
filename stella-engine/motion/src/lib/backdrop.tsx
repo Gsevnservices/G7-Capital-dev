@@ -2,7 +2,6 @@
 // light rays and a little film grain. Drawn by the graphics chip, always BEHIND the product.
 import {useLayoutEffect, useRef, type FC} from 'react';
 import {random} from 'remotion';
-import {camera} from './product';
 import {usePicture} from './ready';
 import type {Scene} from './types';
 
@@ -78,7 +77,7 @@ const setUp = (canvas: HTMLCanvasElement, photo: HTMLImageElement, travel: HTMLI
   return {gl, set: (name: string, ...v: number[]) => gl.uniform1f(gl.getUniformLocation(program, name), v[0]), program};
 };
 
-export const DeepScene: FC<{scene: Scene; frame: number}> = ({scene, frame}) => {
+export const DeepScene: FC<{scene: Scene; frame: number; zoom: number; pan: number}> = ({scene, frame, zoom, pan}) => {
   const ref = useRef<HTMLCanvasElement>(null);
   const tools = useRef<ReturnType<typeof setUp> | null>(null);
   const [photo, travel] = [usePicture(scene.src), usePicture(scene.travel)];
@@ -87,9 +86,8 @@ export const DeepScene: FC<{scene: Scene; frame: number}> = ({scene, frame}) => 
   }, [photo, travel]);
   useLayoutEffect(() => {
     const {gl, set, program} = tools.current!;
-    const c = camera(frame);
-    set('zoom', c.zoom);
-    set('pan', c.pan);
+    set('zoom', zoom);
+    set('pan', pan);
     set('base', scene.baseY);
     set('edge', scene.edge);
     set('side', scene.light);
@@ -97,7 +95,7 @@ export const DeepScene: FC<{scene: Scene; frame: number}> = ({scene, frame}) => 
     gl.uniform3f(gl.getUniformLocation(program, 'glow'), ...([1, 3, 5].map((i) => parseInt(scene.glow.slice(i, i + 2), 16) / 255) as [number, number, number]));
     gl.drawArrays(gl.TRIANGLES, 0, 3);
     gl.finish();
-  }, [frame, scene, photo, travel]);
+  }, [frame, scene, photo, travel, zoom, pan]);
   return <canvas ref={ref} width={W} height={H} style={{position: 'absolute', inset: 0}} />;
 };
 

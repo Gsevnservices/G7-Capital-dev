@@ -75,7 +75,7 @@ def shrunk(cut):
 
 def show(name, crf, checks):
     for when, r in checks.items():
-        print(f"{name:<40}CRF {crf} {when:<16}{r['result']}  SSIM {r['ssim']:.4f}  drift {str(r['colour_drift_rgb']):<21}"
+        print(f"{name:<40}CRF {crf} {when:<16}{r['result']}  SSIM {r['ssim']:.4f}  area {r['worst_area']:>5}  drift {str(r['colour_drift_rgb']):<21}"
               f" hue {r['hue_shift_deg']:>5}  covered {r['product_covered_pct']}%", flush=True)
 
 

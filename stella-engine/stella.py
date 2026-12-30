@@ -6,7 +6,8 @@ Each photo gets pictures and two reels. Three or more photos also get one Collec
 
     python stella.py --shop shops/demo-crockery.json --in photo.jpg --out output/review --template cinematic
 
-The Cinematic reel is made only when asked for by name. It places the product in a scene from scenes/.
+The Cinematic reel is made only when asked for by name. It needs only the product photo: the set behind
+it is drawn to suit the item.
 
 Name a photo  dinner-set_rs1349.jpg  to put the name and price on the content. The price is always what the
 customer pays. Add the MRP, as in  dinner-set_rs1349_mrp1499.jpg,  to show it struck out.
@@ -24,7 +25,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageCms
 
-from engine import caption, cinema, cutout, motion, plate, posts, text, verify
+from engine import caption, cinema, cutout, item, motion, plate, posts, text, verify
 from engine.load import PHOTO_TYPES, load_photo
 
 HERE = Path(__file__).resolve().parent
@@ -153,28 +154,39 @@ def make_pack(path, folder, shop, tpl, offer, session, templates, job):
     return report, product, photo, cut
 
 
-def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path):
+def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path=None, name=None, price=None):
     """One Cinematic reel, its caption and its check report. Returns the report."""
     started = time.perf_counter()
     product = read_name(path, offer)
+    if name is not None:
+        product["name"] = name
+    if price is not None:
+        product |= {"price": text.rupees(price), "mrp": ""}
     photo = load_photo(path, 4096)                 # more of the original detail, for the close-ups
     cut = cutout.make_cutout(photo, session)
     seconds = {"cutout": round(time.perf_counter() - started, 1)}
-    name = motion.FILES["Cinematic"]
-    clear(folder, [name, "caption.txt", "verify.json"])
+    reel = motion.FILES["Cinematic"]
+    clear(folder, [reel, "caption.txt", "verify.json"])
     t0 = time.perf_counter()
-    scene = plate.build(shop["category"], tpl, cut, scene_path)
-    job_file, boxes = motion.write_job(job, shop, tpl, [(product, cut)], ["Cinematic"], extras=cinema.extras(cut, cut, shop, tpl, scene))
+    facts = item.analyse(cut, tpl["surface"] == "wall")
+    spots = item.close_ups(cut, facts)
+    place = motion.rest_place(cut, facts)
+    scene = plate.build(tpl, cut, facts, place["baseY"], scene_path)
+    job_file, boxes = motion.write_job(job, shop, tpl, [(product, cut)], ["Cinematic"],
+                                       extras=cinema.extras(cut, facts, spots, place, shop, tpl, scene), smooth=cinema.smooth_edge)
     seconds["scene"] = round(time.perf_counter() - t0, 1)
-    close = cinema.describe(job_file)
     notes = []
-    if close["zoom_limit_from_sharpness"] < cinema.MAX_ZOOM:
-        notes.append(f"the photo is not sharp enough for a {cinema.MAX_ZOOM:g}x close-up, so {close['zoom']}x was used")
-    results = {name: motion.make_reel("Cinematic", job_file, boxes, folder / name, [(photo, cut)])}
+    if not spots:
+        notes.append(f"the photo is too soft for close-ups (usable zoom {facts['usable_zoom']}x, 1.2x is needed), so there is one slow push-in on the whole item instead")
+    ground, rest = boxes["Cinematic"]["ground"], boxes["Cinematic"]["rest"]
+    on_screen = {"width_pct": round(rest["width"] / 10.8, 1), "height_pct": round(rest["height"] / 19.2, 1), "scale": round(rest["scale"], 3),
+                 "limited_by": rest["limited_by"], "base_row": rest["baseY"], **ground}
+    results = {reel: motion.make_reel("Cinematic", job_file, boxes, folder / reel, [(photo, cut)])}
     (folder / "caption.txt").write_text(caption.make_caption(shop, product), encoding="utf-8")
     seconds["total"] = round(time.perf_counter() - started, 1)
     return finish(folder, results, {"photo": path.name, "result": "", "please_check": cut.warnings, "notes": notes,
-                                    "scene": scene.facts, "close_ups": close, "seconds": seconds})
+                                    "item": facts, "size_on_screen": on_screen, "set": scene.facts,
+                                    "close_ups": spots or "one slow push-in on the whole item", "seconds": seconds})
 
 
 def make_set(items, folder, shop, tpl, offer, templates, job):
@@ -230,7 +242,9 @@ def main():
     ap.add_argument("--in", dest="folder", required=True, help="folder with product photos, or one photo")
     ap.add_argument("--out", default="output", help="where the packs go")
     ap.add_argument("--template", default="all", choices=[*TEMPLATES, "all", "cinematic"], help="which reel to make (default: all, which does not include cinematic)")
-    ap.add_argument("--scene", help="background photo for cinematic (default: scenes/<category>.jpg)")
+    ap.add_argument("--scene", help=argparse.SUPPRESS)            # developers only: a scene photo instead of the set
+    ap.add_argument("--name", help="product name for cinematic, instead of the one in the photo's name")
+    ap.add_argument("--price", type=int, help="price for cinematic, instead of the one in the photo's name, e.g. 349")
     ap.add_argument("--offer", help='replace the shop\'s usual offer, e.g. "10%% OFF", or "none"')
     args = ap.parse_args()
 
@@ -241,8 +255,10 @@ def main():
     src = Path(args.folder)
     if not src.exists():
         sys.exit(f"Not found: {src}")
-    if args.scene and args.template != "cinematic":
-        sys.exit("--scene only works with --template cinematic")
+    if args.template != "cinematic" and (args.scene or args.name is not None or args.price is not None):
+        sys.exit("--name and --price only work with --template cinematic")
+    if src.is_dir() and (args.name is not None or args.price is not None):
+        sys.exit("--name and --price are for one photo: give --in the photo itself, not the folder")
     files = [src] if src.is_file() else sorted(p for p in src.iterdir() if p.is_file() and not p.name.startswith("."))
     photos = [p for p in files if p.suffix.lower() in PHOTO_TYPES]
     skipped = [p.name for p in files if p not in photos]
@@ -272,7 +288,7 @@ def main():
         try:
             if cinematic:                         # one photo: straight into --out; a folder: one folder per photo
                 folder = Path(args.out) if src.is_file() else folder
-                failed += tell(make_cinematic(path, folder, shop, tpl, offer, session, job_name(args.shop, f"{slug}-cinematic"), args.scene), folder)
+                failed += tell(make_cinematic(path, folder, shop, tpl, offer, session, job_name(args.shop, f"{slug}-cinematic"), args.scene, args.name, args.price), folder)
                 continue
             rep, words, photo, cut = make_pack(path, folder, shop, tpl, offer, session, templates, job_name(args.shop, slug))
         except (ValueError, OSError, motion.MotionError) as e:             # one bad photo must not stop the rest

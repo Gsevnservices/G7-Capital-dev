@@ -8,6 +8,6 @@ uharfbuzz==0.57.0
 # Finds the beats in a music track, so cuts land on them.
 librosa==1.1.0
 soundfile==0.14.0
-# Works out the depth of the background scene for the Cinematic reel (free model, runs on this computer).
+# For developers only: depth of a scene photo given with --scene (free model, runs on this computer).
 torch==2.16.0
 transformers==5.27.1

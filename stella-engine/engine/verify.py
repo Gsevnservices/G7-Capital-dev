@@ -12,6 +12,8 @@ A picture passes with all of:
 
 A reel frame passes with all of:
   - structure score (SSIM, on brightness) of 0.97 or more
+  - no single area (121 x 121 pixels) differs by more than 2.5 brightness levels on average. The structure score
+    is an average over the whole product, so on a large plain item it can miss damage in one place
   - average red, green and blue each within 3 of the photo
   - average hue change of 4 degrees or less
   - the same 70% rule
@@ -64,6 +66,7 @@ def check(finished, photo, alpha, bbox, box):
 # wrong question for a video. This asks: same shapes, same print, same colours?
 # ---------------------------------------------------------------------------------------
 MIN_SSIM, MAX_DRIFT, MAX_HUE = 0.97, 3.0, 4.0
+AREA, MAX_AREA = 121, 2.5             # honest reels measure up to 1.4 here, a blurred patch 4.8 or more
 MIN_FILLED = 0.25                    # a close-up must be at least this full of product
 
 
@@ -84,6 +87,19 @@ def _ssim(x, y, inside):
     c1, c2 = (0.01 * 255) ** 2, (0.03 * 255) ** 2
     score = (2 * mx * my + c1) * (2 * cov + c2) / ((mx * mx + my * my + c1) * (vx + vy + c2))
     return float(score[inside].mean())
+
+
+def _worst_area(x, y, inside):
+    """The largest average brightness difference in any one area of the product.
+
+    Both pictures are smoothed a little first, so that video compression and fine grain do not count.
+    """
+    m = inside.astype(np.float32)
+    weight = np.maximum(cv2.GaussianBlur(m, (0, 0), 2), 1e-3)
+    diff = np.abs(cv2.GaussianBlur((x - y).astype(np.float32) * m, (0, 0), 2) / weight)
+    full = cv2.boxFilter(m, -1, (AREA, AREA))
+    mean = cv2.boxFilter(diff * m, -1, (AREA, AREA)) / np.maximum(full, 1e-3)
+    return float(mean[inside & (full >= 0.6 * full.max())].max())     # areas that are mostly product
 
 
 def _hue_shift(got, want):
@@ -129,9 +145,10 @@ def check_video(frame, photo, alpha, bbox, box, window=None):
 
     luma = np.array([0.2126, 0.7152, 0.0722])                # brightness, HD video standard
     ssim = _ssim(got @ luma, want @ luma, inside)
+    area = _worst_area(got @ luma, want @ luma, inside)
     drift = np.abs(got[inside].mean(axis=0) - want[inside].mean(axis=0))
     hue = _hue_shift(got[inside], want[inside])
-    ok = ssim >= MIN_SSIM and drift.max() <= MAX_DRIFT and hue <= MAX_HUE
-    return {"result": "PASS" if ok else "FAIL", "ssim": round(ssim, 4),
+    ok = ssim >= MIN_SSIM and area <= MAX_AREA and drift.max() <= MAX_DRIFT and hue <= MAX_HUE
+    return {"result": "PASS" if ok else "FAIL", "ssim": round(ssim, 4), "worst_area": round(area, 2),
             "colour_drift_rgb": [round(float(d), 2) for d in drift], "hue_shift_deg": round(hue, 2),
             "product_covered_pct": round(float(covered) * 100, 1)}

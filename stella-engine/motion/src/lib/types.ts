@@ -14,13 +14,23 @@ export type Product = {
   sharp: Record<string, string>;  // scale -> the same pixels already resized to that scale
 };
 
+/** Cinematic only: what engine/item.py measured from the product photo. */
+export type Item = {
+  shape: 'tall' | 'square' | 'wide' | 'flat';
+  view: 'side' | 'slightly above' | 'top-down';
+  base_y: number;                 // lowest point that touches the ground, in cut-out pixels
+  usable_zoom: number;            // enlarging the photo more than this would look soft
+};
+
 /** Cinematic only: the background and the shadow layer, written by engine/cinema.py. */
 export type Scene = {
   src: string;                    // scene photo, matched to the product, `edge` pixels bigger on every side
   soft: string;                   // the same scene, strongly blurred
   travel: string;                 // how much each point follows the camera (red x 256 + green)
   edge: number;
-  baseY: number;                  // the product's base stands here
+  baseY: number;                  // the product's base stands here...
+  surfaceY: number;               // ...and this is where the set's surface really is. boxes.mjs compares them
+  tableEdgeY: number | null;      // far edge of the table, if there is one
   light: -1 | 1;                  // light from the left or the right
   top: string;                    // colour behind the headline
   shade: string;
@@ -47,7 +57,8 @@ export type Props = {
   music: string;                  // file name, empty without music
   musicStart: number;             // seconds to skip at the start of the track
   scene?: Scene;
-  closeUps?: {x: number; y: number; zoom: number}[];   // centre of each close-up in the cut-out, and its scale
+  item?: Item;
+  closeUps?: {x: number; y: number; zoom: number}[];   // centre of each close-up in the cut-out, and its scale. Empty = one slow push-in
   logo?: string;
   initials?: string;
   headline?: string;

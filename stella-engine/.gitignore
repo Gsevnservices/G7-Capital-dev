@@ -13,5 +13,5 @@ motion/public/jobs/
 # Your own music tracks stay private; only the sample list is kept
 music/*
 !music/index.json
-# Your own scene photos stay private
+# Scene photos (developers only) stay private
 scenes/

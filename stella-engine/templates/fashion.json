@@ -36,7 +36,12 @@
     "cinematic": {
       "glossy": false,
       "hinglish": "Aapka agla favourite outfit",
-      "english": "Your next favourite outfit"
+      "english": "Your next favourite outfit",
+      "set": {
+        "kind": "studio",
+        "wall": "#E2DCD4",
+        "table": "#DAD3CA"
+      }
     }
   }
 }

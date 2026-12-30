@@ -36,7 +36,12 @@
     "cinematic": {
       "glossy": true,
       "hinglish": "Kuch khaas, aapke ghar ke liye",
-      "english": "Something special for your home"
+      "english": "Something special for your home",
+      "set": {
+        "kind": "stone",
+        "wall": "#E9DFD2",
+        "table": "#F4ECE1"
+      }
     }
   }
 }

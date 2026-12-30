@@ -36,7 +36,12 @@
     "cinematic": {
       "glossy": true,
       "hinglish": "Aaj kuch meetha ho jaye",
-      "english": "Something sweet for today"
+      "english": "Something sweet for today",
+      "set": {
+        "kind": "wood",
+        "wall": "#EAD7C0",
+        "table": "#B98A5E"
+      }
     }
   }
 }

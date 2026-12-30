@@ -1,11 +1,11 @@
 // THE PRODUCT RULE. The product may only be moved, resized evenly and faded. This file is the only
 // place that decides where it is. The templates draw it here, and the fidelity check looks for it here.
 import {cinemaTimes, collectionTimes, easeIn, easeOut, hookTimes, offerTimes, ramp, settle, shake, smooth} from './timing';
-import type {Product, Props, Template} from './types';
+import type {Item, Product, Props, Template} from './types';
 
 export type Box = {x: number; y: number; scale: number; opacity: number; lift: number};
 export type Area = [number, number, number, number];                     // left, top, right, bottom
-export type Hold = {frame: number; products: number[]; window?: Area};   // which products to check when; window = a close-up's area
+export type Hold = {frame: number; products: number[]; window?: Area; label?: string};   // which products to check when; window = a close-up's area
 
 const MAX_UPSCALE = 2;                                                   // more would look blurry
 export const PUSH = 1.25;                                                // the "second angle" in HookReveal
@@ -107,7 +107,27 @@ const collectionBox = (f: number, props: Props, i: number): Box | null => {
 
 // ---- Cinematic ----
 export const WINDOW: Area = [0, 0, 1080, 1230];                          // close-ups fill this; words stay below it
-const TALL = 866;                                                         // 45% of the screen's height at the start
+
+// Size on screen by the item's shape. Words end at 524, and the branding strip starts at 1458, so an item can
+// never be taller than 866: a "tall" item reaches 45%, not its full 52%, because text may never touch it.
+const SIZE = {tall: {height: 0.52 * 1920}, square: {height: 0.4 * 1920}, wide: {width: 0.78 * 1080}, flat: {width: 0.82 * 1080}};
+const MAX_TALL = 866;
+const MAX_WIDE = 0.86 * 1080;
+const LOWEST_BASE = 1420;
+
+export type Rest = {scale: number; baseY: number; width: number; height: number; limited_by: string};
+/** Size and standing place at rest. Low items stand a little higher, so the picture stays balanced. */
+export const restPlace = (p: {w: number; h: number; pad: number; item: Item}): Rest => {
+  const w = p.w - 2 * p.pad;
+  const h = p.item.base_y - p.pad;                                        // down to the base line
+  const want = SIZE[p.item.shape];
+  const target = 'height' in want ? want.height / h : want.width / w;
+  const limits: [string, number][] = [
+    ['the size rule', target], ['room between the words', MAX_TALL / h], ['screen width', MAX_WIDE / w],
+    ['photo sharpness', p.item.usable_zoom], ['the 2x limit', MAX_UPSCALE / 1.05]];
+  const [limited_by, scale] = limits.reduce((x, y) => (y[1] < x[1] ? y : x));
+  return {scale, baseY: Math.round(LOWEST_BASE - 0.28 * (MAX_TALL - h * scale)), width: w * scale, height: h * scale, limited_by};
+};
 
 type Camera = {zoom: number; pan: number};
 /** The camera: how close it is and how far it has slid. The scene follows it by depth, the product as one piece. */
@@ -125,13 +145,52 @@ export const camera = (f: number): Camera => {
   return {zoom: a.zoom + (b.zoom - a.zoom) * p, pan: a.pan + (b.pan - a.pan) * p};
 };
 
-/** The whole product standing in the scene. */
+/** The whole product standing in the scene. Its base line is always exactly on baseY. */
 export const heroBox = (f: number, props: Props): Box => {
+  const p = props.products[0];
+  const item = props.item!;
   const base = props.scene!.baseY;
-  const rest = fit(props.products[0], [90, base - TALL, 990, base], false, MAX_UPSCALE / 1.05);
-  const at = (c: Camera) => moved(zoom(rest, c.zoom, 540, base), c.pan, 0);
-  const [a, b, p] = leg(f);
-  return p === 0 ? at(a) : p === 1 ? at(b) : between(at(a), at(b), p);
+  const {scale} = restPlace({w: p.w, h: p.h, pad: p.pad, item});
+  const at = (c: Camera): Box => {
+    const s = scale * c.zoom;
+    const x = 540 - (p.w / 2) * s;
+    return {x: (c.pan ? x : Math.round(x)) + c.pan, y: Math.round(base - item.base_y * s), scale: s, opacity: 1, lift: 0};
+  };
+  const [a, b, k] = leg(f);
+  return k === 0 ? at(a) : k === 1 ? at(b) : between(at(a), at(b), k);
+};
+
+// Push-in: used instead of the two close-ups when the photo is too soft to enlarge. The same scene and the
+// same standing product, moved up so that the item fills the close-up window. Nothing is cut off.
+const PUSH_FLOOR = 1130;
+export const pushShift = (props: Props) => props.scene!.baseY - PUSH_FLOOR;
+export const pushCamera = (f: number, props: Props): Camera => {
+  const t = cinemaTimes;
+  const p = props.products[0];
+  const r = restPlace({w: p.w, h: p.h, pad: p.pad, item: props.item!});
+  const near = Math.min(990 / r.width, (PUSH_FLOOR - 70) / r.height, props.item!.usable_zoom / r.scale);
+  if (f <= t.pushOn) return {zoom: near * (0.84 + 0.16 * easeOut(ramp(f, t.in1, t.pushStill))), pan: 0};
+  return {zoom: near * (1 + 0.025 * easeIn(ramp(f, t.pushOn, t.backDone))), pan: 0};
+};
+export const pushBox = (f: number, props: Props): Box => {
+  const p = props.products[0];
+  const s = restPlace({w: p.w, h: p.h, pad: p.pad, item: props.item!}).scale * pushCamera(f, props).zoom;
+  const still = f >= cinemaTimes.pushStill && f <= cinemaTimes.pushOn;
+  const [x, y] = [540 - (p.w / 2) * s, PUSH_FLOOR - props.item!.base_y * s];
+  return {x: still ? Math.round(x) : x, y: still ? Math.round(y) : y, scale: s, opacity: 1, lift: 0};
+};
+
+/** How far the item's base is from the set's surface, in pixels, on every frame that shows the whole item.
+ *  The surface point is moved by the camera like the picture is. An item must never float. */
+export const groundGaps = (props: Props): {frame: number; gap: number}[] => {
+  const t = cinemaTimes;
+  const {baseY, surfaceY} = props.scene!;
+  const low = props.item!.base_y;
+  const gap = (frame: number, b: Box, zoom: number, shift: number) => ({frame, gap: Math.abs(b.y + low * b.scale - (baseY + (surfaceY - baseY) * zoom - shift))});
+  return Array.from({length: t.endDone}, (_, f) => [
+    ...(f < t.in1Done || f >= t.back ? [gap(f, heroBox(f, props), camera(f).zoom, 0)] : []),
+    ...(!props.closeUps!.length && f >= t.in1 && f < t.backDone ? [gap(f, pushBox(f, props), pushCamera(f, props).zoom, pushShift(props))] : []),
+  ]).flat();
 };
 
 /** Close-up number i: the product at one fixed, larger scale, sliding slowly behind the window. */
@@ -152,6 +211,7 @@ const cinemaBox = (f: number, props: Props): Box | null => {
   const t = cinemaTimes;
   if (f >= t.endDone) return null;
   if (f < t.in1Done || f >= t.back) return heroBox(f, props);
+  if (!props.closeUps!.length) return pushBox(f, props);
   return closeUpBox(f, props, f < t.in2Done ? 0 : 1);
 };
 
@@ -172,8 +232,9 @@ export const productAreas = (f: number, props: Props, template: Template): Area[
   const clip = ([l, a, r, b]: Area): Area => [Math.max(l, WINDOW[0]), Math.max(a, WINDOW[1]), Math.min(r, WINDOW[2]), Math.min(b, WINDOW[3])];
   return [
     ...(f < t.in1Done || (f >= t.back && f < t.endDone) ? [area(heroBox(f, props), p)] : []),
-    ...(f >= t.in1 && f < t.in2Done ? [clip(area(closeUpBox(f, props, 0), p))] : []),
-    ...(f >= t.in2 && f < t.backDone ? [clip(area(closeUpBox(f, props, 1), p))] : []),
+    ...(!props.closeUps!.length && f >= t.in1 && f < t.backDone ? [clip(area(pushBox(f, props), p))] : []),
+    ...(props.closeUps!.length && f >= t.in1 && f < t.in2Done ? [clip(area(closeUpBox(f, props, 0), p))] : []),
+    ...(props.closeUps!.length && f >= t.in2 && f < t.backDone ? [clip(area(closeUpBox(f, props, 1), p))] : []),
   ];
 };
 

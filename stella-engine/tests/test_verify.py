@@ -114,7 +114,7 @@ def judge_reel(name, category, crf, tamper=None, shrink=1.0, clean_photo=False):
     for s, frame in zip((0, 4, 8), frames):
         r = verify.check_video(frame, photo, cut.alpha, cut.bbox, reel.box_at(s, start, anchor, tpl))
         results.append(r["result"])
-        print(f"reel {name:<31}CRF {crf} {s}s {r['result']}  SSIM {r['ssim']:.4f}  drift {str(r['colour_drift_rgb']):<21}"
+        print(f"reel {name:<31}CRF {crf} {s}s {r['result']}  SSIM {r['ssim']:.4f}  area {r['worst_area']:>5}  drift {str(r['colour_drift_rgb']):<21}"
               f" hue {r['hue_shift_deg']:>5}  covered {r['product_covered_pct']}%")
     return results
 

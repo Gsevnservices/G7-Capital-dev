@@ -49,9 +49,10 @@ cd motion && npm ci && cd ..
 
 - With one photo, the reel, caption and report go straight into the `--out` folder. With a folder of photos, each
   photo gets its own folder inside it.
-- Put a background photo in `scenes/`, named after the category (`scenes/crockery.jpg`), or add `--scene path`.
-  Without one, Stella uses a simple stand-in scene and says so.
-- The first run downloads a depth model (about 100 MB, once).
+- Only the product photo is needed. Stella draws the set behind it to suit the item.
+- If the photo's name has no product name or price, add them: `--name "Coffee Mug" --price 349`. This works for one
+  photo at a time.
+- Use a sharp photo. If it is too soft to enlarge, the reel shows a slow push-in instead of two close-ups.
 
 ## What you get
 
