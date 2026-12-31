@@ -6,8 +6,8 @@ Each photo gets pictures and two reels. Three or more photos also get one Collec
 
     python stella.py --shop shops/demo-crockery.json --in photo.jpg --out output/review --template cinematic
 
-The Cinematic reel is made only when asked for by name. It needs only the product photo: the set behind
-it is drawn to suit the item.
+The Cinematic reel, post and Status picture are made only when asked for by name. They need only the product
+photo: the set behind it is drawn to suit the item. Three or more photos also get a carousel in the same style.
 
 Name a photo  dinner-set_rs1349.jpg  to put the name and price on the content. The price is always what the
 customer pays. Add the MRP, as in  dinner-set_rs1349_mrp1499.jpg,  to show it struck out.
@@ -25,7 +25,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageCms
 
-from engine import caption, cinema, cutout, item, motion, plate, posts, text, verify
+from engine import caption, cinema, cutout, item, motion, plate, posts, stills, text, verify
 from engine.load import PHOTO_TYPES, load_photo
 
 HERE = Path(__file__).resolve().parent
@@ -33,6 +33,8 @@ SRGB = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
 STILLS = ("post_1x1", "post_4x5", "status_9x16")
 TEMPLATES = {"hookreveal": "HookReveal", "collection": "Collection", "offerblast": "OfferBlast"}
 SET_FOLDER = "collection"        # the folder for the Collection reel and the carousel
+CINEMATIC_SET = "carousel"       # the folder for the Cinematic carousel
+CINEMATIC_STILLS = ("post_4x5", "status_9x16")
 REEL_MIN, REEL_MAX, SLIDES_MAX = 3, 6, 18       # Instagram allows 20 slides: cover + 18 + closing
 
 
@@ -155,7 +157,7 @@ def make_pack(path, folder, shop, tpl, offer, session, templates, job):
 
 
 def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path=None, name=None, price=None):
-    """One Cinematic reel, its caption and its check report. Returns the report."""
+    """One Cinematic reel, two pictures, the caption and the check report. Returns (report, what the carousel needs)."""
     started = time.perf_counter()
     product = read_name(path, offer)
     if name is not None:
@@ -166,7 +168,7 @@ def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path=None
     cut = cutout.make_cutout(photo, session)
     seconds = {"cutout": round(time.perf_counter() - started, 1)}
     reel = motion.FILES["Cinematic"]
-    clear(folder, [reel, "caption.txt", "verify.json"])
+    clear(folder, [reel, *(f"{f}.jpg" for f in CINEMATIC_STILLS), "caption.txt", "verify.json"])
     t0 = time.perf_counter()
     facts = item.analyse(cut, tpl["surface"] == "wall")
     spots = item.close_ups(cut, facts)
@@ -177,16 +179,46 @@ def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path=None
     seconds["scene"] = round(time.perf_counter() - t0, 1)
     notes = []
     if not spots:
-        notes.append(f"the photo is too soft for close-ups (usable zoom {facts['usable_zoom']}x, 1.2x is needed), so there is one slow push-in on the whole item instead")
+        why = f"no part of the photo is sharp enough for close-ups (usable zoom {facts['usable_zoom']}x, 1.2x is needed)" if facts["usable_zoom"] < 1.2 else "only one small part of the photo is sharp enough for a close-up"
+        notes.append(f"{why}, so there is one slow push-in on the whole item instead")
     ground, rest = boxes["Cinematic"]["ground"], boxes["Cinematic"]["rest"]
     on_screen = {"width_pct": round(rest["width"] / 10.8, 1), "height_pct": round(rest["height"] / 19.2, 1), "scale": round(rest["scale"], 3),
-                 "limited_by": rest["limited_by"], "base_row": rest["baseY"], **ground}
+                 "limited_by": rest["limited_by"], "opening_width_pct": round(rest["width"] * rest["open"] / 10.8, 1), "opening_height_pct": round(rest["height"] * rest["open"] / 19.2, 1),
+                 "base_row": rest["baseY"], **ground}
     results = {reel: motion.make_reel("Cinematic", job_file, boxes, folder / reel, [(photo, cut)])}
+
+    # --- the pictures, on the same set ---
+    t0 = time.perf_counter()
+    set_ = stills.set_for(cut, facts, tpl)
+    for f in CINEMATIC_STILLS:
+        img, box, _ = stills.compose(f, tpl, shop, cut, facts, set_, tpl["motion"]["cinematic"][shop["language"]], product)
+        results[f"{f}.jpg"] = save_checked(img, folder / f"{f}.jpg", photo, cut, box)
+    seconds["pictures"] = round(time.perf_counter() - t0, 1)
     (folder / "caption.txt").write_text(caption.make_caption(shop, product), encoding="utf-8")
     seconds["total"] = round(time.perf_counter() - started, 1)
-    return finish(folder, results, {"photo": path.name, "result": "", "please_check": cut.warnings, "notes": notes,
-                                    "item": facts, "size_on_screen": on_screen, "set": scene.facts,
-                                    "close_ups": spots or "one slow push-in on the whole item", "seconds": seconds})
+    report = finish(folder, results, {"photo": path.name, "result": "", "please_check": cut.warnings, "notes": notes,
+                                      "item": facts, "size_on_screen": on_screen, "set": scene.facts,
+                                      "close_ups": spots or "one slow push-in on the whole item", "seconds": seconds})
+    return report, (product, photo, cut, facts)
+
+
+def make_cinematic_set(items, count, folder, shop, tpl):
+    """The carousel in the Cinematic style: cover, one slide per product, end card. items: (words, photo, cut-out, item facts)."""
+    started = time.perf_counter()
+    clear(folder, [p.name for p in folder.glob("carousel_*.jpg")] + ["caption.txt", "verify.json"])
+    results, title = {}, f"New arrivals at {shop['name']}"
+    for i, (words, photo, cut, facts) in enumerate(items, 2):
+        set_ = stills.set_for(cut, facts, tpl)
+        todo = [("cover", 1, title), ("post_4x5", 2, words["name"] or title)] if i == 2 else [("post_4x5", i, words["name"] or title)]
+        for which, n, headline in todo:
+            img, box, _ = stills.compose(which, tpl, shop, cut, facts, set_, headline, words)
+            results[f"carousel_{n:02}.jpg"] = save_checked(img, folder / f"carousel_{n:02}.jpg", photo, cut, box)
+    last = f"carousel_{len(items) + 2:02}.jpg"
+    results[last] = save_checked(stills.closing(shop, set_)[0], folder / last)
+    notes = [f"the carousel shows the first {len(items)} of {count} products"] if count > len(items) else []
+    (folder / "caption.txt").write_text(caption.make_set_caption(shop, title, [w for w, *_ in items]), encoding="utf-8")
+    return finish(folder, results, {"products": [w["name"] for w, *_ in items], "result": "", "please_check": [], "notes": notes,
+                                    "seconds": {"total": round(time.perf_counter() - started, 1)}})
 
 
 def make_set(items, folder, shop, tpl, offer, templates, job):
@@ -276,7 +308,7 @@ def main():
     except motion.MotionError as e:
         sys.exit(str(e))
     session = cutout.new_session()
-    failed, used, items = 0, {SET_FOLDER}, []
+    failed, used, items, made = 0, {SET_FOLDER, CINEMATIC_SET}, [], 0
     for path in photos:
         slug = re.sub(r"[^\w\u0900-\u097F-]+", "-", path.stem).strip("-").lower() or "product"
         base, n = slug, 2
@@ -288,7 +320,11 @@ def main():
         try:
             if cinematic:                         # one photo: straight into --out; a folder: one folder per photo
                 folder = Path(args.out) if src.is_file() else folder
-                failed += tell(make_cinematic(path, folder, shop, tpl, offer, session, job_name(args.shop, f"{slug}-cinematic"), args.scene, args.name, args.price), folder)
+                rep, one = make_cinematic(path, folder, shop, tpl, offer, session, job_name(args.shop, f"{slug}-cinematic"), args.scene, args.name, args.price)
+                failed += tell(rep, folder)
+                made += 1
+                if len(items) < SLIDES_MAX:       # photos are large, so keep only what the carousel can show
+                    items.append(one)
                 continue
             rep, words, photo, cut = make_pack(path, folder, shop, tpl, offer, session, templates, job_name(args.shop, slug))
         except (ValueError, OSError, motion.MotionError) as e:             # one bad photo must not stop the rest
@@ -300,10 +336,11 @@ def main():
 
     # The set is about the folder as a whole, so it needs at least three good photos.
     if len(items) >= REEL_MIN:
-        print(f"All {len(items)} products together ...", flush=True)
-        folder = Path(args.out) / SET_FOLDER
+        print(f"All {made or len(items)} products together ...", flush=True)
+        folder = Path(args.out) / (CINEMATIC_SET if cinematic else SET_FOLDER)
         try:
-            failed += tell(make_set(items, folder, shop, tpl, offer, templates, job_name(args.shop, SET_FOLDER)), folder)
+            failed += tell(make_cinematic_set(items, made, folder, shop, tpl) if cinematic
+                           else make_set(items, folder, shop, tpl, offer, templates, job_name(args.shop, SET_FOLDER)), folder)
         except (ValueError, OSError, motion.MotionError) as e:
             print(f"  COULD NOT MAKE: {e}")
             failed += 1

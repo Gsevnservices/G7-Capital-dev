@@ -41,18 +41,20 @@ cd motion && npm ci && cd ..
 - Add `--offer "15% OFF"` to change the offer, or `--offer none` to show no offer.
 - JPG, PNG and WEBP work. iPhone HEIC photos do not: save them as JPG first.
 
-## The Cinematic reel
+## The Cinematic reel and pictures
 
 ```
 .venv/bin/python stella.py --shop shops/demo-crockery.json --in samples/in/your-photo.jpg --out output/review --template cinematic
 ```
 
-- With one photo, the reel, caption and report go straight into the `--out` folder. With a folder of photos, each
+- You get `reel_cinematic.mp4`, `post_4x5.jpg`, `status_9x16.jpg`, `caption.txt` and `verify.json`. A folder with 3 or more
+  photos also gets a `carousel/` folder in the same style.
+- With one photo, everything goes straight into the `--out` folder. With a folder of photos, each
   photo gets its own folder inside it.
 - Only the product photo is needed. Stella draws the set behind it to suit the item.
 - If the photo's name has no product name or price, add them: `--name "Coffee Mug" --price 349`. This works for one
   photo at a time.
-- Use a sharp photo. If it is too soft to enlarge, the reel shows a slow push-in instead of two close-ups.
+- Use a sharp photo. If no part is sharp enough to enlarge, the reel shows a slow push-in instead of two close-ups.
 
 ## What you get
 
@@ -110,6 +112,6 @@ Cuts and the price then land on its beats. Without a track, reels are silent. Gi
 .venv/bin/python tests/test_cinematic.py
 ```
 
-The first line draws 12 pretend products. The others prove that honest pictures and reels pass,
+The first line draws 17 pretend products. The others prove that honest pictures and reels pass,
 changed products fail, and text stays off the product. The last two make many real reels and take several
 minutes. To run one part, add its name, for example `tests/test_motion.py Layout`.

@@ -17,15 +17,17 @@ TALL = 760                                  # the under layer is drawn for a pro
 
 
 # ---------- the layer under the product ----------
-def under_layer(cut, item, scene, glossy, room=0.2):
+def under_layer(cut, item, scene, glossy, room=0.2, ground=None):
     """Returns (RGBA picture, place): where the picture sits, in the product's own pixels.
 
     room: how far back the shadow may lie, as a share of the product's height, so it stays on the table.
+    ground: for a garment on a hanger, the row of the cut-out that lies on the floor, below the garment.
     """
     h, w = cut.alpha.shape
     q = TALL / (h - 2 * PAD)
     pw, ph = round(w * q), round(h * q)
-    side, top, below = TALL, 120, 330
+    hook = item.get("hook") if ground else None
+    side, top, below = TALL, 120, 330 + (int((ground - item["base_y"]) * q) if hook else 0)
     size = (pw + 2 * side, top + ph + below)
     put = np.float32([[q, 0, side], [0, q, top]])
     shape = cv2.warpAffine(cut.alpha, put, size, flags=cv2.INTER_AREA).astype(np.float32) / 255
@@ -45,7 +47,18 @@ def under_layer(cut, item, scene, glossy, room=0.2):
         for shift, blur, k in ((0.014, 0.010, 0.38), (0.05, 0.035, 0.42)) if item["hangs"] else ((0.010, 0.006, 0.55), (0.030, 0.022, 0.45)):
             m = np.float32([[1, 0, away * shift * TALL], [0, 1, shift * TALL]])
             over(ink, cv2.GaussianBlur(cv2.warpAffine(shape, m, size), (0, 0), blur * TALL) * k)
-    if not lying:
+    if hook:                                              # the peg it hangs from, and a soft shadow on the floor
+        px, py, r = side + hook["x"] * q, top + (hook["y"] + 2.6 * hook["r"]) * q, max(hook["r"] * q, 4)
+        peg = lambda dx, dy, size, blur: cv2.GaussianBlur(((xx - px - dx) ** 2 + (yy - py - dy) ** 2 < size ** 2).astype(np.float32), (0, 0), blur)   # noqa: E731
+        over(ink, peg(away * r, r, 1.1 * r, 0.6 * r) * 0.5)
+        over(plate.rgb("#8C8478"), peg(0, 0, r, 0.7))
+        over(glow, peg(-away * 0.35 * r, -0.35 * r, 0.35 * r, 0.25 * r) * 0.6)
+        l, r = item["body_x"]
+        gx, gw, floor = side + (l + r) / 2 * q + away * 0.05 * (r - l) * q, (r - l) * q, top + ground * q
+        for wide, tall, blur, k in ((0.50, 0.060, 0.060, 0.34), (0.36, 0.030, 0.030, 0.30)):
+            e = ((xx - gx) / (wide * gw)) ** 2 + ((yy - floor) / (tall * gw)) ** 2 < 1
+            over(ink, cv2.GaussianBlur(e.astype(np.float32), (0, 0), blur * gw) * k)
+    if not lying and not hook:
         # The part on the ground is an oval: `deep` is half its height, as seen from this camera angle.
         l, r = item["base_x"]
         gx, gw, deep = side + (l + r) / 2 * q, max((r - l) * q, 40), item["base_depth"] * q
@@ -119,7 +132,7 @@ def extras(cut, item, spots, place, shop, tpl, scene):
         edge_y = scene.facts["table_edge_y"]                 # the shadow must stay on the table
         behind = 9999 if edge_y is None else place["baseY"] - item["base_depth"] * place["scale"] - edge_y
         room = float(np.clip(0.7 * behind / (place["height"] or 1), 0.05, 0.24))
-        pic, where = under_layer(cut, item, scene, look["glossy"], room)
+        pic, where = under_layer(cut, item, scene, look["glossy"], room, place["ground"])
         t = np.clip(scene.travel / 2 * 65535, 0, 65535).astype(np.uint16)[::2, ::2]
         travel = np.dstack([(t >> 8).astype(np.uint8), (t & 255).astype(np.uint8), np.zeros(t.shape, np.uint8)])
         logo = ""

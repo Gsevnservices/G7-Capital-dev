@@ -5,7 +5,8 @@
   base         where the item really touches the ground (a mug's body, not its handle)
   light        which side of the item is brighter
   close-ups    the two parts to show from near, always with some outline so the item is recognisable
-  usable zoom  how far the photo can be enlarged before it looks soft
+  usable zoom  how far the SHARPEST part of the photo can be enlarged before it looks soft
+  hook         where a garment's hanger hangs from, if there is one
 """
 import cv2
 import numpy as np
@@ -17,6 +18,8 @@ SOFT = 2.6                                  # an edge blurred more than this, in
 LUMA = np.float32([0.2126, 0.7152, 0.0722])
 WINDOW = (0, 0, 1080, 1230)                 # the part of the screen that shows a close-up: left, top, right, bottom
 MIN_WIDTH = 0.45                            # a close-up shows at least this much of the item's width
+MIN_SHARP = 0.6                             # and at least this share of what can be measured in it is in focus
+APART = 250                                 # the two close-ups are at least this far apart, in screen pixels
 WORK = 640                                  # outline work is done at this size
 
 
@@ -104,11 +107,10 @@ def _bottom_ellipse(body):
 
 
 def _inner_blur(rgb, alpha):
-    """Edge blur of the clearest printed lines in one part of the photo, or None."""
+    """(edge blur of the clearest printed lines in one part of the photo, True if it is only smooth shading), or None."""
     calm = cv2.GaussianBlur(rgb.astype(np.float32) @ LUMA, (0, 0), 1.0)
     steep = np.hypot(cv2.Sobel(calm, cv2.CV_32F, 1, 0, scale=1 / 8), cv2.Sobel(calm, cv2.CV_32F, 0, 1, scale=1 / 8))
-    box = np.ones((21, 21), np.uint8)
-    jump = cv2.dilate(calm, box) - cv2.erode(calm, box)
+    jump, wider = (cv2.dilate(calm, np.ones((n, n), np.uint8)) - cv2.erode(calm, np.ones((n, n), np.uint8)) for n in (21, 41))
     inside = cv2.erode(alpha, np.ones((31, 31), np.uint8)) >= 250
     if inside.sum() < 1000:
         return None
@@ -116,7 +118,9 @@ def _inner_blur(rgb, alpha):
     if np.median(jump[best]) < 18:
         return None
     width = np.median(jump[best] / (np.maximum(steep[best], 1e-3) * np.sqrt(2 * np.pi)))
-    return float(np.sqrt(max(width ** 2 - 1.0, 0.01)))                     # take away the smoothing added above
+    # An edge is over within a few pixels, however blurred. Shading keeps getting darker over a longer distance.
+    shading = np.median(wider[best] / jump[best]) >= 1.4
+    return float(np.sqrt(max(width ** 2 - 1.0, 0.01))), bool(shading)      # the smoothing added above is taken away
 
 
 def _rim_blur(cut):
@@ -140,14 +144,107 @@ def _rim_blur(cut):
     return float(np.percentile(out, 25)) if len(out) >= 8 else None
 
 
-def edge_blur(cut):
-    """How blurred the sharper parts of the photo are, in photo pixels. None if nothing can be measured."""
+def focus_map(cut):
+    """Edge blur of every part of the item, in photo pixels: (grid, shading, row borders, column borders).
+    NaN = plain, nothing to measure. shading = only a soft change of light there, which says little about focus."""
     h, w = cut.alpha.shape
-    ys, xs = np.linspace(0, h, 5).astype(int), np.linspace(0, w, 5).astype(int)
-    tiles = [_inner_blur(cut.rgb[a:b, c:d], cut.alpha[a:b, c:d]) for a, b in zip(ys, ys[1:]) for c, d in zip(xs, xs[1:])]
-    tiles = [v for v in tiles if v is not None]
-    found = [v for v in (float(np.percentile(tiles, 25)) if len(tiles) >= 3 else None, _rim_blur(cut)) if v is not None]
-    return min(found) if found else None
+    step = max(h, w) / 12
+    ys, xs = (np.linspace(0, n, max(round(n / step), 1) + 1).astype(int) for n in (h, w))
+    grid = [[_inner_blur(cut.rgb[a:b, c:d], cut.alpha[a:b, c:d]) for c, d in zip(xs, xs[1:])] for a, b in zip(ys, ys[1:])]
+    return (np.array([[np.nan if v is None else v[0] for v in row] for row in grid], np.float32),
+            np.array([[v is not None and v[1] for v in row] for row in grid]), ys, xs)
+
+
+def edge_blur(cut):
+    """Blur of the item's SHARPEST region: the average of its best 20% of parts. The outline is often soft even in a
+    good photo, because only one distance is in focus, so it is used only when nothing inside can be measured."""
+    grid = focus_map(cut)[0]
+    found = np.sort(grid[np.isfinite(grid)])
+    return float(found[: max(round(0.2 * len(found)), 1)].mean()) if len(found) >= 3 else _rim_blur(cut)
+
+
+def _ball(body, grey):
+    """For a round outline: True for a ball, False for a plate from above.
+
+    A ball gets steadily darker toward its edge and has no ring. A plate has a rim, which is a ring around its
+    middle, or it is flat and equally bright all over.
+    """
+    ys, xs = np.where(body)
+    cx, cy, r = xs.mean(), ys.mean(), (np.ptp(xs) + np.ptp(ys) + 2) / 4
+    turn, far = np.linspace(0, 2 * np.pi, 240, endpoint=False), np.linspace(0, 0.95, 96)
+    px, py = cx + r * far[:, None] * np.cos(turn), cy + r * far[:, None] * np.sin(turn)
+    light = cv2.remap(grey, px.astype(np.float32), py.astype(np.float32), cv2.INTER_LINEAR)
+    # A ring changes the brightness at the same distance all the way round; a print or a stripe does not.
+    ring = float(np.abs(np.median(light[4:] - light[:-4], axis=1))[25:].max())
+    level = np.median(light, axis=1)
+    fall = 1 - float(level[84:].mean() / max(level[:48].mean(), 1))
+    return ring < 7 and fall > 0.12
+
+
+def _box_top(body, grey):
+    """True for a box whose top can be seen, also when it is turned a little.
+
+    Its outline has only straight edges: two upright sides, and above them the far edges of the top. The near edges of
+    the top cross the item, and there the brightness changes, because the top and the front face the light differently.
+    """
+    found, _ = cv2.findContours(body, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+    hull = cv2.convexHull(max(found, key=cv2.contourArea))
+    size = float(np.sqrt(body.sum()))
+    pts = cv2.approxPolyDP(hull, 0.022 * size, True)[:, 0].astype(np.float32)
+    if not 5 <= len(pts) <= 8:
+        return False
+    flat = np.zeros_like(body)
+    cv2.fillPoly(flat, [pts.round().astype(np.int32)], 1)
+    if (flat & body).sum() / (flat | body).sum() < 0.965:
+        return False
+    top, bottom = pts[:, 1].min(), pts[:, 1].max()
+    middle, tall = pts[:, 0].mean(), bottom - top
+    ends = []                                                              # upper end of the left and right upright side
+    for side in (-1, 1):
+        best = None
+        for p, q in zip(pts, np.roll(pts, -1, axis=0)):
+            dx, dy = np.abs(p - q)
+            if (p[0] + q[0] - 2 * middle) * side > 0 and dx < 0.3 * dy and dy > 0.2 * tall and (best is None or dy > best[0]):
+                best = (dy, min(p, q, key=lambda v: v[1]))
+        if best is None:
+            return False
+        ends.append(best[1])
+    left, right = ends
+    line = lambda x: left[1] + (right[1] - left[1]) * (x - left[0]) / max(right[0] - left[0], 1)    # noqa: E731
+    far = sorted((p for p in pts if left[0] < p[0] < right[0] and p[1] < line(p[0]) - 0.02 * tall), key=lambda p: p[0])
+    if not 1 <= len(far) <= 2 or max(line(p[0]) - p[1] for p in far) < 0.06 * tall:
+        return False
+    # The near edges of the top: opposite the far corner, or for two far corners simply across.
+    near = [(left, left + right - far[0]), (left + right - far[0], right)] if len(far) == 1 else [(left, right)]
+    p, q = max(near, key=lambda e: abs(e[0][0] - e[1][0]))
+    if q[0] - p[0] < 0.25 * (right[0] - left[0]):
+        return False
+    x = np.arange(int(p[0] + 0.08 * (q[0] - p[0])), int(q[0] - 0.08 * (q[0] - p[0])))
+    y = p[1] + (q[1] - p[1]) * (x - p[0]) / (q[0] - p[0])
+    n, rows = max(int(0.03 * tall), 4), body.shape[0]
+    band = lambda a: np.mean([grey[np.clip(y + a + i, 0, rows - 1).astype(int), x] for i in range(n)], axis=0)    # noqa: E731
+    for shift in np.linspace(-0.03, 0.10, 14) * tall:                       # the camera's perspective moves that edge a little
+        step = band(shift - n - 3) - band(shift + 3)
+        if abs(np.median(step)) >= 6 and (np.sign(step) == np.sign(np.median(step))).mean() >= 0.75:
+            return True
+    return False
+
+
+def find_hook(alpha):
+    """The hook of a hanger: a thin wire above a much wider garment. Returns {x, y, r}, or None.
+
+    x, y = where the hook hangs from, r = a fitting size for the peg that holds it; in cut-out pixels.
+    """
+    solid = alpha >= 128
+    left, right = _row_ends(solid)
+    rows = np.where(left >= 0)[0]
+    full = np.ptp(np.where(solid.any(axis=0))[0]) + 1
+    body = rows[np.argmax((right - left)[rows] > 0.25 * full)]              # first row of the garment itself
+    above = solid[rows[0]:body]
+    if len(above) < 0.04 * len(rows) or np.median(above.sum(axis=1)) > 0.06 * full:
+        return None
+    high = above[: max(len(above) // 12, 2)]
+    return {"x": round(float(np.where(high.any(axis=0))[0].mean()), 1), "y": int(rows[0]), "r": round(float(0.013 * full), 1)}
 
 
 def lit_side(cut, body, k):
@@ -182,10 +279,15 @@ def analyse(cut, hangs=False):
 
     disc = same > 0.975 and bh <= 1.04 * bw                                # the whole item is one oval: a plate or tray
     top = bottom = None
-    if hangs:
+    box = False
+    if disc and bh > 0.93 * bw and not hangs and _ball(body, grey):
+        disc, angle, how = False, 8.0, "a ball looks the same from everywhere, so a low camera is assumed"
+    elif hangs:
         angle, how = 0.0, "hanging item"
     elif disc:
         angle, how = float(np.degrees(np.arcsin(min(bh / bw, 1)))), "the whole outline is an oval"
+    elif _box_top(body, grey):
+        box, angle, how = True, 22.0, "a box with its top showing: a normal angle for that is assumed"
     else:
         top, bottom = _top_ellipse(body, grey), _bottom_ellipse(body)
         if top is not None and bottom == 3.0 and top > 10:                 # a straight base cannot belong to a round
@@ -205,7 +307,7 @@ def analyse(cut, hangs=False):
     # part is an oval, so its widest place is a little higher than its lowest point.
     left, right = _row_ends(body)
     low = int(np.where(left >= 0)[0][-1])
-    s = max(np.sin(np.radians(angle)), 0.03)
+    s = 0.03 if box and _bottom_ellipse(body) == 3.0 else max(np.sin(np.radians(angle)), 0.03)              # a box stands on a straight front edge
     up = 1
     while up < 0.45 * bh and (right[low - up] - left[low - up]) / 2 * s > up:
         up += 1
@@ -224,13 +326,15 @@ def analyse(cut, hangs=False):
             "base_y": base_y, "base_x": [round(float(e), 1) for e in ends], "base_depth": round(up / k, 1),
             "body_x": [round(float(xs.min() / k), 1), round(float((xs.max() + 1) / k), 1)],
             "light_from": "left" if side < 0 else "right", "light_difference": stronger,
-            "edge_blur_px": blur and round(blur, 2), "usable_zoom": round(usable, 2), "hangs": bool(hangs)}
+            "edge_blur_px": blur and round(blur, 2), "usable_zoom": round(usable, 2), "hangs": bool(hangs), "hook": find_hook(cut.alpha) if hangs else None}
 
 
 def close_ups(cut, facts):
-    """Two different close-ups, each showing at least 45% of the item's width AND part of its outline.
+    """Two different close-ups, each showing at least 45% of the item's width AND part of its outline, and
+    aimed at a part of the photo that is in focus.
 
-    Returns [{x, y, zoom, ...}] (x, y = centre in the cut-out), or [] when the photo is too soft to enlarge.
+    Returns [{x, y, zoom, ...}] (x, y = centre in the cut-out), or [] when the photo is too soft to enlarge, or in focus
+    in one small part only, so that both close-ups would look the same.
     """
     if facts["usable_zoom"] < 1.2:
         return []
@@ -247,11 +351,22 @@ def close_ups(cut, facts):
     line = solid & (cv2.erode(solid.astype(np.uint8), np.ones((3, 3), np.uint8)) == 0)
     item_w = np.ptp(np.where(solid.any(axis=0))[0]) + 1
 
-    zoom = min(facts["usable_zoom"], MAX_ZOOM, win_w / (MIN_WIDTH * facts["width_px"]))
+    grid, shading, gy, gx = focus_map(cut)
+    grid[shading] = np.nan
+    focus = np.full(size[::-1], np.nan, np.float32)
+    for i, (a, b) in enumerate(zip(gy, gy[1:])):
+        for j, (c, d) in enumerate(zip(gx, gx[1:])):
+            focus[int(a * k):int(b * k) + 1, int(c * k):int(d * k) + 1] = grid[i, j]
+
+    zoom = first_zoom = min(facts["usable_zoom"], MAX_ZOOM, win_w / (MIN_WIDTH * facts["width_px"]))
     while True:
         rw, rh = win_w / zoom * k, win_h / zoom * k
+        crisp = solid & (focus * zoom <= SOFT * 1.3)                       # in focus at this size on screen
+        blurred = solid & (focus * zoom > SOFT * 1.3)
+        fine = np.where(blurred, 0, detail)
         options = []
-        for cy in np.linspace(0, size[1], 33):
+        lowest = max(facts["base_y"] * k - 0.38 * rh, size[1] / 2)         # little empty space under the base
+        for cy in np.linspace(0, lowest, 33):
             for cx in np.linspace(0, size[0], 33):
                 a, b, c, d = (int(round(v)) for v in (cx - rw / 2, cx + rw / 2, cy - rh / 2, cy + rh / 2))
                 part = np.s_[max(c, 0):max(d, 0), max(a, 0):max(b, 0)]
@@ -260,9 +375,10 @@ def close_ups(cut, facts):
                     continue
                 share, wide = seen.sum() / (rw * rh), (np.ptp(np.where(seen.any(axis=0))[0]) + 1) / item_w
                 edge = line[part].sum() / min(rw, rh)
-                if wide >= MIN_WIDTH + 0.02 and edge >= 0.5 and 0.35 <= share <= 0.95:
-                    options.append((cx / k, cy / k, float(detail[part].sum() / (rw * rh)) * min(share / 0.6, 1), wide, edge, share))
-        if len(options) >= 2 or zoom < 0.2:
+                sharp = crisp[part].sum() / max(crisp[part].sum() + blurred[part].sum(), 1)
+                if wide >= MIN_WIDTH + 0.02 and edge >= 0.5 and 0.40 <= share <= 0.95 and sharp >= MIN_SHARP and crisp[part].sum() >= 0.08 * rw * rh:
+                    options.append((cx / k, cy / k, float(fine[part].sum() / (rw * rh)) * min(share / 0.6, 1) * sharp, wide, edge, share, sharp))
+        if len(options) >= 2 or zoom < 0.6 * first_zoom:                   # further back it is no close-up any more
             break
         zoom *= 0.94                                                       # step back until the outline comes into view
     if len(options) < 2:
@@ -270,6 +386,9 @@ def close_ups(cut, facts):
     o = np.array(options)
     first = o[o[:, 2].argmax()]
     far = np.hypot((o[:, 0] - first[0]) / w, (o[:, 1] - first[1]) / h)
+    o, far = (v[np.hypot(o[:, 0] - first[0], o[:, 1] - first[1]) * zoom >= APART] for v in (o, far))
+    if not len(o):
+        return []
     second = o[(np.sqrt(np.maximum(o[:, 2], 1e-3) / max(first[2], 1e-3)) * far).argmax()]
     return [{"x": round(float(p[0]), 1), "y": round(float(p[1]), 1), "zoom": round(zoom, 3), "item_width_shown_pct": round(float(p[3]) * 100, 1),
-             "outline_in_view": round(float(p[4]), 2), "filled_pct": round(float(p[5]) * 100, 1)} for p in (first, second)]
+             "outline_in_view": round(float(p[4]), 2), "filled_pct": round(float(p[5]) * 100, 1), "in_focus_pct": round(float(p[6]) * 100, 1)} for p in (first, second)]

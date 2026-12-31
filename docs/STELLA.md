@@ -36,8 +36,8 @@ AI writing and no AI video. A free AI model that runs on the computer finds the 
 | Carousel | 1080 x 1350 JPGs | Cover, one slide per product (up to 18), closing slide |
 | Caption and check report | Text files | As above |
 
-**Only when asked for (`--template cinematic`):** one Cinematic reel, 1080 x 1920, 10 seconds, with its caption
-and check report. See section 10.
+**Only when asked for (`--template cinematic`):** one Cinematic reel, 1080 x 1920, 10 seconds, a 4:5 post and a Status
+picture, with caption and check report. Three or more photos also get a carousel. See section 10.
 
 Reels are 30 frames a second, H.264, and silent unless the shop owner adds music.
 
@@ -202,7 +202,7 @@ fonts, colours, timing) was approved with the blue vase reel.
 
 | Time | What is on screen | Hold |
 |---|---|---|
-| 0 to 1.2s | Item on its set, camera moves in, opening line on the first frame | 0.6s |
+| 0 to 1.2s | Item on its set, camera moves in, opening line on the first frame. Wide items start closer | 0.6s |
 | 1.2 to 4.2s | Two close-ups, item name below. Soft photo: one slow push-in on the whole item | 1.9s and 3.5s, or 3.3s |
 | 4.2 to 6.7s | Back to the full scene, price card | 5.5s |
 | 6.7 to 10s | End card: logo or initials, shop, area, address, phone, WhatsApp; fades out | |
@@ -211,12 +211,15 @@ A strip with shop name, area and phone stays on screen from 0.6s until the end c
 
 **1. Reading the photo** (`engine/item.py`, results in `verify.json` under `item`)
 
-- **Shape:** tall, square, wide or flat.
+- **Shape:** tall, square, wide or flat. A round item that gets darker toward its edge and has no rim is a ball
+  (square, side). One with a rim, or evenly bright, is a plate from above (flat, top-down).
 - **Camera angle:** from the oval at the top of a cup, or the curve of the base. Side (under 10 degrees), slightly
-  above (10 to 35) or top-down (over 35). If it cannot be read, a normal phone angle of 15 degrees is assumed.
+  above (10 to 35) or top-down (over 35). A box with its top showing counts as slightly above. If it cannot be read, a normal phone angle of 15 degrees is assumed.
 - **Base:** where the item touches the ground. Handles are ignored.
 - **Light:** which side of the item is brighter.
-- **Usable zoom:** how far the photo can be enlarged before it looks soft, 1.6x at most.
+- **Usable zoom:** how far the sharpest fifth of the item can be enlarged before it looks soft, 1.6x at most. The
+  outline does not count, because it is often soft even in a good photo.
+- **Hook** (fashion): a thin wire above the garment, from a hanger.
 
 **2. The set** (`engine/plate.py`) is drawn from the same camera angle as the photo. A low angle shows a thin
 table, a higher one a deep table, and top-down only the surface. Light comes from the item's own bright side.
@@ -239,19 +242,32 @@ The set is tinted and brightened part of the way toward the item. **The item is 
 | Wide | 78% of the width |
 | Flat | 82% of the width, or as much as fits between the words |
 
+In the opening shot a wide item starts closer, at up to 86% of the width. The aim is 34% of the height; a very wide
+item stays below that, because it would leave the screen.
+
+A garment on a hanger always hangs from the same point (row 554) on a small peg. It ends at least 44 pixels above the
+floor, with a soft shadow below it. Without a hanger it stands as before.
+
 The item's base must be within 2 pixels of the set's surface on every frame that shows the whole item.
 `boxes.mjs` checks this first and stops the render if it is not.
 
 **4. Close-ups** always show at least 45% of the item's width and part of its outline, so it stays recognisable.
-The two are chosen far apart. The cut-out edge is softened by one pixel, outside the item only. If the usable zoom
-is under 1.2x, one slow push-in on the whole item replaces them, and `verify.json` says so.
+At least 60% of what can be measured in them is in focus. The two are at least 250 pixels apart. The cut-out edge is softened by one pixel, outside the item only. If the usable zoom
+is under 1.2x, or only one small part is in focus, one slow push-in on the whole item replaces them, and `verify.json` says so.
+
+**5. Pictures** (`engine/stills.py`) are made with every Cinematic reel, on the same set with the reel's opening camera:
+
+- `post_4x5.jpg` (1080 x 1350) and `status_9x16.jpg` (1080 x 1920, words between rows 250 and 1570): opening line,
+  item, price card, strip with shop, area and phone. An MRP is struck out only if the photo's name has `_mrp`.
+- With 3 or more photos, a `carousel/` folder: cover, one slide per product, and the end card.
+
+They get the strict picture check, not the reel check. Text has its own areas and never covers the item.
 
 **Files:** `engine/item.py`, `engine/plate.py`, `engine/cinema.py` (shadows, reflection), `motion/scripts/place.mjs`,
 `motion/src/lib/backdrop.tsx` (moving background), `motion/src/templates/Cinematic.tsx`, `tests/test_cinematic.py`.
 
-**Limits:** checks cannot judge beauty. A round ball looks the same as a plate from above, so it would be treated as
-one. A box photographed from above has a straight front edge and is read as a side view. Only one real photo has been
-tried so far.
+**Limits:** checks cannot judge beauty. A ball lit completely evenly would still be read as a plate. A box turned
+corner first gets the normal phone angle, because its own angle cannot be read. Only one real photo has been tried so far.
 
 For developers only: `--scene path` uses a scene photo instead of the set. A small local AI model (Depth Anything V2
 Small) then works out its depth. This is the only thing that needs `torch` and `transformers`.

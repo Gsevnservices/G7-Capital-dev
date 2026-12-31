@@ -20,6 +20,7 @@ export type Item = {
   view: 'side' | 'slightly above' | 'top-down';
   base_y: number;                 // lowest point that touches the ground, in cut-out pixels
   usable_zoom: number;            // enlarging the photo more than this would look soft
+  hook: {x: number; y: number; r: number} | null;   // a garment's hanger hangs from here
 };
 
 /** Cinematic only: the background and the shadow layer, written by engine/cinema.py. */

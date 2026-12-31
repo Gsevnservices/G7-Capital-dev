@@ -210,7 +210,7 @@ export const Cinematic: FC<Props> = (props) => {
       <AbsoluteFill style={{opacity: 1 - go(f, t.dim, t.total - 1)}}>
         {hero && f < t.endDone ? (
           <>
-            <Standing props={props} frame={f} box={heroBox(f, props)} {...camera(f)} />
+            <Standing props={props} frame={f} box={heroBox(f, props)} {...camera(f, props)} />
           </>
         ) : null}
 
