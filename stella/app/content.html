@@ -1,0 +1,176 @@
+<!DOCTYPE html>
+<html lang="en">
+<!-- ═══════════════════════════════════════════════════════════════
+     STELLA APP, MY CONTENT: every photo sent, and what Stella made from it.
+     Looks again every 20 seconds while something is waiting or being made.
+     Look: app.css. Shared helpers: ../../assets/stella-app.js
+     ═══════════════════════════════════════════════════════════════ -->
+<head>
+<meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data (localhost is for tests on our own computer) -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src blob:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev https://g7-stella-dev.gsevnservices.workers.dev http://localhost:8787; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="../../assets/page-guard.js?v=1"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>My content · Stella · G7 Capital</title>
+<link href="../../assets/fonts/fonts.css?v=1" rel="stylesheet">
+<link href="app.css?v=1" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23080808'/%3E%3Ctext y='.9em' font-size='70' font-family='serif' fill='%23D98BAA'%3EG%3C/text%3E%3C/svg%3E">
+<script src="../../assets/env.js?v=2"></script>
+<script src="../../assets/stella-app.js?v=1"></script>
+</head>
+<body>
+
+<!-- Top bar -->
+<header class="topbar">
+  <div class="brand">
+    <a href="../../index.html" class="wordmark"><b>G7</b> Capital</a>
+    <span class="brand-tag">Stella</span>
+  </div>
+  <nav class="links" aria-label="Stella">
+    <a href="content.html" aria-current="page">My content</a>
+    <a href="upload.html">Upload</a>
+    <a href="setup.html">My shop</a>
+    <button type="button" id="signOut">Sign out</button>
+  </nav>
+</header>
+
+<!-- Waiting line, shown until we know who is here -->
+<div class="loading" id="loading" role="status" aria-label="Loading"></div>
+
+<main class="wrap wide">
+  <p class="message" id="trouble" role="alert" hidden></p>
+  <div id="page" hidden>
+    <div class="head">
+      <div><p class="eyebrow">My content</p><h1 id="shopName"></h1><p class="lead" id="left"></p></div>
+      <a class="btn main" href="upload.html">Upload a photo</a>
+    </div>
+    <p class="message" id="message" role="status" hidden></p>
+    <div class="card" id="empty" hidden><p>Nothing here yet. Send Stella your first product photo.</p></div>
+    <div class="jobs" id="jobs"></div>
+  </div>
+</main>
+
+<script>
+/* global Stella, act */
+var $ = Stella.$, esc = Stella.esc, EVERY = 20000, timer = null, loading = false;
+var WORDS = {
+  queued:    ['Queued', 'Waiting for its turn'],
+  rendering: ['Making', 'Stella is working on it'],
+  done:      ['Ready', 'Opening the picture...'],
+  failed:    ['Failed', 'Stella could not make this one. Try a brighter photo with the whole product in view.']
+};
+var cards = {};                                  // job id -> { job, el, urls, caption }
+var FILES = { reel: 'stella-reel.mp4', post_4x5: 'stella-post.jpg', status_9x16: 'stella-status.jpg' };
+
+/* ── One card ── */
+function draw(card) {
+  var j = card.job, w = WORDS[j.status], done = j.status === 'done';
+  card.el.innerHTML =
+    '<div class="shot">' + esc(w[1]) + '</div><div class="body">' +
+    '<span class="chip ' + j.status + '">' + w[0] + '</span><h2>' + esc(j.product_name) + '</h2>' +
+    '<p class="price">' + esc(Stella.rupees(j.price)) + (j.mrp ? ' <s>' + esc(Stella.rupees(j.mrp)) + '</s>' : '') + (j.offer ? ' · ' + esc(j.offer) : '') + '</p>' +
+    (done ? '<div class="buttons">' + button('Play reel', 'playReel', j, 'reel') + button('Download reel', 'download', j, 'reel') +
+      button('Download post', 'download', j, 'post_4x5') + button('Download status', 'download', j, 'status_9x16') + '</div>' +
+      (j.outputs.caption ? '<div class="caption" tabindex="0" aria-label="Caption">Loading the caption...</div><button type="button" class="btn" ' + act('copyCaption', j.id, { _act: 'el' }) + ' disabled>Copy caption</button>' : '') : '') +
+    '<button type="button" class="plain" ' + act('removePhoto', j.id, { _act: 'el' }) + '>Delete</button></div>';
+  if (done) fill(card);
+}
+/* The data sits in attributes, never inside code: see "safe buttons" in env.js */
+function button(text, fn, j, kind) { return j.outputs[kind] ? '<button type="button" class="btn" ' + act(fn, j.id, kind, { _act: 'el' }) + '>' + text + '</button>' : ''; }
+
+/* The post picture and the caption, fetched once per card */
+async function fill(card) {
+  var out = card.job.outputs, shot = card.el.querySelector('.shot');
+  try {
+    if (out.post_4x5) {
+      var img = new Image();
+      img.alt = 'Post for ' + card.job.product_name;
+      img.src = await url(card, 'post_4x5');
+      if (!shot.querySelector('video')) { shot.textContent = ''; shot.classList.add('full'); shot.append(img); }
+    }
+    if (out.caption) {
+      card.caption = await (await Stella.getFile(out.caption.url)).text();
+      card.el.querySelector('.caption').textContent = card.caption;
+      card.el.querySelector('[data-act="copyCaption"]').disabled = false;
+    }
+  } catch (e) { Stella.say(e.message, 'error'); }
+}
+
+/* A file as an address the page can show. Each file is fetched once. */
+async function url(card, kind) {
+  if (!card.urls[kind]) card.urls[kind] = URL.createObjectURL(await Stella.getFile(card.job.outputs[kind].url));
+  return card.urls[kind];
+}
+function drop(id) {
+  Object.values(cards[id].urls).forEach(URL.revokeObjectURL);
+  cards[id].el.remove();
+  delete cards[id];
+}
+
+/* ── What the buttons do ── */
+async function playReel(id, kind, el) {
+  var card = cards[id], free = Stella.busy(el, 'Loading...');
+  try {
+    var v = document.createElement('video'), shot = card.el.querySelector('.shot');
+    v.controls = v.playsInline = true;
+    v.src = await url(card, 'reel');
+    shot.textContent = ''; shot.classList.add('full'); shot.append(v);
+    v.play().catch(function () { /* the member can press play */ });
+  } catch (e) { Stella.say(e.message, 'error'); }
+  free();
+}
+async function download(id, kind, el) {
+  var free = Stella.busy(el, 'Getting it...');
+  try {
+    var a = document.createElement('a');
+    a.href = await url(cards[id], kind); a.download = FILES[kind];
+    document.body.append(a); a.click(); a.remove();
+  } catch (e) { Stella.say(e.message, 'error'); }
+  free();
+}
+async function copyCaption(id, el) {
+  try { await navigator.clipboard.writeText(cards[id].caption); el.textContent = 'Copied'; }
+  catch (e) { getSelection().selectAllChildren(cards[id].el.querySelector('.caption')); el.textContent = 'Selected: now copy it'; }
+  setTimeout(function () { el.textContent = 'Copy caption'; }, 2500);
+}
+async function removePhoto(id, el) {
+  if (!confirm('Delete this photo and everything Stella made from it? This cannot be undone.')) return;
+  var free = Stella.busy(el, 'Deleting...');
+  try { await Stella.api('/stella/photos/' + cards[id].job.photo_id, 'DELETE'); drop(id); $('empty').hidden = !!Object.keys(cards).length; }
+  catch (e) { Stella.say(e.message, 'error'); free(); }
+}
+
+/* ── Load the list. Only cards that changed are drawn again, so a playing reel is not interrupted. ── */
+async function load() {
+  if (loading) return;
+  loading = true; clearTimeout(timer);
+  var busy = true;
+  try {
+    var d = await Stella.api('/stella/content'), seen = {};
+    Stella.say('');
+    $('shopName').textContent = d.shop.name;
+    $('left').textContent = d.uploads_left_today + ' of today\'s uploads left.';
+    d.jobs.forEach(function (j, i) {
+      var c = cards[j.id], changed = !c || c.job.status !== j.status;
+      seen[j.id] = true;
+      if (!c) { c = cards[j.id] = { el: document.createElement('article'), urls: {} }; c.el.className = 'job'; }
+      c.job = j;
+      if (changed) draw(c);
+      if ($('jobs').children[i] !== c.el) $('jobs').insertBefore(c.el, $('jobs').children[i] || null);
+    });
+    Object.keys(cards).forEach(function (id) { if (!seen[id]) drop(id); });
+    $('empty').hidden = !!d.jobs.length;
+    busy = d.jobs.some(function (j) { return j.status === 'queued' || j.status === 'rendering'; });
+  } catch (e) { if (e.code !== 'signed_out') Stella.say(e.message, 'error'); }
+  loading = false;
+  if (busy) timer = setTimeout(function () { if (!document.hidden) load(); }, EVERY);
+}
+/* Back from another app: look at once */
+document.addEventListener('visibilitychange', function () { if (!document.hidden && !$('page').hidden) load(); });
+
+(async function () { if (await Stella.open(true)) load(); })();
+</script>
+</body>
+</html>

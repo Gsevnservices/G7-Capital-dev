@@ -1,0 +1,55 @@
+# ═══════════════════════════════════════════════════════════════
+# Stella: her own Cloudflare Worker. DEV ONLY for now.
+#
+# There is no production block on purpose, and "main" sits inside the dev block,
+# so a deploy without "--env dev" stops with an error.
+#
+#   Dry run:  source .env.local && npx wrangler deploy --env dev --dry-run -c stella-worker/wrangler.toml
+#   Tests:    see stella-worker/README.md
+#
+# Secrets (Pallav types them, never written in a file):
+#   RENDER_TOKEN     the password of the Mac that makes the content
+#   RESEND_API_KEY   optional; without it the "content is ready" email is only noted in the events table
+# ═══════════════════════════════════════════════════════════════
+name = "g7-stella"
+compatibility_date = "2026-04-02"
+
+[env.dev]
+name = "g7-stella-dev"
+main = "src/index.js"
+workers_dev = true
+
+[env.dev.observability]
+enabled = true
+
+[env.dev.vars]
+SITE_URL = "https://gsevnservices.github.io/G7-Capital-dev"
+MAIL_FROM = "Stella <stella@mail.gsevnservices.in>"
+
+# Private link to the existing dev worker. Stella asks it "is this session valid?" and nothing else.
+[[env.dev.services]]
+binding = "G7"
+service = "g7-proxy-dev"
+
+# Shops, photos, jobs, outputs, events. The id is filled in when the database is created (step 4).
+[[env.dev.d1_databases]]
+binding = "DB"
+database_name = "g7-stella-dev"
+database_id = "00000000-0000-0000-0000-000000000000"
+migrations_dir = "migrations"
+
+# Photos, logos and finished content. Private: files only leave through the worker.
+[[env.dev.r2_buckets]]
+binding = "FILES"
+bucket_name = "g7-stella-dev"
+
+# How often one account may call Stella: all calls, and calls that change something.
+[[env.dev.ratelimits]]
+name = "RATE_ALL"
+namespace_id = "7101"
+simple = { limit = 240, period = 60 }
+
+[[env.dev.ratelimits]]
+name = "RATE_CHANGE"
+namespace_id = "7102"
+simple = { limit = 20, period = 60 }

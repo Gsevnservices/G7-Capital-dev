@@ -1,0 +1,107 @@
+/* ═══════════════════════════════════════════════════════════════
+   STELLA APP: look of the pages in stella/app/
+   Same colours, fonts and form style as stella/index.html.
+   ═══════════════════════════════════════════════════════════════ */
+
+/* 1. Colours and fonts */
+:root{
+  --black:#080808;--rose:#B0567E;--rose-l:#D98BAA;--gold:#C9A84C;
+  --white:#FAFAF8;--grey1:#8A8880;--grey2:#76736d;
+  --border:rgba(176,86,126,0.22);--border2:rgba(250,250,248,0.14);--border3:rgba(250,250,248,0.05);
+  --serif:'Cormorant Garamond',Georgia,serif;--sans:'Tenor Sans',sans-serif;--card:#0c0a0b;
+}
+*,*::before,*::after{margin:0;padding:0;box-sizing:border-box}
+[hidden]{display:none!important}
+body{font-family:var(--sans);font-size:15px;line-height:1.8;color:var(--white);min-height:100vh;overflow-x:hidden;
+  background:radial-gradient(ellipse 74% 58% at 58% 20%,rgba(176,86,126,0.16) 0%,rgba(110,50,80,0.06) 30%,rgba(8,8,8,0) 64%),#080808;background-attachment:fixed}
+/* film grain, as on every G7 page */
+body::before{content:'';position:fixed;inset:0;pointer-events:none;z-index:900;opacity:.24;
+  background-image:url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E")}
+a{color:var(--rose-l)}
+:focus-visible{outline:2px solid var(--rose-l);outline-offset:3px}
+
+/* 2. Top bar */
+.topbar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px 24px;padding:20px 44px;border-bottom:1px solid var(--border3)}
+.brand{display:flex;align-items:center;gap:16px}
+.wordmark{font-family:var(--serif);font-size:19px;font-weight:300;letter-spacing:.28em;text-transform:uppercase;text-decoration:none;color:var(--white);white-space:nowrap}
+.wordmark b{font-weight:400;color:var(--gold)}
+.brand-tag{font-size:10px;letter-spacing:.34em;text-transform:uppercase;color:var(--rose-l);border-left:1px solid var(--border);padding-left:16px}
+.links{display:flex;gap:22px}
+.links a,.links button{font-family:var(--sans);font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:var(--grey1);background:none;border:none;text-decoration:none;cursor:pointer;min-height:44px;display:inline-flex;align-items:center}
+.links a:hover,.links button:hover,.links a[aria-current]{color:var(--rose-l)}
+
+/* 3. Page */
+.wrap{width:100%;max-width:640px;margin:0 auto;padding:56px 24px 96px}
+.wrap.wide{max-width:1080px}
+.eyebrow{font-size:10px;letter-spacing:.3em;text-transform:uppercase;color:var(--rose-l);margin-bottom:14px}
+h1{font-family:var(--serif);font-weight:300;font-size:clamp(36px,7vw,54px);line-height:1.08;margin-bottom:14px}
+h1 i{color:var(--rose-l)}
+.lead{color:var(--grey1);margin-bottom:36px}
+.card{background:var(--card);border:1px solid var(--border);padding:36px 34px}
+
+/* 4. Waiting line and messages */
+.loading{height:2px;overflow:hidden;background:var(--border3)}
+.loading::after{content:'';display:block;width:35%;height:100%;background:var(--rose-l);animation:slide 1.3s ease-in-out infinite}
+@keyframes slide{from{transform:translateX(-100%)}to{transform:translateX(300%)}}
+.message{margin:18px 0;padding:14px 16px;border:1px solid var(--border);font-size:14px;line-height:1.7;overflow-wrap:anywhere}
+.message.error{border-color:rgba(224,138,122,.5);color:#eda393}
+.message.ok{color:var(--rose-l)}
+
+/* 5. Forms. 16px text stops iPhones from zooming in. */
+.field{margin-bottom:26px;min-width:0}
+.field label,.legend{display:block;font-size:11px;letter-spacing:.14em;text-transform:uppercase;color:#a8a59d;margin-bottom:6px}
+.field input,.field select{width:100%;min-height:46px;font-family:var(--sans);font-size:16px;color:var(--white);background:transparent;border:none;border-bottom:1px solid var(--border2);border-radius:0;padding:8px 0}
+.field select{cursor:pointer}
+.field select option{background:#0c0c0c}
+.field input:focus,.field select:focus{outline:none;border-bottom-color:var(--rose-l)}
+.field input::placeholder{color:rgba(250,250,248,.3)}
+.field [aria-invalid]{border-bottom-color:#e08a7a}
+.field input[type=color]{width:72px;height:46px;padding:4px;border:1px solid var(--border2);cursor:pointer}
+.field input[type=file]{padding:12px 0;font-size:14px}
+.hint{font-size:12.5px;line-height:1.6;color:var(--grey1);margin-top:6px}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:0 28px}
+
+/* 6. Buttons */
+.btn{font-family:var(--sans);font-size:11px;letter-spacing:.18em;text-transform:uppercase;line-height:1.3;min-height:46px;padding:14px 24px;cursor:pointer;text-decoration:none;text-align:center;
+  display:inline-flex;align-items:center;justify-content:center;color:var(--rose-l);background:transparent;border:1px solid rgba(176,86,126,.45);transition:background .3s,border-color .3s}
+.btn:hover{border-color:var(--rose-l);background:rgba(176,86,126,.08)}
+.btn.main{color:var(--black);background:var(--rose-l);border-color:var(--rose-l)}
+.btn.main:hover{background:#e6a5bf}
+.btn.full{width:100%}
+.btn:disabled{opacity:.5;cursor:default}
+.plain{font-family:var(--sans);font-size:12px;color:var(--grey1);background:none;border:none;text-decoration:underline;cursor:pointer;min-height:44px}
+
+/* 7. Upload */
+.preview{display:block;max-width:100%;max-height:340px;margin:14px auto 0;border:1px solid var(--border3)}
+.bar{height:3px;background:var(--border2);margin-top:20px}
+.bar span{display:block;height:100%;width:0;background:var(--rose-l);transition:width .2s}
+
+/* 8. My content */
+.head{display:flex;justify-content:space-between;align-items:flex-end;gap:20px;flex-wrap:wrap;margin-bottom:32px}
+.head .lead,.head h1{margin-bottom:0}
+.jobs{display:grid;grid-template-columns:repeat(auto-fill,minmax(290px,1fr));gap:22px}
+.job{background:var(--card);border:1px solid var(--border3);display:flex;flex-direction:column;min-width:0}
+.job .shot{aspect-ratio:4/5;background:#120e10;display:flex;align-items:center;justify-content:center;color:var(--grey2);font-family:var(--serif);font-style:italic;font-size:19px;text-align:center;padding:20px}
+.job .shot.full{padding:0;background:#000}
+.job .shot img,.job .shot video{width:100%;height:100%;object-fit:contain;display:block}
+.job .body{padding:20px;display:flex;flex-direction:column;gap:12px;flex:1}
+.job h2{font-family:var(--serif);font-weight:400;font-size:25px;line-height:1.15;overflow-wrap:anywhere}
+.job .price{color:var(--grey1);font-size:13.5px}
+.chip{align-self:flex-start;font-size:10px;letter-spacing:.16em;text-transform:uppercase;padding:5px 10px;border:1px solid var(--border);color:var(--rose-l)}
+.chip.queued{color:var(--grey1);border-color:var(--border2)}
+.chip.failed{color:#eda393;border-color:rgba(224,138,122,.5)}
+.buttons{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+.buttons .btn{padding:12px 8px;letter-spacing:.1em}
+.caption{white-space:pre-wrap;overflow-wrap:anywhere;font-size:13px;line-height:1.7;color:#cfcdc6;border:1px solid var(--border3);padding:12px 14px;max-height:170px;overflow:auto}
+.job .plain{align-self:flex-start;margin-top:auto}
+
+/* 9. Phones */
+@media(max-width:560px){
+  .topbar{padding:14px 20px}
+  .links{gap:18px;width:100%;justify-content:space-between}
+  .links a,.links button{letter-spacing:.08em}
+  .wrap{padding:36px 18px 72px}
+  .card{padding:26px 20px}
+  .two{grid-template-columns:1fr}
+}
+@media(prefers-reduced-motion:reduce){.loading::after{animation:none;width:100%}*{transition:none!important}}

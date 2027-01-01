@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="en">
+<!-- ═══════════════════════════════════════════════════════════════
+     STELLA APP, MY SHOP: the details Stella puts on every reel and post.
+     Look: app.css. Shared helpers: ../../assets/stella-app.js
+     ═══════════════════════════════════════════════════════════════ -->
+<head>
+<meta charset="UTF-8">
+<!-- Limits what this page may load and where it may send data (localhost is for tests on our own computer) -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:; media-src blob:; connect-src 'self' https://g7-proxy.gsevnservices.workers.dev https://g7-proxy-dev.gsevnservices.workers.dev https://g7-stella-dev.gsevnservices.workers.dev http://localhost:8787; frame-src 'none'; worker-src 'none'; form-action 'self'; object-src 'none'; base-uri 'self'">
+<meta name="referrer" content="strict-origin-when-cross-origin">
+<meta name="robots" content="noindex, nofollow">
+<script src="../../assets/page-guard.js?v=1"></script>
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>My shop · Stella · G7 Capital</title>
+<link href="../../assets/fonts/fonts.css?v=1" rel="stylesheet">
+<link href="app.css?v=1" rel="stylesheet">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23080808'/%3E%3Ctext y='.9em' font-size='70' font-family='serif' fill='%23D98BAA'%3EG%3C/text%3E%3C/svg%3E">
+<script src="../../assets/env.js?v=2"></script>
+<script src="../../assets/stella-app.js?v=1"></script>
+</head>
+<body>
+
+<!-- Top bar -->
+<header class="topbar">
+  <div class="brand">
+    <a href="../../index.html" class="wordmark"><b>G7</b> Capital</a>
+    <span class="brand-tag">Stella</span>
+  </div>
+  <nav class="links" aria-label="Stella">
+    <a href="content.html">My content</a>
+    <a href="upload.html">Upload</a>
+    <a href="setup.html" aria-current="page">My shop</a>
+    <button type="button" id="signOut">Sign out</button>
+  </nav>
+</header>
+
+<!-- Waiting line, shown until we know who is here -->
+<div class="loading" id="loading" role="status" aria-label="Loading"></div>
+
+<main class="wrap">
+  <p class="message" id="trouble" role="alert" hidden></p>
+  <div id="page" hidden>
+    <p class="eyebrow">My shop</p>
+    <h1>Tell Stella about <i>your shop</i></h1>
+    <p class="lead">Stella puts these details on your reels and posts. You can change them at any time.</p>
+    <form class="card" id="form" novalidate>
+
+      <!-- The shop -->
+      <div class="field"><label for="name">Shop name</label><input id="name" maxlength="40" autocomplete="organization"></div>
+      <div class="field"><label for="category">What do you sell?</label><select id="category"><option value="">Choose one</option></select>
+        <p class="hint">This decides the style of the background and the captions.</p></div>
+      <div class="two">
+        <div class="field"><label for="area">Area</label><input id="area" maxlength="40" placeholder="Civil Lines"></div>
+        <div class="field"><label for="city">City</label><input id="city" maxlength="40" placeholder="Bareilly"></div>
+      </div>
+      <div class="field"><label for="address">Address</label><input id="address" maxlength="120" autocomplete="street-address" placeholder="Shop 4, Station Road">
+        <p class="hint">Shown at the end of the reel, so customers can find you.</p></div>
+
+      <!-- Contact -->
+      <div class="two">
+        <div class="field"><label for="phone">Phone</label><input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="10-digit mobile number"></div>
+        <div class="field"><label for="whatsapp">WhatsApp</label><input id="whatsapp" type="tel" inputmode="tel" placeholder="10-digit mobile number"></div>
+      </div>
+      <p class="hint" style="margin:-14px 0 26px">Both numbers appear on your content. Use the ones customers should call.</p>
+      <div class="field"><label for="handle">Instagram name (optional)</label><input id="handle" maxlength="31" autocapitalize="none" spellcheck="false" placeholder="@yourshop"></div>
+      <div class="field"><label for="email">Email (optional)</label><input id="email" type="email" maxlength="120" autocomplete="email">
+        <p class="hint">Only used to tell you when content is ready. It is never shown on your content.</p></div>
+
+      <!-- Style -->
+      <div class="field"><label for="language">Caption language</label><select id="language"><option value="hinglish">Hinglish (Hindi in English letters)</option><option value="english">English</option></select></div>
+      <p class="legend">Your two colours</p>
+      <div class="two">
+        <div class="field"><label for="accent">Main</label><input id="accent" type="color"></div>
+        <div class="field"><label for="accent2">Second</label><input id="accent2" type="color"></div>
+      </div>
+      <p class="hint" style="margin:-14px 0 26px">We suggest two colours for your kind of shop. Change them to match your signboard. <button type="button" class="plain" id="suggested">Use the suggested colours</button></p>
+      <div class="field"><label for="logo">Logo (optional)</label><input id="logo" type="file" accept="image/png">
+        <p class="hint" id="logoHint">A PNG file, up to 2 MB. Without a logo, Stella uses your shop's initials.</p></div>
+
+      <p class="message" id="message" role="alert" hidden></p>
+      <button class="btn main full" id="submit">Save my shop</button>
+    </form>
+  </div>
+</main>
+
+<script>
+/* global Stella */
+var FIELDS = ['name', 'category', 'area', 'city', 'address', 'phone', 'whatsapp', 'handle', 'email', 'language', 'accent', 'accent2'];
+var $ = Stella.$, firstTime = true, ownColours = false;
+
+/* The colours that suit the chosen kind of shop */
+function suggest() {
+  var c = Stella.CATEGORIES[$('category').value] || Stella.CATEGORIES.crockery;
+  $('accent').value = c.colours[0].toLowerCase();
+  $('accent2').value = c.colours[1].toLowerCase();
+  ownColours = false;
+}
+
+/* ── Fill the form ── */
+(async function () {
+  Object.keys(Stella.CATEGORIES).forEach(function (k) { $('category').add(new Option(Stella.CATEGORIES[k].label, k)); });
+  suggest();
+  var me = await Stella.open(false);
+  if (!me) return;
+  if (me.shop) {
+    firstTime = false;
+    FIELDS.forEach(function (f) { $(f).value = /^accent/.test(f) ? me.shop[f].toLowerCase() : me.shop[f]; });
+    ownColours = true;                           // keep what they chose when they change the kind of shop
+    if (me.shop.has_logo) $('logoHint').textContent = 'Your logo is saved. Choose a new PNG, up to 2 MB, to replace it.';
+  } else $('name').value = (me.user.firmName || '').slice(0, 40);
+})();
+
+$('category').addEventListener('change', function () { if (!ownColours) suggest(); });
+$('suggested').addEventListener('click', suggest);
+['accent', 'accent2'].forEach(function (f) { $(f).addEventListener('input', function () { ownColours = true; }); });
+
+/* ── Save: first the details, then the logo ── */
+$('form').addEventListener('submit', async function (e) {
+  e.preventDefault();
+  Stella.clearMarks(); Stella.say('');
+  var logo = $('logo').files[0], shop = {};
+  if (logo && logo.type !== 'image/png') return Stella.showProblem({ message: 'The logo must be a PNG file.', field: 'logo' });
+  if (logo && logo.size > 2 * 1024 * 1024) return Stella.showProblem({ message: 'The logo is over 2 MB. Please choose a smaller file.', field: 'logo' });
+  FIELDS.forEach(function (f) { shop[f] = $(f).value; });
+  var free = Stella.busy($('submit'), 'Saving...');
+  try {
+    await Stella.api('/stella/shop', 'POST', shop);
+    if (logo) await Stella.api('/stella/logo', 'POST', logo);
+    if (firstTime) { Stella.go('upload.html'); return; }
+    $('logo').value = '';
+    if (logo) $('logoHint').textContent = 'Your logo is saved. Choose a new PNG, up to 2 MB, to replace it.';
+    Stella.say('Saved. New content will use these details.', 'ok');
+  } catch (err) { Stella.showProblem(err); }
+  free();
+});
+</script>
+</body>
+</html>
