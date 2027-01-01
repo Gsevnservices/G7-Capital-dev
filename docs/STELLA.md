@@ -288,7 +288,7 @@ g7-stella-dev (Stella's own worker, stella-worker/)
      └── Resend                         "Your content is ready" email
      ▲
      │  RENDER_TOKEN
-The Mac that makes the content: takes a job, makes it, sends it back (NOT CONNECTED YET)
+The Mac that makes the content (stella-engine/render_worker.py): takes a job, makes it, sends it back
 ```
 
 **Accounts.** Any G7 account can open Stella. Saving a shop profile makes it a Stella account. There is no
@@ -331,6 +331,22 @@ The claim answer holds a `lock`. The Mac sends it back as the `X-Job-Lock` heade
 | Job | Back to the queue after 15 minutes without an answer; failed after 3 tries |
 | Calls | 240 a minute per account, 20 of them changes |
 
+### The render worker
+
+`stella-engine/render_worker.py` runs on the Mac and makes the Cinematic pack (section 10) for one job at a time. How to
+start and stop it: `stella-engine/README.md`, "Running the render worker".
+
+1. Takes the oldest waiting job and downloads the photo, and the logo if there is one.
+2. Makes the pack and checks it. The Mac stays awake meanwhile.
+3. Passed: sends the reel, post, Status picture and caption, then "done" with the check report. That is 5 file writes.
+4. Failed: sends only a short reason without shop details. The server queues the job again, or marks it failed after 3 tries.
+5. Deletes the photo and every working copy, whatever happened. They are never in Documents, because iCloud copies it.
+
+The render token is read from the macOS Keychain and never logged. If the job was taken over, or the shop deleted the photo
+meanwhile, the worker drops it quietly. A damaged logo does not stop the content: the shop's initials are used.
+
+Tested on dev on 1 January 2027 with one real photo: upload, pack, downloads, "ready" email accepted by Resend, delete.
+
 ### Files: KV now, R2 before real shops
 
 **Dev uses Workers KV. Switch to R2 before real shops.** On Cloudflare's free plan KV allows 1,000 writes a day and
@@ -340,6 +356,6 @@ which store is used; the steps are in `stella-worker/README.md`, "Moving to R2".
 ### Only on dev, or still open
 
 - There is no production worker, database or file store.
-- The Mac program that takes jobs is not built, so jobs stay "Queued".
+- Content is made only while the render worker runs on Pallav's Mac. Otherwise jobs stay "Queued".
 - After signing out, the old session can keep working for about half a minute, because G7's sign-in storage needs that long to catch up.
 - Deploying and testing: `stella-worker/README.md` and the notes at the top of `stella-worker/wrangler.toml`.

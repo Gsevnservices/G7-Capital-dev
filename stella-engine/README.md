@@ -56,6 +56,35 @@ cd motion && npm ci && cd ..
   photo at a time.
 - Use a sharp photo. If no part is sharp enough to enlarge, the reel shows a slow push-in instead of two close-ups.
 
+## Running the render worker
+
+The render worker makes the content for photos that shops send from `stella/app/`. It asks Stella's dev server for
+waiting jobs, makes the Cinematic pack for one job at a time, and sends it back. This Mac must be on and awake.
+
+**Start** (from the main project folder):
+
+```
+cd stella-engine && .venv/bin/python render_worker.py
+```
+
+**Stop:** press Ctrl+C. A job in progress goes back to the queue, and that counts as one of its three tries.
+
+**Once, before the first start:** save the render token in the Keychain. The command asks for it and shows nothing while
+you paste. It must be the same value as `RENDER_TOKEN` on the server.
+
+```
+security add-generic-password -U -a stella -s stella-render-token -w
+```
+
+- It asks every 20 seconds, or every 60 seconds after 3 empty answers. Making a pack takes about 15 seconds;
+  with downloading and sending, a job took about a minute on the dev server.
+- `--once` handles one job at most and then stops.
+- Content that fails the product check is never sent. The job is tried again, and marked failed after 3 tries.
+- Photos are kept in `~/Library/Caches/stella-render/` and deleted after every job. Nothing is written in Documents,
+  because iCloud copies that folder.
+- The log shows the time, the start of the job's id, the step and the seconds. Nothing about the shop.
+- Only one worker can run at a time. Starting it by itself when the Mac starts (a launchd agent) can come later.
+
 ## What you get
 
 ```
@@ -110,8 +139,10 @@ Cuts and the price then land on its beats. Without a track, reels are silent. Gi
 .venv/bin/python tests/test_verify.py
 .venv/bin/python tests/test_motion.py
 .venv/bin/python tests/test_cinematic.py
+.venv/bin/python tests/test_render_worker.py
 ```
 
 The first line draws 17 pretend products. The others prove that honest pictures and reels pass,
-changed products fail, and text stays off the product. The last two make many real reels and take several
-minutes. To run one part, add its name, for example `tests/test_motion.py Layout`.
+changed products fail, and text stays off the product. `test_motion.py` and
+`test_cinematic.py` make many real reels and take several minutes. `test_render_worker.py` runs the render worker against
+Stella's server code on this Mac; stop the worker first. To run one part, add its name, for example `tests/test_motion.py Layout`.
