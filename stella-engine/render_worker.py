@@ -24,6 +24,7 @@ import time
 import traceback
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import certifi
@@ -37,7 +38,7 @@ API = "https://g7-stella-dev.gsevnservices.workers.dev"
 CACHE = Path.home() / "Library" / "Caches" / "stella-render"     # outside Documents
 ENGINE = CACHE.with_name("stella-render-engine")                 # the engine's packed templates and working copies, also outside
 motion.BUILD, motion.JOBS = ENGINE / "build", ENGINE / "public" / "jobs"
-IDLE, IDLE_LONG, IDLE_TRIES = 20, 60, 3          # seconds between questions; the longer wait starts after 3 empty answers
+IDLE = 5                                         # seconds between questions. A shop is waiting on its phone
 RETRY_WAITS = (2, 6)                             # network trouble: 3 tries, with these waits between them
 TYPES = {"image/jpeg": "jpg", "image/png": "png", "image/webp": "webp"}
 MAX_DOWNLOAD = 20 * 1024 * 1024
@@ -112,7 +113,9 @@ class Server:
             body = json.dumps(body).encode()
         for left in range(tries - 1, -1, -1):
             try:
+                t0 = time.perf_counter()
                 with self._open(urllib.request.Request(self.api + path, data=body, headers=headers, method=method), timeout=timeout) as r:
+                    self.first_answer = time.perf_counter() - t0        # how long the server took to start answering
                     data = r.read(MAX_DOWNLOAD + 1)
                     if len(data) > MAX_DOWNLOAD:
                         raise Refused(413)
@@ -171,13 +174,15 @@ def shop_file(claim, folder, logo):
         raise JobFailed("The shop profile is not complete") from None
 
 
-def make(claim, server, folder, slug, session):
+def make(claim, server, folder, slug, session, step):
     """Download, render and check one job. Returns (folder with the files, check report)."""
     p, short = claim["photo"], claim["job"]["id"]
     t0 = time.perf_counter()
     # stella.py reads the price and MRP from the photo's name. The product's own name is given separately.
     tags = f"_rs{int(p['price'])}" + (f"_mrp{int(p['mrp'])}" if p.get("mrp") else "")
     photo = download(server, p["url"], folder / f"photo{tags}")
+    wait = server.first_answer
+    log(short, f"photo downloaded, {photo.stat().st_size / 1e6:.1f} MB, server answered after {wait:.1f}s", time.perf_counter() - t0)
     logo = None
     if claim["shop"].get("logo_url"):
         try:
@@ -185,12 +190,10 @@ def make(claim, server, folder, slug, session):
         except JobFailed:                        # a bad logo must not hold back all of a shop's content
             log(short, "the logo cannot be opened, using the initials")
     shop, tpl = shop_file(claim, folder, logo)
-    log(short, "photo downloaded", time.perf_counter() - t0)
-
     t0, out = time.perf_counter(), folder / "pack"
     try:
         with contextlib.redirect_stdout(None):   # the engine's own notes stay out of the log
-            report, _ = stella.make_cinematic(photo, out, shop, tpl, p.get("offer") or "", session(), slug, name=p["product_name"])
+            report, _ = stella.make_cinematic(photo, out, shop, tpl, p.get("offer") or "", session(), slug, name=p["product_name"], step=step)
     except ValueError as e:
         if "no clear product" in str(e):
             raise JobFailed("No clear product was found in the photo") from None
@@ -203,6 +206,31 @@ def make(claim, server, folder, slug, session):
 
 
 # ═══ 7. ONE JOB, FROM START TO FINISH ═══
+@contextlib.contextmanager
+def progress(server, job):
+    """Gives a function that tells the shop's page what is happening. It works in the background, one message after the
+    other, and a lost message does not matter: the next one, or the finished content, puts it right."""
+    def send(name):
+        with contextlib.suppress(LockLost, Refused, Offline):
+            server.ask("POST", "/render/progress/" + job["id"], {"step": name}, lock=job["lock"], tries=1, timeout=10)
+    pool = ThreadPoolExecutor(1)
+    try:
+        yield lambda name: pool.submit(send, name)
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+
+
+def send_all(server, job, out):
+    """Send the four files at the same time. If one cannot be sent, its error is raised after the others have stopped."""
+    def send(kind, name, mime):
+        t0 = time.perf_counter()
+        server.ask("POST", f"/render/output/{job['id']}?kind={kind}", (out / name).read_bytes(), mime, job["lock"])
+        log(job["id"], f"sent {kind}", time.perf_counter() - t0)
+    with ThreadPoolExecutor(len(OUTPUTS)) as pool:
+        for sent in [pool.submit(send, *o) for o in OUTPUTS]:
+            sent.result()
+
+
 @contextlib.contextmanager
 def awake():
     """Keep the Mac from going to sleep. caffeinate also stops by itself if this program disappears."""
@@ -235,14 +263,13 @@ def handle(claim, server, session):
     folder = CACHE / job["id"]
     log(short, f"job taken, try {job['attempt']}")
     try:
-        with awake():
+        with awake(), progress(server, job) as step:
             shutil.rmtree(folder, ignore_errors=True)
             folder.mkdir(parents=True, mode=0o700)
-            out, report = make(claim, server, folder, slug, session)
-            for kind, name, mime in OUTPUTS:
-                t0 = time.perf_counter()
-                server.ask("POST", f"/render/output/{job['id']}?kind={kind}", (out / name).read_bytes(), mime, job["lock"])
-                log(short, f"sent {kind}", time.perf_counter() - t0)
+            out, report = make(claim, server, folder, slug, session, step)
+            t0 = time.perf_counter()
+            send_all(server, job, out)
+            log(short, "everything sent", time.perf_counter() - t0)
             done = json.loads(server.ask("POST", "/render/done/" + job["id"], {"ok": True, "verify": report}, lock=job["lock"])[0])
             log(short, str(done.get("status")), time.perf_counter() - started)
             return done.get("status") == "done"
@@ -283,7 +310,7 @@ def clean(job_id="*"):
 def only_one():
     """Two workers on one Mac would delete each other's folders."""
     CACHE.mkdir(parents=True, exist_ok=True)
-    with open(CACHE.with_name("stella-render.lock"), "w") as f:
+    with open(CACHE.with_name(CACHE.name + ".lock"), "w") as f:
         try:
             fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
@@ -296,15 +323,16 @@ def run(server, once=False):
     """Ask for work again and again. Returns True if the last job went well, or there was none."""
     sessions = []
 
-    def session():                               # the cut-out model is loaded at the first job, then kept
+    def session():                               # the cut-out model is loaded once, then kept
         if not sessions:
             sessions.append(cutout.new_session())
         return sessions[0]
 
-    empty, offline = 0, False
+    offline = False
     with only_one():
         clean()
         motion.prepare()                         # before taking a job, so a missing tool never costs a try
+        session()                                # also before, so the first shop does not wait for it
         log(None, "ready")
         while True:
             claim = None
@@ -321,15 +349,14 @@ def run(server, once=False):
                     log(None, "the server cannot be reached, trying again")
                 offline = True
             if claim and claim.get("job"):
-                empty, ok = 0, handle(claim, server, session)
+                ok = handle(claim, server, session)
                 if once:
                     return ok
                 continue
             if once:
                 log(None, "no job was waiting")
                 return not offline
-            empty += 1
-            time.sleep(IDLE_LONG if empty > IDLE_TRIES else IDLE)
+            time.sleep(IDLE)
 
 
 def main():

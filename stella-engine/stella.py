@@ -156,8 +156,11 @@ def make_pack(path, folder, shop, tpl, offer, session, templates, job):
     return report, product, photo, cut
 
 
-def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path=None, name=None, price=None):
-    """One Cinematic reel, two pictures, the caption and the check report. Returns (report, what the carousel needs)."""
+def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path=None, name=None, price=None, step=lambda name: None):
+    """One Cinematic reel, two pictures, the caption and the check report. Returns (report, what the carousel needs).
+
+    `step` is told what starts: cutout, scene, reel, checking. The render worker passes this on to the shop's page.
+    """
     started = time.perf_counter()
     product = read_name(path, offer)
     if name is not None:
@@ -165,8 +168,10 @@ def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path=None
     if price is not None:
         product |= {"price": text.rupees(price), "mrp": ""}
     photo = load_photo(path, 4096)                 # more of the original detail, for the close-ups
+    step("cutout")
     cut = cutout.make_cutout(photo, session)
     seconds = {"cutout": round(time.perf_counter() - started, 1)}
+    step("scene")
     reel = motion.FILES["Cinematic"]
     clear(folder, [reel, *(f"{f}.jpg" for f in CINEMATIC_STILLS), "caption.txt", "verify.json"])
     t0 = time.perf_counter()
@@ -185,7 +190,8 @@ def make_cinematic(path, folder, shop, tpl, offer, session, job, scene_path=None
     on_screen = {"width_pct": round(rest["width"] / 10.8, 1), "height_pct": round(rest["height"] / 19.2, 1), "scale": round(rest["scale"], 3),
                  "limited_by": rest["limited_by"], "opening_width_pct": round(rest["width"] * rest["open"] / 10.8, 1), "opening_height_pct": round(rest["height"] * rest["open"] / 19.2, 1),
                  "base_row": rest["baseY"], **ground}
-    results = {reel: motion.make_reel("Cinematic", job_file, boxes, folder / reel, [(photo, cut)])}
+    step("reel")
+    results = {reel: motion.make_reel("Cinematic", job_file, boxes, folder / reel, [(photo, cut)], lambda: step("checking"))}
 
     # --- the pictures, on the same set ---
     t0 = time.perf_counter()

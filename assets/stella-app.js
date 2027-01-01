@@ -109,6 +109,35 @@ var Stella = (function () {
     });
   }
 
+  /* ── 3b. Getting a photo ready, on the phone itself ──
+     Turns it the right way up, makes it smaller (never bigger) and saves it as a JPG, so it travels fast and always
+     has a format Stella can read. Where it was taken (GPS) is left out too. See-through pictures stay PNG. */
+  var HEIC = 'This photo is in the HEIC format, which cannot be opened here. Switch the camera to JPG and take the photo again. iPhone: Settings, Camera, Formats, then choose Most Compatible. Samsung: Camera settings, Advanced picture options, then turn off High efficiency pictures.';
+
+  async function preparePicture(file, longest, alwaysPng) {
+    var head = new Uint8Array(await file.slice(0, 16).arrayBuffer()), address = URL.createObjectURL(file), img = new Image(), canvas = document.createElement('canvas');
+    try {
+      await new Promise(function (ok, bad) { img.onload = ok; img.onerror = bad; img.src = address; }).catch(function () {
+        var heic = /\.hei[cf]$/i.test(file.name) || /^ftyp(hei|hev|mif1|msf1)/.test(String.fromCharCode.apply(null, head.subarray(4, 12)));
+        throw problem(heic ? HEIC : 'This photo could not be opened. Please choose a JPG or PNG photo.');
+      });
+      /* The browser has already applied the "which way is up" note, to the picture and to these two numbers */
+      var w = img.naturalWidth, h = img.naturalHeight, scale = Math.min(1, longest / Math.max(w, h));
+      canvas.width = Math.max(1, Math.round(w * scale)); canvas.height = Math.max(1, Math.round(h * scale));
+      var pen = canvas.getContext('2d'), png = !!alwaysPng;
+      if (!pen) throw problem('This photo is too large for this phone. Please choose a smaller one.');
+      pen.imageSmoothingQuality = 'high';
+      pen.drawImage(img, 0, 0, canvas.width, canvas.height);
+      if (!png && !(head[0] === 0xFF && head[1] === 0xD8)) {                 // a JPG is never see-through
+        var dots = pen.getImageData(0, 0, canvas.width, canvas.height).data;
+        for (var i = 3; i < dots.length && !png; i += 4) png = dots[i] < 250;
+      }
+      var blob = await new Promise(function (done) { canvas.toBlob(done, png ? 'image/png' : 'image/jpeg', 0.92); });
+      if (!blob) throw problem('This photo is too large for this phone. Please choose a smaller one.');
+      return { blob: blob, name: (file.name || 'photo').replace(/\.[^.]*$/, '') + (png ? '.png' : '.jpg') };
+    } finally { URL.revokeObjectURL(address); canvas.width = canvas.height = 0; }      // phones have little memory
+  }
+
   /* ── 4. Signing in and out, with the existing G7 accounts ── */
 
   async function signIn(username, password) {
@@ -181,6 +210,6 @@ var Stella = (function () {
     }
   }
 
-  return { $: $, esc: esc, rupees: rupees, say: say, showProblem: showProblem, clearMarks: clearMarks, busy: busy, go: go, api: api, getFile: getFile, sendForm: sendForm,
+  return { $: $, esc: esc, rupees: rupees, say: say, showProblem: showProblem, clearMarks: clearMarks, busy: busy, go: go, api: api, getFile: getFile, sendForm: sendForm, preparePicture: preparePicture,
     signIn: signIn, open: open, mustChange: mustChange, hasSession: function () { return !!token(); }, isOpen: !!API, CATEGORIES: CATEGORIES };
 })();

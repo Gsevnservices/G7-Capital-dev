@@ -305,40 +305,52 @@ Shared code: `assets/stella-app.js`.
 | `POST /stella/shop` | Shop | Saves the shop profile |
 | `POST /stella/logo` | Shop | Saves the logo |
 | `POST /stella/photos` | Shop | Takes a photo and puts one job in the queue |
-| `GET /stella/content` | Shop | The newest 60 jobs and their files |
+| `GET /stella/content` | Shop | The newest 60 jobs, their files, the current step, why one failed, and whether the Mac is there |
 | `GET /stella/file/:id` | Shop | One finished file, for its owner only |
 | `DELETE /stella/photos/:id` | Shop | Removes the photo, its content and every stored file |
 | `POST /render/claim` | Mac | Takes the oldest waiting job. Two computers never get the same one |
 | `GET /render/photo/:id`, `GET /render/logo/:id` | Mac | The files needed for the job |
+| `POST /render/progress/:job` | Mac | The step it is on: `cutout`, `scene`, `reel` or `checking`. Only goes forward |
 | `POST /render/output/:job?kind=` | Mac | Sends back one file: `reel`, `post_4x5`, `status_9x16`, `caption` or `verify` |
 | `POST /render/done/:job` | Mac | Finished or failed. Content that did not pass the product check never reaches the shop |
 
-The claim answer holds a `lock`. The Mac sends it back as the `X-Job-Lock` header with `output` and `done`.
+The claim answer holds a `lock`. The Mac sends it back as the `X-Job-Lock` header with `progress`, `output` and `done`.
 
 ### Tables
 
 `shops` (one per account), `photos`, `jobs` (queued, rendering, done, failed), `outputs` (one per kind and job),
-`events` (what happened; no phone numbers or addresses). The columns named `r2_key` hold the file's key in whichever store is used.
+`events` (what happened; no phone numbers or addresses), `heartbeat` (one row: when the Mac was last heard from). The columns named `r2_key` hold the file's key in whichever store is used.
 
 ### Limits
 
 | What | Limit |
 |---|---|
 | Uploads | 5 a day per shop, Indian time. Deleting does not give a turn back |
-| Photo | JPG, PNG or WEBP, 15 MB. HEIC is refused with an explanation |
-| Logo | PNG, 2 MB |
+| Photo | At the server: JPG, PNG or WEBP, 15 MB. The page makes every photo ready first, see below |
+| Logo | At the server: PNG, 2 MB. The page turns any picture into a PNG of at most 700 pixels |
 | Finished reel | 25 MB, because KV cannot hold more |
 | Job | Back to the queue after 15 minutes without an answer; failed after 3 tries |
 | Calls | 240 a minute per account, 20 of them changes |
+
+### On the phone: photos and waiting
+
+**Photos** are made ready in the browser before they are sent (`preparePicture` in `assets/stella-app.js`): turned upright,
+made smaller so the longest side is 2400 pixels at most (never bigger), and saved as JPG at quality 0.92. See-through
+pictures stay PNG. This also removes where the photo was taken. A phone that cannot open its own HEIC photo gets
+instructions to switch the camera to JPG. The server only reads the first part of the file, never the whole picture.
+
+**While waiting**, My content asks every 5 seconds and shows the steps, the time passed, and a promise of an email only if
+the shop has given an address. If the Mac has not been heard from for 2 minutes, the card says the studio is busy and the
+content is saved. A failed card says why in plain words.
 
 ### The render worker
 
 `stella-engine/render_worker.py` runs on the Mac and makes the Cinematic pack (section 10) for one job at a time. How to
 start and stop it: `stella-engine/README.md`, "Running the render worker".
 
-1. Takes the oldest waiting job and downloads the photo, and the logo if there is one.
-2. Makes the pack and checks it. The Mac stays awake meanwhile.
-3. Passed: sends the reel, post, Status picture and caption, then "done" with the check report. That is 5 file writes.
+1. Asks every 5 seconds. Takes the oldest waiting job and downloads the photo, and the logo if there is one.
+2. Makes the pack, checks it, and reports each step. The Mac stays awake meanwhile.
+3. Passed: sends the reel, post, Status picture and caption at the same time, then "done" with the check report. That is 5 file writes.
 4. Failed: sends only a short reason without shop details. The server queues the job again, or marks it failed after 3 tries.
 5. Deletes the photo and every working copy, whatever happened. They are never in Documents, because iCloud copies it.
 

@@ -8,13 +8,13 @@ The server behind `stella/app/`: shop profiles, photos, jobs and finished conten
 | `src/checks.js` | Checks on forms, photos and finished files |
 | `src/storage.js` | Where files are kept: Workers KV now, R2 later |
 | `src/email.js` | The "Your content is ready" email |
-| `migrations/0001_init.sql` | The database tables |
+| `migrations/` | The database tables. 0002 adds the steps and the heartbeat |
 | `wrangler.toml` | Cloudflare settings, dev only |
 
 ## Tests
 
 Everything runs on this computer with an empty pretend database. Nothing is sent to Cloudflare or anyone else.
-Run from the main folder; it takes about 10 seconds and needs ports 8787, 8791 and 8793 to be free:
+Run from the main folder; it takes about 30 seconds and needs ports 8787, 8791 and 8793 to be free:
 
 ```bash
 source .env.local && node --test stella-worker/test/*.test.mjs
