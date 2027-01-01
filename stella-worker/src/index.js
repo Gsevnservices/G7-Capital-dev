@@ -12,6 +12,7 @@
 // ═══════════════════════════════════════════════════════════════
 import { Problem, OUTPUTS, TYPES, checkOutput, checkProduct, checkShop, kindOf, readBody, sizeOf } from './checks.js';
 import { sendReady } from './email.js';
+import { storage } from './storage.js';
 
 /* ── Limits: change them here ── */
 const UPLOADS_PER_DAY = 5;              // per shop, per day in India
@@ -41,17 +42,18 @@ async function readJson(request, max = 16 * 1024) {
   }
 }
 
-function file(object, type, name) {
+function file(object, name) {
   return new Response(object.body, { headers: {
-    'Content-Type': type, 'Content-Length': String(object.size), 'Content-Disposition': `attachment; filename="${name}"`,
+    'Content-Type': object.contentType, 'Content-Length': String(object.size), 'Content-Disposition': `attachment; filename="${name}"`,
     'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'
   } });
 }
 
 /* Deletes files. A file that will not go is written down by its random key, so it can be removed later. */
 async function dropFiles(env, shopId, keys) {
-  if (!keys.length) return;
-  try { await env.FILES.delete(keys); } catch { await event(env, shopId, 'file_cleanup_needed', keys.join(' ')).run(); }
+  const store = storage(env), results = await Promise.allSettled(keys.map((k) => store.delete(k)));
+  const left = keys.filter((_, i) => results[i].status === 'rejected');
+  if (left.length) await event(env, shopId, 'file_cleanup_needed', left.join(' ')).run();
 }
 
 /* ═══════════════ WHO IS ASKING ═══════════════ */
@@ -121,7 +123,7 @@ async function saveLogo(request, env, user) {
   if (!size || !size[0] || !size[1]) throw new Problem(415, 'wrong_type', 'The logo must be a PNG file.', 'logo');
   if (size[0] * size[1] > 40e6) throw new Problem(413, 'too_big', 'The logo has too many pixels. Please choose a smaller one.', 'logo');
   const key = 'l/' + id();
-  await env.FILES.put(key, b, { httpMetadata: { contentType: TYPES.png } });
+  await storage(env).put(key, b, TYPES.png);
   try {
     await env.DB.batch([
       env.DB.prepare('UPDATE shops SET logo_key = ?, updated_at = ? WHERE id = ?').bind(key, Date.now(), shop.id),
@@ -162,7 +164,7 @@ async function addPhoto(request, env, user) {
 
   const photoId = id(), jobId = id(), key = 'p/' + id();
   try {
-    await env.FILES.put(key, b, { httpMetadata: { contentType: TYPES[kind] } });
+    await storage(env).put(key, b, TYPES[kind]);
     await env.DB.batch([
       env.DB.prepare('INSERT INTO photos (id, shop_id, r2_key, original_name, product_name, price, mrp, offer, width, height, bytes, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
         .bind(photoId, shop.id, key, String(photo.name || '').replace(/\p{Cc}/gu, '').slice(0, 120), p.product_name, p.price, p.mrp, p.offer, size[0], size[1], b.length, now),
@@ -194,9 +196,9 @@ async function getFile(request, env, user, fileId) {
   const o = await env.DB.prepare(
     "SELECT o.kind, o.r2_key FROM outputs o JOIN shops s ON s.id = o.shop_id JOIN jobs j ON j.id = o.job_id WHERE o.id = ? AND s.owner_user_id = ? AND j.status = 'done'"
   ).bind(fileId, user.firmCode).first();
-  const object = o && await env.FILES.get(o.r2_key);
+  const object = o && await storage(env).get(o.r2_key);
   if (!object) throw notFound();
-  return file(object, TYPES[OUTPUTS[o.kind].type], OUTPUTS[o.kind].name);
+  return file(object, OUTPUTS[o.kind].name);
 }
 
 async function deletePhoto(request, env, user, photoId) {
@@ -206,7 +208,8 @@ async function deletePhoto(request, env, user, photoId) {
   const ofPhoto = 'job_id IN (SELECT id FROM jobs WHERE photo_id = ?)';
   const known = (await env.DB.prepare(`SELECT r2_key FROM outputs WHERE ${ofPhoto}`).bind(photoId).all()).results.map((o) => o.r2_key).concat(photo.r2_key);
   /* Files first: if this fails the rows are still there, and the member can press delete again */
-  await env.FILES.delete(known);
+  const store = storage(env);
+  await Promise.all(known.map((k) => store.delete(k)));
   const [gone] = await env.DB.batch([
     env.DB.prepare(`DELETE FROM outputs WHERE ${ofPhoto} RETURNING r2_key`).bind(photoId),
     env.DB.prepare('DELETE FROM jobs WHERE photo_id = ?').bind(photoId),
@@ -261,9 +264,9 @@ async function claim(request, env) {
 }
 
 async function renderFile(env, row, key, name) {
-  const object = row && row[key] && await env.FILES.get(row[key]);
+  const object = row && row[key] && await storage(env).get(row[key]);
   if (!object) throw notFound();
-  return file(object, object.httpMetadata?.contentType || 'application/octet-stream', name);
+  return file(object, name);
 }
 const renderPhoto = async (request, env, _, photoId) => renderFile(env, await env.DB.prepare('SELECT r2_key FROM photos WHERE id = ?').bind(photoId).first(), 'r2_key', 'photo');
 const renderLogo = async (request, env, _, shopId) => renderFile(env, await env.DB.prepare('SELECT logo_key FROM shops WHERE id = ?').bind(shopId).first(), 'logo_key', 'logo.png');
@@ -281,7 +284,7 @@ async function storeOutput(env, job, kind, b) {
   checkOutput(kind, b);
   const key = 'o/' + id();
   const old = await env.DB.prepare('SELECT r2_key FROM outputs WHERE job_id = ? AND kind = ?').bind(job.id, kind).first();
-  await env.FILES.put(key, b, { httpMetadata: { contentType: TYPES[OUTPUTS[kind].type] } });
+  await storage(env).put(key, b, TYPES[OUTPUTS[kind].type]);
   let saved;
   try {
     /* Only if the job is still there and still ours */

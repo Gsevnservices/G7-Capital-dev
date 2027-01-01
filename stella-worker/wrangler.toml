@@ -23,6 +23,7 @@ workers_dev = true
 enabled = true
 
 [env.dev.vars]
+STORAGE = "kv"          # where files go: "kv" now, "r2" later (README.md, "Moving to R2")
 SITE_URL = "https://gsevnservices.github.io/G7-Capital-dev"
 MAIL_FROM = "Stella <stella@mail.gsevnservices.in>"
 
@@ -31,17 +32,23 @@ MAIL_FROM = "Stella <stella@mail.gsevnservices.in>"
 binding = "G7"
 service = "g7-proxy-dev"
 
-# Shops, photos, jobs, outputs, events. The id is filled in when the database is created (step 4).
+# Shops, photos, jobs, outputs, events.
 [[env.dev.d1_databases]]
 binding = "DB"
 database_name = "g7-stella-dev"
-database_id = "00000000-0000-0000-0000-000000000000"
+database_id = "cb2ec0e2-46a7-48d8-9907-ae6ffa0bbb29"
 migrations_dir = "migrations"
 
 # Photos, logos and finished content. Private: files only leave through the worker.
-[[env.dev.r2_buckets]]
+# Stella's own namespace, g7-stella-files-dev. Never one of Scout's.
+[[env.dev.kv_namespaces]]
 binding = "FILES"
-bucket_name = "g7-stella-dev"
+id = "9840e594a0284cf6a5b568d8a8916e9c"
+
+# For later, together with STORAGE = "r2" above:
+# [[env.dev.r2_buckets]]
+# binding = "BUCKET"
+# bucket_name = "g7-stella-dev"
 
 # How often one account may call Stella: all calls, and calls that change something.
 [[env.dev.ratelimits]]

@@ -12,18 +12,30 @@ const HERE = path.dirname(fileURLToPath(import.meta.url)), ROOT = path.join(HERE
 const WRANGLER = path.join(ROOT, '..', 'node_modules', 'wrangler', 'bin', 'wrangler.js');
 
 /* The local Cloudflare runtime now and then fails to start for no lasting reason, so it gets a second chance */
-export async function start(port) {
-  try { return await startOnce(port); } catch (e) { console.error('second try:', e.message.slice(0, 200)); return startOnce(port); }
+export async function start(port, options) {
+  try { return await startOnce(port, options); } catch (e) { console.error('second try:', e.message.slice(0, 200)); return startOnce(port, options); }
 }
 
-async function startOnce(port) {
+/* STELLA_TEST_STORE=r2 runs the tests with the R2 switch made exactly as README.md describes it, in a passing copy of the settings */
+const STORE = process.env.STELLA_TEST_STORE || 'kv';
+function settings(port) {
+  if (STORE === 'kv') return 'wrangler.toml';
+  const text = fs.readFileSync(path.join(ROOT, 'wrangler.toml'), 'utf8').replace('STORAGE = "kv"', 'STORAGE = "r2"').replace(/^# (\[\[env\.dev\.r2_buckets|binding = "BUCKET"|bucket_name = )/gm, '$1');
+  const name = `wrangler.r2-test-${port}.toml`;
+  fs.writeFileSync(path.join(ROOT, name), text);
+  return name;
+}
+
+/* config: another worker than Stella's own, without a database */
+async function startOnce(port, { config } = {}) {
   const store = fs.mkdtempSync(path.join(os.tmpdir(), 'stella-test-'));
   const renderToken = 'test-' + crypto.randomUUID();
   /* The test worker must never see real Cloudflare keys */
   const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(CLOUDFLARE|CF)_|TOKEN|PASSWORD|API_KEY|SECRET/.test(k)));
   Object.assign(env, { CLOUDFLARE_LOAD_DEV_VARS_FROM_DOT_ENV: 'false', WRANGLER_SEND_METRICS: 'false', CI: '1' });
-  execFileSync(process.execPath, [WRANGLER, 'd1', 'migrations', 'apply', 'g7-stella-dev', '--local', '--env', 'dev', '--persist-to', store], { cwd: ROOT, env, stdio: 'pipe' });
-  const child = spawn(process.execPath, [WRANGLER, 'dev', '-c', 'wrangler.toml', '-c', 'test/fake-g7/wrangler.toml', '--env', 'dev', '--local', '--port', String(port), '--inspector-port', String(port + 1000),
+  const own = config || settings(port);
+  if (!config) execFileSync(process.execPath, [WRANGLER, 'd1', 'migrations', 'apply', 'g7-stella-dev', '--local', '--env', 'dev', '--persist-to', store], { cwd: ROOT, env, stdio: 'pipe' });
+  const child = spawn(process.execPath, [WRANGLER, 'dev', '-c', own, ...(config ? [] : ['-c', 'test/fake-g7/wrangler.toml']), '--env', 'dev', '--local', '--port', String(port), '--inspector-port', String(port + 1000),
     '--persist-to', store, '--var', 'RENDER_TOKEN:' + renderToken], { cwd: ROOT, env, stdio: ['ignore', 'pipe', 'pipe'] });
   let log = '';
   child.stdout.on('data', (d) => { log += d; });
@@ -32,6 +44,7 @@ async function startOnce(port) {
   const stop = async () => {
     if (child.exitCode === null) { const gone = new Promise((r) => child.once('exit', r)); child.kill('SIGINT'); await Promise.race([gone, new Promise((r) => setTimeout(r, 5000))]); }
     fs.rmSync(store, { recursive: true, force: true });
+    if (own.startsWith('wrangler.r2-test-')) fs.rmSync(path.join(ROOT, own), { force: true });
   };
   for (let i = 0; ; i++) {
     const up = child.exitCode === null && /Ready on/.test(log) && await fetch(base + '/').then((r) => r.status === 404, () => false);
@@ -54,7 +67,7 @@ async function startOnce(port) {
   return {
     base, stop, renderToken, log: () => log,
     sql: (text, ...args) => query('d1', 'shops', text, args),
-    files: () => query('r2', '_mf_objects', 'SELECT key FROM _mf_objects', []).map((o) => o.key),
+    files: (kind = STORE) => { const table = kind === 'kv' ? '_mf_entries' : '_mf_objects'; return query(kind, table, 'SELECT key FROM ' + table, []).map((o) => o.key); },
     /* A shop member's call */
     async call(who, method, route, body, headers = {}) {
       const h = { ...headers };

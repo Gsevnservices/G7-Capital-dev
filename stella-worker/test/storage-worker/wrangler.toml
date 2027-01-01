@@ -1,0 +1,15 @@
+# Both file stores side by side, for storage.test.mjs on this computer only. Never deploy it.
+name = "stella-storage-test"
+compatibility_date = "2026-04-02"
+
+[env.dev]
+name = "stella-storage-test"
+main = "index.js"
+
+[[env.dev.kv_namespaces]]
+binding = "FILES"
+id = "00000000000000000000000000000000"
+
+[[env.dev.r2_buckets]]
+binding = "BUCKET"
+bucket_name = "stella-storage-test"

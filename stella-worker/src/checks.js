@@ -128,7 +128,7 @@ const MB = 1024 * 1024;
 
 /* What the render worker may send back */
 export const OUTPUTS = {
-  reel: { type: 'mp4', max: 60 * MB, name: 'stella-reel.mp4' },
+  reel: { type: 'mp4', max: 25 * MB, name: 'stella-reel.mp4' },
   post_4x5: { type: 'jpg', max: 8 * MB, name: 'stella-post.jpg' },
   status_9x16: { type: 'jpg', max: 8 * MB, name: 'stella-status.jpg' },
   caption: { type: 'txt', max: 10 * 1024, name: 'stella-caption.txt' },
