@@ -129,8 +129,8 @@ its `motion` part the moving pattern, the sticker shape and the opening lines (h
 - Captions written by Claude
 - Voiceover
 - WhatsApp delivery
-- Accounts for many shops
-- Server hosting
+- Accounts for many shops on the live site (dev has them, see section 11)
+- Server hosting for the engine itself
 
 The public page also mentions these, and the engine does not make them yet:
 
@@ -271,3 +271,75 @@ corner first gets the normal phone angle, because its own angle cannot be read. 
 
 For developers only: `--scene path` uses a scene photo instead of the set. A small local AI model (Depth Anything V2
 Small) then works out its depth. This is the only thing that needs `torch` and `transformers`.
+
+## 11. Platform
+
+The part shops use: sign in, set up the shop, send a photo, get the content. **Dev only.** On the live site the
+pages say "Stella is not open here yet".
+
+```
+Shop's phone ── stella/app/ pages
+     │  G7 session
+     ▼
+g7-stella-dev (Stella's own worker, stella-worker/)
+     ├── private link ─▶ g7-proxy-dev   "is this session valid?" and nothing else
+     ├── D1 g7-stella-dev               shops, photos, jobs, outputs, events
+     ├── KV g7-stella-files-dev         photos, logos, finished content
+     └── Resend                         "Your content is ready" email
+     ▲
+     │  RENDER_TOKEN
+The Mac that makes the content: takes a job, makes it, sends it back (NOT CONNECTED YET)
+```
+
+**Accounts.** Any G7 account can open Stella. Saving a shop profile makes it a Stella account. There is no
+sign-up in Stella; the sign-in page links to "Request early access".
+
+**Pages:** `stella/app/index.html` (sign in), `setup.html` (My shop), `upload.html`, `content.html` (My content).
+Shared code: `assets/stella-app.js`.
+
+### Routes
+
+| Route | For | What it does |
+|---|---|---|
+| `GET /stella/me` | Shop | Who is signed in, the shop, uploads left today |
+| `POST /stella/shop` | Shop | Saves the shop profile |
+| `POST /stella/logo` | Shop | Saves the logo |
+| `POST /stella/photos` | Shop | Takes a photo and puts one job in the queue |
+| `GET /stella/content` | Shop | The newest 60 jobs and their files |
+| `GET /stella/file/:id` | Shop | One finished file, for its owner only |
+| `DELETE /stella/photos/:id` | Shop | Removes the photo, its content and every stored file |
+| `POST /render/claim` | Mac | Takes the oldest waiting job. Two computers never get the same one |
+| `GET /render/photo/:id`, `GET /render/logo/:id` | Mac | The files needed for the job |
+| `POST /render/output/:job?kind=` | Mac | Sends back one file: `reel`, `post_4x5`, `status_9x16`, `caption` or `verify` |
+| `POST /render/done/:job` | Mac | Finished or failed. Content that did not pass the product check never reaches the shop |
+
+The claim answer holds a `lock`. The Mac sends it back as the `X-Job-Lock` header with `output` and `done`.
+
+### Tables
+
+`shops` (one per account), `photos`, `jobs` (queued, rendering, done, failed), `outputs` (one per kind and job),
+`events` (what happened; no phone numbers or addresses). The columns named `r2_key` hold the file's key in whichever store is used.
+
+### Limits
+
+| What | Limit |
+|---|---|
+| Uploads | 5 a day per shop, Indian time. Deleting does not give a turn back |
+| Photo | JPG, PNG or WEBP, 15 MB. HEIC is refused with an explanation |
+| Logo | PNG, 2 MB |
+| Finished reel | 25 MB, because KV cannot hold more |
+| Job | Back to the queue after 15 minutes without an answer; failed after 3 tries |
+| Calls | 240 a minute per account, 20 of them changes |
+
+### Files: KV now, R2 before real shops
+
+**Dev uses Workers KV. Switch to R2 before real shops.** On Cloudflare's free plan KV allows 1,000 writes a day and
+1 GB for the whole account, shared with live Scout. One finished photo uses 6 writes. Only `src/storage.js` knows
+which store is used; the steps are in `stella-worker/README.md`, "Moving to R2".
+
+### Only on dev, or still open
+
+- There is no production worker, database or file store.
+- The Mac program that takes jobs is not built, so jobs stay "Queued".
+- After signing out, the old session can keep working for about half a minute, because G7's sign-in storage needs that long to catch up.
+- Deploying and testing: `stella-worker/README.md` and the notes at the top of `stella-worker/wrangler.toml`.

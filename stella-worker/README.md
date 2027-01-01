@@ -14,7 +14,7 @@ The server behind `stella/app/`: shop profiles, photos, jobs and finished conten
 ## Tests
 
 Everything runs on this computer with an empty pretend database. Nothing is sent to Cloudflare or anyone else.
-Run from the main folder; it takes under a minute and needs ports 8787, 8791 and 8793 to be free:
+Run from the main folder; it takes about 10 seconds and needs ports 8787, 8791 and 8793 to be free:
 
 ```bash
 source .env.local && node --test stella-worker/test/*.test.mjs
