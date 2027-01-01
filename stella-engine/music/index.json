@@ -1,0 +1,4 @@
+{
+  "_note": "Put your own licensed tracks (MP3, WAV or M4A) in this folder and list them here. Example: {\"file\": \"happy.mp3\", \"categories\": [\"crockery\", \"food\"], \"start\": 0}. start = seconds to skip at the beginning. Leave categories empty to allow every shop. Git ignores the tracks themselves.",
+  "tracks": []
+}

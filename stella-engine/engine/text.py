@@ -18,6 +18,10 @@ missing = set()          # characters our fonts cannot draw (for example emoji)
 
 @lru_cache(None)
 def _font(hindi, bold):
+    if bold == "serif" and not hindi:            # the Cinematic headline and price: Playfair Display, semi-bold
+        font = hb.Font(hb.Face(hb.Blob.from_file_path(str(FONTS / "PlayfairDisplay.ttf"))))
+        font.set_variations({"wght": 600})
+        return font
     name = f"NotoSans{'Devanagari' if hindi else ''}-{'Bold' if bold else 'Regular'}.ttf"
     return hb.Font(hb.Face(hb.Blob.from_file_path(str(FONTS / name))))
 
@@ -62,28 +66,31 @@ def _runs(text):
     return out
 
 
-def shape(text, bold):
-    """Text -> list of (font, letter id, x, y) plus the total width, in 1000ths of the size."""
+def shape(text, bold, track=0):
+    """Text -> list of (font, letter id, x, y) plus the total width, in 1000ths of the size.
+
+    bold: True, False or "serif". track: extra space after every letter, in 1000ths of the size.
+    """
     placed, pen = [], 0.0
     for hindi, part in _runs(text):
         font = _font(hindi, bold)
         buf = hb.Buffer()
         buf.add_str(part)
         buf.guess_segment_properties()
-        hb.shape(font, buf)
+        hb.shape(font, buf, {"lnum": True} if bold == "serif" else None)     # figures of equal height
         k = 1000 / font.face.upem
         for info, pos in zip(buf.glyph_infos, buf.glyph_positions):
             if info.codepoint == 0:              # letter not in the font: skip it and report it
                 missing.add(part[info.cluster])
                 continue
             placed.append((font, info.codepoint, pen + pos.x_offset * k, pos.y_offset * k, k))
-            pen += pos.x_advance * k
+            pen += pos.x_advance * k + track
     return placed, pen
 
 
-def text_mask(text, size, bold=True):
+def text_mask(text, size, bold=True, track=0):
     """Draw text as a mask (0-255). Height is always 1.4 x size, so lines align."""
-    placed, width = shape(text, bold)
+    placed, width = shape(text, bold, track)
     ss = 4                                       # draw 4x bigger, then shrink: smooth edges
     f = size * ss / 1000
     W, H = int(np.ceil(width * f)) + 4 * ss, int(1.4 * size) * ss
@@ -96,7 +103,18 @@ def text_mask(text, size, bold=True):
                  for p in pen.paths if len(p) > 2]
         if polys:
             one = np.zeros_like(big)
-            cv2.fillPoly(one, polys, 255)        # all outlines together, so holes stay open
+            if bold == "serif":                  # its strokes overlap: add up directions, or the overlaps become holes
+                turns = np.zeros(big.shape, np.int8)
+                for p in polys:
+                    one[:] = 0
+                    cv2.fillPoly(one, [p], 1)
+                    turns += one.astype(np.int8) * (1 if cv2.contourArea(p, oriented=True) > 0 else -1)
+                one = (turns != 0).astype(np.uint8) * 255
+                # A stroke that crosses itself leaves slivers. They are far smaller than a real opening, as in "e".
+                _, gaps, stats, _ = cv2.connectedComponentsWithStats(255 - one, connectivity=4)
+                one[(stats[:, cv2.CC_STAT_AREA] < 0.002 * (size * ss) ** 2)[gaps]] = 255
+            else:
+                cv2.fillPoly(one, polys, 255)    # all outlines together, so holes stay open
             big = np.maximum(big, one)
     return cv2.resize(big, (big.shape[1] // ss, big.shape[0] // ss), interpolation=cv2.INTER_AREA)
 

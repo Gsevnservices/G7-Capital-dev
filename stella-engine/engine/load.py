@@ -8,7 +8,7 @@ MAX_SIDE = 2400                      # longest side we work with, in pixels
 PHOTO_TYPES = {".jpg", ".jpeg", ".png", ".webp"}
 
 
-def load_photo(path):
+def load_photo(path, max_side=MAX_SIDE):
     """Return the photo as an upright sRGB array (height, width, 3), 0-255."""
     with Image.open(path) as im:
         icc = im.info.get("icc_profile")
@@ -30,5 +30,5 @@ def load_photo(path):
                 print(f"  note: could not read the colour profile of {path.name}; using it as is")
         im = im.convert("RGB")
 
-        im.thumbnail((MAX_SIDE, MAX_SIDE), Image.Resampling.LANCZOS)  # only ever shrinks
+        im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)  # only ever shrinks
         return np.array(im)

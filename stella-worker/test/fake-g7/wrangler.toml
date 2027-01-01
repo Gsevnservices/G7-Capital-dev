@@ -1,0 +1,7 @@
+# A pretend g7-proxy-dev, for tests on this computer only. Never deploy it.
+name = "g7-proxy-dev"
+main = "index.js"
+compatibility_date = "2026-04-02"
+
+[env.dev]
+name = "g7-proxy-dev"

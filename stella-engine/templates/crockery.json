@@ -17,5 +17,31 @@
       -50,
       -14
     ]
+  },
+  "motion": {
+    "pattern": "rings",
+    "sticker": "scallop",
+    "hooks": {
+      "hinglish": {
+        "full": "{price} mein {name}?",
+        "no_price": "Ghar ke liye {name}?",
+        "plain": "Ghar ko naya look?"
+      },
+      "english": {
+        "full": "{name} for {price}?",
+        "no_price": "{name} for your home?",
+        "plain": "A new look for your home?"
+      }
+    },
+    "cinematic": {
+      "glossy": true,
+      "hinglish": "Kuch khaas, aapke ghar ke liye",
+      "english": "Something special for your home",
+      "set": {
+        "kind": "stone",
+        "wall": "#E9DFD2",
+        "table": "#F4ECE1"
+      }
+    }
   }
 }

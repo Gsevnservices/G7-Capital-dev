@@ -47,12 +47,14 @@ def _tag(s):
 def make_caption(shop, product):
     lang, cat = shop["language"], shop["category"]
     words = WORDS[lang]
-    facts = {"name": product["name"] or words["item"], "price": product["price"], "offer": product["offer"],
+    facts = {"name": product["name"] or words["item"], "price": product["price"], "offer": product["offer"], "mrp": product.get("mrp", ""),
              "shop": shop["name"], "city": shop["city"], "handle": shop["handle"]}
     # The product name picks the sentence, so one product always gets the same caption.
     choices = LINES[cat][lang]
     lines = [choices[zlib.crc32(facts["name"].encode()) % len(choices)].format(**facts), ""]
-    lines += [words[k].format(**facts) for k in ("price", "offer") if facts[k]]
+    if facts["price"]:                           # the price is always what the customer pays; MRP only if we were given one
+        lines.append(words["price"].format(**facts) + (f" (MRP {facts['mrp']})" if facts["mrp"] else ""))
+    lines += [words["offer"].format(**facts)] if facts["offer"] else []
     visit = words["visit"].format(**facts) + (" " + words["dm"].format(**facts) if shop["handle"] else "") + "."
     lines += [visit, ""]
 
@@ -61,3 +63,12 @@ def make_caption(shop, product):
     tags += FESTIVAL_TAGS.get(shop.get("festival", ""), []) + [_tag(shop["name"])]
     lines.append(" ".join("#" + t for t in dict.fromkeys(tags) if t))
     return "\n".join(lines) + "\n"
+
+
+def make_set_caption(shop, title, products):
+    """Caption for a Collection reel or carousel: the title, then each product with its price."""
+    words = WORDS[shop["language"]]
+    lines = [title, ""]
+    lines += [f"• {p['name'] or words['item']}" + (f": {p['price']}" if p["price"] else "") + (f" (MRP {p['mrp']})" if p["price"] and p.get("mrp") else "") for p in products]
+    one = make_caption(shop, {**products[0], "price": "", "mrp": ""}).split("\n")       # its offer, address and hashtags
+    return "\n".join(lines + [""] + one[2:])

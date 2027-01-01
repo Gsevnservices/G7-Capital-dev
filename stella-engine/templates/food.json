@@ -17,5 +17,31 @@
       50,
       -12
     ]
+  },
+  "motion": {
+    "pattern": "lights",
+    "sticker": "seal",
+    "hooks": {
+      "hinglish": {
+        "full": "Aaj {name} ho jaye?",
+        "no_price": "Aaj {name} ho jaye?",
+        "plain": "Aaj kuch meetha ho jaye?"
+      },
+      "english": {
+        "full": "Craving {name}?",
+        "no_price": "Craving {name}?",
+        "plain": "Craving something sweet?"
+      }
+    },
+    "cinematic": {
+      "glossy": true,
+      "hinglish": "Aaj kuch meetha ho jaye",
+      "english": "Something sweet for today",
+      "set": {
+        "kind": "wood",
+        "wall": "#EAD7C0",
+        "table": "#B98A5E"
+      }
+    }
   }
 }
