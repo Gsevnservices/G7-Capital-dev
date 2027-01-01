@@ -7,6 +7,7 @@ import json
 import os
 import shutil
 import subprocess
+import tempfile
 import time
 from pathlib import Path
 
@@ -53,8 +54,10 @@ def prepare():
     done = BUILD / "index.html"
     if not done.exists() or done.stat().st_mtime < max(p.stat().st_mtime for p in sources):
         shutil.rmtree(BUILD, ignore_errors=True)
-        _run(["node_modules/.bin/remotion", "bundle", "src/index.ts", "--out-dir=build", "--log=error"], "Packing the templates")
-        # New jobs must be visible without packing again, so the packed copy looks at the live folder.
+        # Without the empty folder, Remotion first copies every old job. iCloud may have moved those off this Mac, and then it waits forever.
+        with tempfile.TemporaryDirectory() as empty:
+            _run(["node_modules/.bin/remotion", "bundle", "src/index.ts", f"--out-dir={BUILD}", f"--public-dir={empty}", "--log=error"], "Packing the templates")
+        # New jobs must be visible without packing again, so the packed copy looks at the live folder (next to BUILD).
         shutil.rmtree(BUILD / "public", ignore_errors=True)
         (BUILD / "public").symlink_to("../public")
 
@@ -145,7 +148,7 @@ def write_job(slug, shop, tpl, items, templates, title=None, music_folder=music.
 
 # ---------- rendering and checking ----------
 def render(template, job, out, crf):
-    _run(["node_modules/.bin/remotion", "render", "build", template, str(Path(out).resolve()), f"--props={job}",
+    _run(["node_modules/.bin/remotion", "render", str(BUILD), template, str(Path(out).resolve()), f"--props={job}",
           "--codec=h264", f"--crf={crf}", "--color-space=bt709", "--pixel-format=yuv420p", "--image-format=png",
           *GRAPHICS.get(template, []), f"--concurrency={min(max((os.cpu_count() or 4) // 2, 1), 6)}", "--log=error"], f"Rendering {template}")
 
