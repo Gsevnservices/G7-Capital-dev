@@ -96,6 +96,16 @@ export function png(w = 40, h = 30, extra = 0) {
 }
 /* Headers only: enough for a check that reads the first bytes */
 export const jpg = (w = 800, h = 600) => new Uint8Array([0xFF, 0xD8, 0xFF, 0xE0, 0, 4, 0, 0, 0xFF, 0xC4, 0, 3, 0, 0xFF, 0xC2, 0, 11, 8, h >> 8, h & 255, w >> 8, w & 255, 1, 0, 0, 0, 0xFF, 0xD9]);
+/* A JPG as real cameras and programs write it. kinds: 'exif' (phones), 'jfif', 'icc' (colour profile), 'adobe'. extra: more bytes, for a big file */
+export function cameraJpg(kinds, w = 4032, h = 3024, extra = 0) {
+  const part = (mark, data) => Buffer.concat([Buffer.from([0xFF, mark, (data.length + 2) >> 8, (data.length + 2) & 255]), data]);
+  const heads = { jfif: () => part(0xE0, Buffer.from('JFIF\0\x01\x01\0\0\x01\0\x01\0\0', 'latin1')),
+    exif: () => part(0xE1, Buffer.concat([Buffer.from('Exif\0\0MM\0*\0\0\0\x08\0\0', 'latin1'), Buffer.from([0xFF, 0xD8, 0xFF, 0xC0, 0, 11, 8, 0, 120, 0, 160]), Buffer.alloc(30000)])),   // with its own small picture inside
+    icc: () => Buffer.concat([1, 2].map((n) => part(0xE2, Buffer.concat([Buffer.from('ICC_PROFILE\0', 'latin1'), Buffer.from([n, 2]), Buffer.alloc(60000)])))),
+    adobe: () => part(0xEE, Buffer.from('Adobe\0d\0\0\0\0\x01', 'latin1')) };
+  return new Uint8Array(Buffer.concat([Buffer.from([0xFF, 0xD8]), ...kinds.map((k) => heads[k]()), part(0xDB, Buffer.alloc(65, 1)),
+    part(0xC0, Buffer.from([8, h >> 8, h & 255, w >> 8, w & 255, 3, 1, 0x22, 0, 2, 0x11, 1, 3, 0x11, 1])), part(0xDA, Buffer.from([3, 1, 0, 2, 0x11, 3, 0x11, 0, 63, 0])), Buffer.alloc(extra, 85), Buffer.from([0xFF, 0xD9])]));
+}
 export function webp(w = 640, h = 480) { const b = Buffer.alloc(40); b.write('RIFF', 0); b.write('WEBP', 8); b.write('VP8X', 12); b.writeUIntLE(w - 1, 24, 3); b.writeUIntLE(h - 1, 27, 3); return new Uint8Array(b); }
 export const box = (brand) => new Uint8Array(Buffer.concat([Buffer.from([0, 0, 0, 24]), Buffer.from('ftyp' + brand), Buffer.alloc(400, 7)]));
 export function photoForm(bytes = png(), more = {}, name = 'IMG 1.jpg') {

@@ -171,11 +171,12 @@ def check(out, holds, originals):
     return results
 
 
-def make_reel(template, job, boxes, out, originals):
-    """Render, check, and render again at higher quality only if the check failed."""
+def make_reel(template, job, boxes, out, originals, rendered=lambda: None):
+    """Render, check, and render again at higher quality only if the check failed. `rendered` is called before each check."""
     started = time.perf_counter()
     for crf in STEPS.get(template, CRF):
         render(template, job, out, crf)
+        rendered()
         checks = check(out, boxes[template]["holds"], originals)
         passed = all(c["result"] == "PASS" for c in checks.values())
         if passed:

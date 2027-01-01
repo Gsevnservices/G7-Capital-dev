@@ -2,7 +2,7 @@
 <html lang="en">
 <!-- ═══════════════════════════════════════════════════════════════
      STELLA APP, MY CONTENT: every photo sent, and what Stella made from it.
-     Looks again every 20 seconds while something is waiting or being made.
+     Looks again every 5 seconds while something is waiting or being made.
      Look: app.css. Shared helpers: ../../assets/stella-app.js
      ═══════════════════════════════════════════════════════════════ -->
 <head>
@@ -15,10 +15,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>My content · Stella · G7 Capital</title>
 <link href="../../assets/fonts/fonts.css?v=1" rel="stylesheet">
-<link href="app.css?v=1" rel="stylesheet">
+<link href="app.css?v=2" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23080808'/%3E%3Ctext y='.9em' font-size='70' font-family='serif' fill='%23D98BAA'%3EG%3C/text%3E%3C/svg%3E">
 <script src="../../assets/env.js?v=2"></script>
-<script src="../../assets/stella-app.js?v=1"></script>
+<script src="../../assets/stella-app.js?v=2"></script>
 </head>
 <body>
 
@@ -54,29 +54,58 @@
 
 <script>
 /* global Stella, act */
-var $ = Stella.$, esc = Stella.esc, EVERY = 20000, timer = null, loading = false;
+var $ = Stella.$, esc = Stella.esc, EVERY = 5000, timer = null, loading = false;
 var WORDS = {
-  queued:    ['Queued', 'Waiting for its turn'],
-  rendering: ['Making', 'Stella is working on it'],
-  done:      ['Ready', 'Opening the picture...'],
-  failed:    ['Failed', 'Stella could not make this one. Try a brighter photo with the whole product in view.']
+  queued:    'Queued',
+  rendering: 'Making',
+  done:      'Ready',
+  failed:    'Failed'
 };
+/* The steps on a waiting card: the worker's name for each, and ours */
+var STEPS = [['received', 'Photo received'], ['cutout', 'Cutting out your product'], ['scene', 'Setting the scene'], ['reel', 'Making the reel'], ['checking', 'Checking every detail'], ['ready', 'Ready']];
+var studioOnline = true, hasEmail = false, clockGap = 0;        // clockGap: server time minus this phone's time
 var cards = {};                                  // job id -> { job, el, urls, caption }
 var FILES = { reel: 'stella-reel.mp4', post_4x5: 'stella-post.jpg', status_9x16: 'stella-status.jpg' };
 
 /* ── One card ── */
 function draw(card) {
-  var j = card.job, w = WORDS[j.status], done = j.status === 'done';
+  var j = card.job, done = j.status === 'done', waiting = j.status === 'queued' || j.status === 'rendering';
   card.el.innerHTML =
-    '<div class="shot">' + esc(w[1]) + '</div><div class="body">' +
-    '<span class="chip ' + j.status + '">' + w[0] + '</span><h2>' + esc(j.product_name) + '</h2>' +
+    (waiting ? WAITING : '<div class="shot' + (done ? '">Opening the picture...' : ' note"><p>' + esc(j.reason) + '</p><a class="btn" href="upload.html">Try another photo</a>') + '</div>') + '<div class="body">' +
+    '<span class="chip ' + j.status + '">' + WORDS[j.status] + '</span><h2>' + esc(j.product_name) + '</h2>' +
     '<p class="price">' + esc(Stella.rupees(j.price)) + (j.mrp ? ' <s>' + esc(Stella.rupees(j.mrp)) + '</s>' : '') + (j.offer ? ' · ' + esc(j.offer) : '') + '</p>' +
     (done ? '<div class="buttons">' + button('Play reel', 'playReel', j, 'reel') + button('Download reel', 'download', j, 'reel') +
       button('Download post', 'download', j, 'post_4x5') + button('Download status', 'download', j, 'status_9x16') + '</div>' +
       (j.outputs.caption ? '<div class="caption" tabindex="0" aria-label="Caption">Loading the caption...</div><button type="button" class="btn" ' + act('copyCaption', j.id, { _act: 'el' }) + ' disabled>Copy caption</button>' : '') : '') +
     '<button type="button" class="plain" ' + act('removePhoto', j.id, { _act: 'el' }) + '>Delete</button></div>';
   if (done) fill(card);
+  if (waiting) paint(card);
 }
+
+/* ── A waiting card: drawn once, then only its words change, so the spinner keeps turning ── */
+var WAITING = '<div class="shot note"><div class="spinner" aria-hidden="true"></div><p class="doing" role="status"></p>' +
+  '<ol class="steps">' + STEPS.map(function (s) { return '<li>' + s[1] + '</li>'; }).join('') + '</ol><p class="time"></p><p class="hint"></p></div>';
+
+function put(el, text) { if (el.textContent !== text) el.textContent = text; }
+function paint(card) {
+  var j = card.job, el = card.el, now = j.status === 'rendering' ? STEPS.findIndex(function (s) { return s[0] === j.step; }) : 1;
+  put(el.querySelector('.doing'), studioOnline ? 'Stella is making your content' : "Stella's studio is busy right now");
+  el.querySelectorAll('.steps li').forEach(function (li, i) {
+    var active = i === now && j.status === 'rendering' && studioOnline;
+    li.className = i < now ? 'ok' : active ? 'now' : '';
+    if (active) li.setAttribute('aria-current', 'step'); else li.removeAttribute('aria-current');
+  });
+  put(el.querySelector('.hint'), studioOnline
+    ? 'Usually ready in about a minute. You can close this page' + (hasEmail ? " \u2014 we'll email you when it's ready." : '. Add your email in My shop and we will tell you when it is ready.')
+    : 'Your content is saved and will be made soon' + (hasEmail ? " \u2014 we'll email you." : '. Please look here again later.'));
+  tick(card);
+}
+function tick(card) {
+  var s = Math.max(0, Math.floor((Date.now() + clockGap - card.job.created_at) / 1000));
+  put(card.el.querySelector('.time'), !studioOnline ? '' : s < 60 ? s + ' s' : s < 3600 ? Math.floor(s / 60) + ' min ' + s % 60 + ' s' : 'over an hour');
+}
+function isWaiting(c) { return c.job.status === 'queued' || c.job.status === 'rendering'; }
+setInterval(function () { Object.values(cards).filter(isWaiting).forEach(tick); }, 1000);
 /* The data sits in attributes, never inside code: see "safe buttons" in env.js */
 function button(text, fn, j, kind) { return j.outputs[kind] ? '<button type="button" class="btn" ' + act(fn, j.id, kind, { _act: 'el' }) + '>' + text + '</button>' : ''; }
 
@@ -152,12 +181,13 @@ async function load() {
     Stella.say('');
     $('shopName').textContent = d.shop.name;
     $('left').textContent = d.uploads_left_today + ' of today\'s uploads left.';
+    studioOnline = d.studio_online !== false; hasEmail = !!d.shop.email; clockGap = d.now ? d.now - Date.now() : 0;
     d.jobs.forEach(function (j, i) {
       var c = cards[j.id], changed = !c || c.job.status !== j.status;
       seen[j.id] = true;
       if (!c) { c = cards[j.id] = { el: document.createElement('article'), urls: {} }; c.el.className = 'job'; }
       c.job = j;
-      if (changed) draw(c);
+      if (changed) draw(c); else if (isWaiting(c)) paint(c);
       if ($('jobs').children[i] !== c.el) $('jobs').insertBefore(c.el, $('jobs').children[i] || null);
     });
     Object.keys(cards).forEach(function (id) { if (!seen[id]) drop(id); });

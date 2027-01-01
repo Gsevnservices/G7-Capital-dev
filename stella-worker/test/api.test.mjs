@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { after, before, test } from 'node:test';
 import { sendReady } from '../src/email.js';
 import { indianMobile, kindOf, sizeOf } from '../src/checks.js';
-import { box, jpg, photoForm, png, shop, start, webp } from './local.mjs';
+import { box, cameraJpg, jpg, photoForm, png, shop, start, webp } from './local.mjs';
 
 let s;
 before(async () => { s = await start(8791); });
@@ -32,7 +32,7 @@ test('without a valid session every shop route answers 401', async () => {
 });
 
 test('without the render token every render route answers 401', async () => {
-  for (const [m, p] of [['POST', '/render/claim'], ['GET', '/render/photo/' + NOWHERE], ['GET', '/render/logo/' + NOWHERE], ['POST', '/render/output/' + NOWHERE], ['POST', '/render/done/' + NOWHERE]]) {
+  for (const [m, p] of [['POST', '/render/claim'], ['GET', '/render/photo/' + NOWHERE], ['GET', '/render/logo/' + NOWHERE], ['POST', '/render/output/' + NOWHERE], ['POST', '/render/progress/' + NOWHERE], ['POST', '/render/done/' + NOWHERE]]) {
     assert.equal((await s.call(null, m, p)).status, 401);
     assert.equal((await s.call('ALICE', m, p)).status, 401, 'a member is not the render worker');
     assert.equal((await s.call(null, m, p, undefined, { Authorization: 'Bearer ' + s.renderToken + 'x' })).status, 401);
@@ -120,6 +120,17 @@ test('upload: type is judged by the first bytes, size and words are checked', as
   }
 });
 
+test('upload: JPGs as phones and programs write them are accepted, also over 2 MB', async () => {
+  for (const [n, kinds] of [['exif'], ['jfif'], ['adobe'], ['jfif', 'exif', 'icc'], ['exif', 'icc', 'adobe']].entries()) {
+    const b = cameraJpg(kinds, 4032, 3024, n > 2 ? 3e6 : 0);
+    if (n % 5 === 0) await openShop('CAMERA');
+    const r = await s.call('CAMERA', 'POST', '/stella/photos', photoForm(b));
+    assert.equal(r.status, 201, kinds + JSON.stringify(r.data));
+    const row = s.sql('SELECT width, height, bytes FROM photos WHERE id = ?', r.data.photo_id)[0];
+    assert.deepEqual([row.width, row.height, row.bytes], [4032, 3024, b.length], 'the size of the photo, not of the small picture inside it');
+  }
+});
+
 test('upload: a photo of nearly 15 MB is accepted', async () => {
   await openShop('BIG');
   assert.equal((await s.call('BIG', 'POST', '/stella/photos', photoForm(png(40, 30, 15 * 1024 * 1024 - 2000)))).status, 201);
@@ -177,6 +188,50 @@ test('a job with no answer for 15 minutes goes back to the queue, and the first 
   s.sql('UPDATE jobs SET locked_at = 0, attempts = 3 WHERE id = ?', job_id);
   assert.equal((await claim()).job, null);
   assert.equal(s.sql('SELECT status FROM jobs WHERE id = ?', job_id)[0].status, 'failed', 'quiet on the third try');
+});
+
+test('progress: each step shows on My content, only forward, and only from the computer that holds the job', async () => {
+  clearQueue();
+  await openShop('STEPS');
+  const { job_id, photo_id } = await upload('STEPS');
+  const seen = async () => { const j = (await s.call('STEPS', 'GET', '/stella/content')).data.jobs[0]; return [j.status, j.step]; };
+  const tell = (c, step) => s.render('POST', '/render/progress/' + job_id, { step }, c.job.lock);
+  assert.deepEqual(await seen(), ['queued', null]);
+  const c = await claim();
+  assert.deepEqual(await seen(), ['rendering', 'cutout'], 'before the first message');
+  for (const step of ['cutout', 'scene', 'reel', 'checking']) { assert.equal((await tell(c, step)).status, 200); assert.deepEqual(await seen(), ['rendering', step]); }
+  assert.equal((await tell(c, 'scene')).status, 200); assert.deepEqual(await seen(), ['rendering', 'checking'], 'a late message changes nothing');
+  for (const bad of ['ready', '', null, "x' OR 1=1"]) assert.equal((await tell(c, bad)).status, 400);
+  assert.equal((await tell({ job: { lock: 'someone-else' } }, 'reel')).status, 409);
+  await done(c, { ok: false, error: 'x' });
+  assert.deepEqual(await seen(), ['queued', null]);
+  const again = await claim(); assert.deepEqual(await seen(), ['rendering', 'cutout'], 'a new try starts from the beginning');
+  assert.equal((await tell(c, 'reel')).status, 409, 'the earlier try has lost the job');
+  await sendAll(again); await done(again); assert.deepEqual(await seen(), ['done', null]);
+  await s.call('STEPS', 'DELETE', '/stella/photos/' + photo_id);
+  assert.equal((await tell(again, 'reel')).status, 404);
+});
+
+test('studio: offline after 2 minutes without a word from the Mac, back with its next question', async () => {
+  clearQueue();
+  await openShop('STUDIO');
+  const online = async () => (await s.call('STUDIO', 'GET', '/stella/content')).data.studio_online;
+  const soon = async (want) => { for (let i = 0; i < 40 && await online() !== want; i++) await new Promise((r) => setTimeout(r, 50)); assert.equal(await online(), want); };
+  s.sql('UPDATE heartbeat SET seen_at = 0'); await claim(); await soon(true);
+  s.sql('UPDATE heartbeat SET seen_at = ?', Date.now() - 115000); assert.equal(await online(), true);
+  s.sql('UPDATE heartbeat SET seen_at = ?', Date.now() - 125000); assert.equal(await online(), false);
+  await s.call(null, 'POST', '/render/claim', {}, { Authorization: 'Bearer wrong' }); assert.equal(await online(), false, 'only the real Mac counts');
+  await claim(); await soon(true);
+  const at = Date.now() - 10000; s.sql('UPDATE heartbeat SET seen_at = ?', at); await claim(); await new Promise((r) => setTimeout(r, 300));
+  assert.equal(s.sql('SELECT seen_at FROM heartbeat')[0].seen_at, at, 'written twice a minute at most');
+});
+
+test('a failed job tells the shop why, in plain words', async () => {
+  await openShop('WHY'); const { job_id } = await upload('WHY');
+  for (const [error, want] of [['No clear product was found in the photo', /one clear product/], ['The product check did not pass: reel', /exactly as in your photo/], ['The photo is damaged and cannot be opened', /could not be opened/], ['The server refused a step (500)', /on our side/], [null, /on our side/]]) {
+    s.sql("UPDATE jobs SET status = 'failed', error = ? WHERE id = ?", error, job_id);
+    assert.match((await s.call('WHY', 'GET', '/stella/content')).data.jobs[0].reason, want);
+  }
 });
 
 test('three failed tries make the job failed', async () => {

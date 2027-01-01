@@ -22,6 +22,9 @@ const PIXELS_MAX = 110e6;               // a small file can unpack to a huge pic
 const LOCK_MS = 15 * 60 * 1000;         // a job held longer than this goes back to the queue
 const TRIES_MAX = 3;
 const CONTENT_SHOWN = 60;               // newest jobs on My content
+const STEPS = ['cutout', 'scene', 'reel', 'checking'];   // what the Mac reports while it works, in this order
+const STUDIO_QUIET_MS = 2 * 60 * 1000;  // not heard from the Mac for this long: My content says the studio is busy
+const HEARTBEAT_MS = 30 * 1000;         // write the heartbeat this often at most, to keep database writes low
 const ORIGINS = ['https://gsevnservices.github.io', 'http://localhost:8080'];
 
 /* ── Small helpers ── */
@@ -179,17 +182,31 @@ async function addPhoto(request, env, user) {
   return json({ photo_id: photoId, job_id: jobId, status: 'queued', uploads_left_today: await uploadsLeft(env, shop) }, 201);
 }
 
+/* Why a photo failed, in words for the shop. The Mac's own notes are for us. */
+function reasonFor(error) {
+  const e = String(error || '');
+  if (/no clear product/i.test(e)) return 'Stella could not find one clear product in this photo. Try a brighter photo with the whole product in view.';
+  if (/product check/i.test(e)) return 'The product did not come out exactly as in your photo, so Stella did not use it. Try a sharper photo on a plain background.';
+  if (/damaged|not a JPG/i.test(e)) return 'This photo could not be opened. Please try another one.';
+  return 'Something went wrong on our side, not with your photo. Please send it again.';
+}
+
 async function getContent(request, env, user) {
-  const shop = await needShop(env, user);
-  const [jobs, outputs] = await env.DB.batch([
-    env.DB.prepare(`SELECT j.id, j.status, j.created_at, j.updated_at, p.id AS photo_id, p.product_name, p.price, p.mrp, p.offer
+  const shop = await needShop(env, user), now = Date.now();
+  const [jobs, outputs, heart] = await env.DB.batch([
+    env.DB.prepare(`SELECT j.id, j.status, j.step, j.error, j.created_at, j.updated_at, p.id AS photo_id, p.product_name, p.price, p.mrp, p.offer
                     FROM jobs j JOIN photos p ON p.id = j.photo_id WHERE j.shop_id = ? ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?`).bind(shop.id, CONTENT_SHOWN),
     env.DB.prepare(`SELECT o.id, o.job_id, o.kind, o.bytes FROM outputs o JOIN jobs j ON j.id = o.job_id
-                    WHERE o.shop_id = ? AND j.status = 'done' AND o.kind != 'verify'`).bind(shop.id)
+                    WHERE o.shop_id = ? AND j.status = 'done' AND o.kind != 'verify'`).bind(shop.id),
+    env.DB.prepare('SELECT seen_at FROM heartbeat WHERE id = 1')
   ]);
   const files = {};
   for (const o of outputs.results) (files[o.job_id] ??= {})[o.kind] = { url: '/stella/file/' + o.id, bytes: o.bytes };
-  return json({ shop: publicShop(shop), uploads_left_today: await uploadsLeft(env, shop), jobs: jobs.results.map((j) => ({ ...j, outputs: files[j.id] || {} })) });
+  return json({
+    shop: publicShop(shop), uploads_left_today: await uploadsLeft(env, shop), now,      // now: the phone's own clock may be wrong
+    studio_online: now - (heart.results[0]?.seen_at || 0) <= STUDIO_QUIET_MS,
+    jobs: jobs.results.map(({ step, error, ...j }) => ({ ...j, step: j.status === 'rendering' ? step || STEPS[0] : null, reason: j.status === 'failed' ? reasonFor(error) : null, outputs: files[j.id] || {} }))
+  });
 }
 
 async function getFile(request, env, user, fileId) {
@@ -230,6 +247,12 @@ async function needRenderToken(request, env) {
   if (!crypto.subtle.timingSafeEqual(a, b)) throw new Problem(401, 'signed_out', 'Wrong render token.');
 }
 
+/* Remembers that the Mac is there. Runs after the answer has gone out, so it never slows the Mac down. */
+async function heartbeat(env) {
+  const now = Date.now();
+  try { await env.DB.prepare('UPDATE heartbeat SET seen_at = ?1 WHERE id = 1 AND seen_at < ?2').bind(now, now - HEARTBEAT_MS).run(); } catch (e) { console.error('heartbeat:', e.name); }
+}
+
 async function claim(request, env) {
   const body = await readJson(request), now = Date.now();
   const worker = String(body?.worker || 'mac').replace(/[^\w-]/g, '').slice(0, 40) || 'mac';
@@ -243,7 +266,7 @@ async function claim(request, env) {
   /* One statement finds and takes the job, so two computers can never get the same one */
   const lock = worker + ':' + id();
   const job = await env.DB.prepare(
-    `UPDATE jobs SET status = 'rendering', attempts = attempts + 1, locked_by = ?1, locked_at = ?2, updated_at = ?2
+    `UPDATE jobs SET status = 'rendering', step = NULL, attempts = attempts + 1, locked_by = ?1, locked_at = ?2, updated_at = ?2
      WHERE id = (SELECT id FROM jobs WHERE status = 'queued' ORDER BY created_at, rowid LIMIT 1) AND status = 'queued' RETURNING *`
   ).bind(lock, now).first();
   if (!job) return json({ job: null });
@@ -277,6 +300,17 @@ async function heldJob(request, env, jobId) {
   if (!job) throw notFound();
   if (job.status !== 'rendering' || job.locked_by !== request.headers.get('X-Job-Lock')) throw new Problem(409, 'lock_lost', 'This job is no longer yours.');
   return job;
+}
+
+/* What the Mac is doing now. Steps only go forward, so a late message cannot turn the list back. */
+async function saveProgress(request, env, _, jobId) {
+  const step = (await readJson(request))?.step, n = STEPS.indexOf(step);
+  if (n < 0) throw new Problem(400, 'invalid', 'step must be one of: ' + STEPS.join(', '));
+  const saved = await env.DB.prepare(
+    `UPDATE jobs SET step = ?1, updated_at = ?2 WHERE id = ?3 AND status = 'rendering' AND locked_by = ?4 AND (step IS NULL OR step IN (${STEPS.slice(0, n + 1).map((s) => `'${s}'`).join(',')}))`
+  ).bind(step, Date.now(), jobId, request.headers.get('X-Job-Lock') || '').run();
+  if (!saved.meta.changes) await heldJob(request, env, jobId);                 // gone or taken over: says so. Only late: fine
+  return json({ ok: true });
 }
 
 /* Stores one output. Sending the same kind again replaces the earlier file. */
@@ -351,16 +385,17 @@ const ROUTES = [
   ['POST', '/render/claim', claim],
   ['GET', '/render/photo/' + UUID, renderPhoto],
   ['GET', '/render/logo/' + UUID, renderLogo],
+  ['POST', '/render/progress/' + UUID, saveProgress],
   ['POST', '/render/output/' + UUID, saveOutput],
   ['POST', '/render/done/' + UUID, finish]
 ].map(([method, path, run]) => ({ method, path: new RegExp('^' + path + '$'), run }));
 
-async function answer(request, env) {
+async function answer(request, env, ctx) {
   const { pathname } = new URL(request.url);
   /* Who is asking comes first, so a stranger learns nothing about which addresses exist */
   let user = null;
   if (pathname.startsWith('/stella/')) user = await member(request, env);
-  else if (pathname.startsWith('/render/')) await needRenderToken(request, env);
+  else if (pathname.startsWith('/render/')) { await needRenderToken(request, env); ctx.waitUntil(heartbeat(env)); }
   else throw notFound();
   const found = ROUTES.filter((r) => r.path.test(pathname));
   const route = found.find((r) => r.method === request.method);
@@ -369,12 +404,12 @@ async function answer(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     const origin = request.headers.get('Origin'), known = ORIGINS.includes(origin);
     let response;
     if (request.method === 'OPTIONS') response = new Response(null, { status: known ? 204 : 403 });
     else {
-      try { response = await answer(request, env); } catch (e) {
+      try { response = await answer(request, env, ctx); } catch (e) {
         if (e instanceof Problem) response = json({ error: e.code, message: e.message, field: e.field }, e.status);
         else {
           /* The first folder of the address only: ids and messages can say too much */

@@ -76,7 +76,7 @@ you paste. It must be the same value as `RENDER_TOKEN` on the server.
 security add-generic-password -U -a stella -s stella-render-token -w
 ```
 
-- It asks every 20 seconds, or every 60 seconds after 3 empty answers. Making a pack takes about 15 seconds;
+- It asks every 5 seconds. Making a pack takes about 15 seconds;
   with downloading and sending, a job took about a minute on the dev server.
 - `--once` handles one job at most and then stops.
 - Content that fails the product check is never sent. The job is tried again, and marked failed after 3 tries.
@@ -145,4 +145,4 @@ Cuts and the price then land on its beats. Without a track, reels are silent. Gi
 The first line draws 17 pretend products. The others prove that honest pictures and reels pass,
 changed products fail, and text stays off the product. `test_motion.py` and
 `test_cinematic.py` make many real reels and take several minutes. `test_render_worker.py` runs the render worker against
-Stella's server code on this Mac; stop the worker first. To run one part, add its name, for example `tests/test_motion.py Layout`.
+Stella's server code on this Mac; a running worker is not disturbed. To run one part, add its name, for example `tests/test_motion.py Layout`.

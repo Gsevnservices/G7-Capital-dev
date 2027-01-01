@@ -14,10 +14,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>My shop · Stella · G7 Capital</title>
 <link href="../../assets/fonts/fonts.css?v=1" rel="stylesheet">
-<link href="app.css?v=1" rel="stylesheet">
+<link href="app.css?v=2" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23080808'/%3E%3Ctext y='.9em' font-size='70' font-family='serif' fill='%23D98BAA'%3EG%3C/text%3E%3C/svg%3E">
 <script src="../../assets/env.js?v=2"></script>
-<script src="../../assets/stella-app.js?v=1"></script>
+<script src="../../assets/stella-app.js?v=2"></script>
 </head>
 <body>
 
@@ -75,8 +75,8 @@
         <div class="field"><label for="accent2">Second</label><input id="accent2" type="color"></div>
       </div>
       <p class="hint" style="margin:-14px 0 26px">We suggest two colours for your kind of shop. Change them to match your signboard. <button type="button" class="plain" id="suggested">Use the suggested colours</button></p>
-      <div class="field"><label for="logo">Logo (optional)</label><input id="logo" type="file" accept="image/png">
-        <p class="hint" id="logoHint">A PNG file, up to 2 MB. Without a logo, Stella uses your shop's initials.</p></div>
+      <div class="field"><label for="logo">Logo (optional)</label><input id="logo" type="file" accept="image/*">
+        <p class="hint" id="logoHint">Any picture works. A PNG with a see-through background looks best. Without a logo, Stella uses your shop's initials.</p></div>
 
       <p class="message" id="message" role="alert" hidden></p>
       <button class="btn main full" id="submit">Save my shop</button>
@@ -107,7 +107,7 @@ function suggest() {
     firstTime = false;
     FIELDS.forEach(function (f) { $(f).value = /^accent/.test(f) ? me.shop[f].toLowerCase() : me.shop[f]; });
     ownColours = true;                           // keep what they chose when they change the kind of shop
-    if (me.shop.has_logo) $('logoHint').textContent = 'Your logo is saved. Choose a new PNG, up to 2 MB, to replace it.';
+    if (me.shop.has_logo) $('logoHint').textContent = 'Your logo is saved. Choose a new picture to replace it.';
   } else $('name').value = (me.user.firmName || '').slice(0, 40);
 })();
 
@@ -120,16 +120,18 @@ $('form').addEventListener('submit', async function (e) {
   e.preventDefault();
   Stella.clearMarks(); Stella.say('');
   var logo = $('logo').files[0], shop = {};
-  if (logo && logo.type !== 'image/png') return Stella.showProblem({ message: 'The logo must be a PNG file.', field: 'logo' });
-  if (logo && logo.size > 2 * 1024 * 1024) return Stella.showProblem({ message: 'The logo is over 2 MB. Please choose a smaller file.', field: 'logo' });
   FIELDS.forEach(function (f) { shop[f] = $(f).value; });
   var free = Stella.busy($('submit'), 'Saving...');
   try {
+    if (logo) {
+      /* 700 dots is plenty for a logo, and always fits in the server's 2 MB */
+      try { logo = (await Stella.preparePicture(logo, 700, true)).blob; } catch (e2) { throw { message: e2.message, field: 'logo' }; }
+    }
     await Stella.api('/stella/shop', 'POST', shop);
     if (logo) await Stella.api('/stella/logo', 'POST', logo);
     if (firstTime) { Stella.go('upload.html'); return; }
     $('logo').value = '';
-    if (logo) $('logoHint').textContent = 'Your logo is saved. Choose a new PNG, up to 2 MB, to replace it.';
+    if (logo) $('logoHint').textContent = 'Your logo is saved. Choose a new picture to replace it.';
     Stella.say('Saved. New content will use these details.', 'ok');
   } catch (err) { Stella.showProblem(err); }
   free();

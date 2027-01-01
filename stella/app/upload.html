@@ -14,10 +14,10 @@
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>Upload · Stella · G7 Capital</title>
 <link href="../../assets/fonts/fonts.css?v=1" rel="stylesheet">
-<link href="app.css?v=1" rel="stylesheet">
+<link href="app.css?v=2" rel="stylesheet">
 <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Crect width='100' height='100' fill='%23080808'/%3E%3Ctext y='.9em' font-size='70' font-family='serif' fill='%23D98BAA'%3EG%3C/text%3E%3C/svg%3E">
 <script src="../../assets/env.js?v=2"></script>
-<script src="../../assets/stella-app.js?v=1"></script>
+<script src="../../assets/stella-app.js?v=2"></script>
 </head>
 <body>
 
@@ -47,8 +47,8 @@
     <form class="card" id="form" novalidate>
 
       <!-- The photo. On a phone this offers the camera and the gallery. -->
-      <div class="field"><label for="photo">Product photo</label><input id="photo" type="file" accept="image/jpeg,image/png,image/webp">
-        <p class="hint">One product, in good light, with nothing in front of it. JPG, PNG or WEBP, up to 15 MB.</p>
+      <div class="field"><label for="photo">Product photo</label><input id="photo" type="file" accept="image/*">
+        <p class="hint">One product, in good light, with nothing in front of it. Any photo from your phone works.</p>
         <img class="preview" id="preview" alt="Your photo" hidden></div>
 
       <!-- The words -->
@@ -71,8 +71,7 @@
 
 <script>
 /* global Stella */
-var $ = Stella.$, LIMIT = 15 * 1024 * 1024, picked = 0;
-var HEIC = 'This photo is in the HEIC format, which Stella cannot read. On iPhone, open Settings, Camera, Formats and choose Most Compatible. Then take the photo again.';
+var $ = Stella.$, LONGEST = 2400, ready = null;       // ready: the chosen photo being prepared, as a promise
 
 /* ── Who is here, and how many uploads are left today ── */
 (async function () {
@@ -84,26 +83,21 @@ var HEIC = 'This photo is in the HEIC format, which Stella cannot read. On iPhon
   $('submit').disabled = !n;
 })();
 
-/* ── Is this file all right? Returns a message, or nothing. Looks at the file itself, not only its name. ── */
-async function whatIsWrong(file) {
-  if (!file) return 'Please choose a photo.';
-  var b = new Uint8Array(await file.slice(0, 16).arrayBuffer()), text = String.fromCharCode.apply(null, b);
-  if (/\.hei[cf]$/i.test(file.name) || /^.{4}ftyp(hei|hev|mif1|msf1)/.test(text)) return HEIC;
-  if (!(b[0] === 0xFF && b[1] === 0xD8) && text.slice(1, 4) !== 'PNG' && !(text.slice(0, 4) === 'RIFF' && text.slice(8, 12) === 'WEBP')) return 'The photo must be a JPG, PNG or WEBP file.';
-  if (file.size > LIMIT) return 'The photo is over 15 MB. Please choose a smaller one.';
-}
-
-/* ── Preview ── */
+/* ── A photo was chosen: make it ready at once, so sending is quick later ── */
 $('photo').addEventListener('change', async function () {
-  var file = this.files[0], turn = ++picked, img = $('preview');
+  var file = this.files[0], img = $('preview'), mine;
   if (img.src) URL.revokeObjectURL(img.src);
   img.hidden = true; img.removeAttribute('src');
   Stella.clearMarks(); Stella.say('');
+  mine = ready = file ? Stella.preparePicture(file, LONGEST) : null;
   if (!file) return;
-  var wrong = await whatIsWrong(file);
-  if (turn !== picked) return;                   // another photo was chosen meanwhile
-  if (wrong) return Stella.showProblem({ message: wrong, field: 'photo' });
-  img.src = URL.createObjectURL(file); img.hidden = false;
+  Stella.say('Preparing photo...');
+  try {
+    var p = await mine;
+    if (mine !== ready) return;                  // another photo was chosen meanwhile
+    Stella.say('');
+    img.src = URL.createObjectURL(p.blob); img.hidden = false;
+  } catch (e) { if (mine === ready) Stella.showProblem({ message: e.message, field: 'photo' }); }
 });
 
 /* ── Send, with progress ── */
@@ -116,13 +110,13 @@ function progress(n) {
 $('form').addEventListener('submit', async function (e) {
   e.preventDefault();
   Stella.clearMarks(); Stella.say('');
-  var free = Stella.busy($('submit'), 'Checking...'), file = $('photo').files[0];
+  var free = Stella.busy($('submit'), 'Preparing photo...'), photo;
   try {
-    var wrong = await whatIsWrong(file);
-    if (wrong) throw { message: wrong, field: 'photo' };
+    if (!ready) throw { message: 'Please choose a photo.', field: 'photo' };
+    try { photo = await ready; } catch (e2) { throw { message: e2.message, field: 'photo' }; }
     var form = new FormData();
     ['product_name', 'price', 'mrp', 'offer'].forEach(function (f) { form.append(f, $(f).value); });
-    form.append('photo', file);
+    form.append('photo', photo.blob, photo.name);
     progress(0);
     await Stella.sendForm('/stella/photos', form, progress);
     Stella.go('content.html');

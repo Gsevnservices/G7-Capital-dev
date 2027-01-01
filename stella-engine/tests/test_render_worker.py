@@ -15,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -41,7 +42,9 @@ def setUpModule():
     Image.new("RGB", (600, 600), "#dddddd").save(KEEP / "plain.png")
     Image.new("RGBA", (300, 200), "#8A3F60").save(KEEP / "logo.png")
     (KEEP / "damaged.png").write_bytes((KEEP / "logo.png").read_bytes()[:60] + bytes(200))
-    rw.CACHE = rw.CACHE.with_name("stella-render-test")                     # same lock file as the real one, other folder
+    rw.CACHE = rw.CACHE.with_name("stella-render-test")                     # own folders and lock, so a running worker is not disturbed
+    engine = rw.ENGINE.with_name("stella-render-engine-test")
+    motion.BUILD, motion.JOBS = engine / "build", engine / "public" / "jobs"
     rw.cutout.new_session = lru_cache(None)(rw.cutout.new_session)          # load the cut-out model once, not for every test
     node = subprocess.Popen(["node", "--no-warnings", str(ROOT / "tests" / "render_server.mjs")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, cwd=ROOT)
     hello = json.loads(node.stdout.readline())
@@ -93,7 +96,8 @@ def status(job):
 
 def ready_reel(during=None):
     """Stands in for the slow reel. during() runs at that moment, in the middle of a job."""
-    def make_reel(template, job, boxes, out, originals):
+    def make_reel(template, job, boxes, out, originals, rendered):
+        rendered()
         if during:
             during()
         shutil.copyfile(KEEP / "reel.mp4", out)
@@ -124,6 +128,30 @@ class T1_Jobs(unittest.TestCase):
         facts = json.loads(subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=width,height:format=duration", "-of", "json", str(KEEP / "reel.mp4")], capture_output=True, text=True).stdout)
         self.assertEqual((facts["streams"][0]["width"], facts["streams"][0]["height"]), (1080, 1920))
         self.assertAlmostEqual(float(facts["format"]["duration"]), 10, delta=0.2)
+
+    def test_1b_the_shop_sees_every_step_in_order(self):
+        new_job("STEPS")
+        seen, real = [], rw.Server.ask
+
+        def ask_server(self, method, path, body=None, *a, **k):
+            answer = real(self, method, path, body, *a, **k)
+            if "/progress/" in path:
+                seen.append((body["step"], ask("content", who="STEPS")["jobs"][0]["step"]))
+            return answer
+        with ready_reel(lambda: time.sleep(1)), mock.patch.object(rw.Server, "ask", ask_server):
+            self.assertTrue(work()[0])
+        self.assertEqual(seen, [(s, s) for s in ("cutout", "scene", "reel", "checking")])
+
+    def test_1c_lost_step_messages_do_not_matter(self):
+        new_job("NOSTEPS")
+        real = rw.Server.ask
+
+        def ask_server(self, method, path, *a, **k):
+            if "/progress/" in path:
+                raise rw.Offline
+            return real(self, method, path, *a, **k)
+        with ready_reel(), mock.patch.object(rw.Server, "ask", ask_server):
+            self.assertTrue(work()[0])
 
     def test_2_a_changed_product_never_reaches_the_shop(self):
         job = new_job("TAMPER")
@@ -167,6 +195,8 @@ class T1_Jobs(unittest.TestCase):
 
     def test_5_stopping_by_hand_gives_the_job_back(self):
         job = new_job("STOP")
+        before = signal.signal(signal.SIGINT, signal.default_int_handler)     # a program started in the background ignores Ctrl+C
+        self.addCleanup(signal.signal, signal.SIGINT, before)
         with ready_reel(lambda: os.kill(os.getpid(), signal.SIGINT)), self.assertRaises(KeyboardInterrupt):
             work()
         self.assertEqual((status(job)["status"], status(job)["error"]), ("queued", "The Mac was stopped"))
@@ -279,7 +309,7 @@ class T2_Talking(unittest.TestCase):
             with self.assertRaises(rw.CannotStart):
                 rw.Server(bad, TOKEN)
 
-    def test_it_waits_20_seconds_then_60_and_survives_no_internet(self):
+    def test_it_asks_every_5_seconds_and_survives_no_internet(self):
         class Enough(Exception):
             pass
         none, job = {"job": None}, {"job": {"id": "x"}}
@@ -287,9 +317,9 @@ class T2_Talking(unittest.TestCase):
         fake = mock.Mock()
         fake.claim.side_effect = script
         out = io.StringIO()
-        with mock.patch.object(rw, "handle", return_value=True), mock.patch.object(motion, "prepare"), contextlib.redirect_stdout(out), self.assertRaises(Enough):
+        with mock.patch.object(rw, "handle", return_value=True), mock.patch.object(motion, "prepare"), mock.patch.object(rw.cutout, "new_session"), contextlib.redirect_stdout(out), self.assertRaises(Enough):
             rw.run(fake)
-        self.assertEqual(self.waits, [20, 20, 20, 60, 60, 20])
+        self.assertEqual(self.waits, [5] * 6)
         logs.append(out.getvalue())
 
     def test_two_workers_cannot_run_together(self):
